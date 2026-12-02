@@ -122,7 +122,7 @@ union of every configuration.
 | `go.sum` of a module, lines only added | nothing (`go.sum` only verifies what `go.mod` selects; the `go.mod` change, if any, is classified on its own) |
 | `go.sum` of a module, a line removed or changed | `module`, `lock_changed` (L0): the units of that module and of the other modules of every `go.work` that uses it |
 | a file under `vendor/` of a module or `go.work` directory | `module`, `lock_changed`: the units of that module, or of the workspace's modules; importers of the vendored package are also selected through the graph |
-| `go.work`, `go.work.sum` (any depth) | `full`, `global_input` (global widening table) |
+| `go.work`, `go.work.sum` (any depth) | `full`, `global_input` (global widening table) (`module` over its subtree when below the root with `[options] nested_global_inputs = "subtree"`) |
 | `.golangci.yml`, `.golangci.yaml`, `.golangci.toml`, `.golangci.json` | `none` |
 | `.go` file under no `go.mod` while the repository has a `go.mod` | `full`, `unknown_file` |
 | `.go` file in a repository without any `go.mod` | not handled by Go: general rules |

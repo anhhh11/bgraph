@@ -117,7 +117,7 @@ build-dependency crates are library nodes like any other: changing one selects i
 | `.cargo/config` or `.cargo/config.toml` at the repo root | `full`, `global_input` |
 | `.cargo/config(.toml)` below the root | `module`, `test_config_changed`, scoped to the directory that holds `.cargo/` |
 | `clippy.toml`, `.clippy.toml`, `rustfmt.toml`, `.rustfmt.toml`, `deny.toml` | `none` |
-| `rust-toolchain`, `rust-toolchain.toml` (any depth) | `full`, `global_input` (global widening table) |
+| `rust-toolchain`, `rust-toolchain.toml` (any depth) | `full`, `global_input` (global widening table) (`module` over its subtree when below the root with `[options] nested_global_inputs = "subtree"`) |
 
 Every `module` widening above carries the ecosystem `rust`: it selects Rust units only, never another ecosystem's tests under the
 same directory, even when the scope is the repo root.

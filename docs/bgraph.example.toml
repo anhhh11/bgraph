@@ -266,9 +266,30 @@ reason = "The test environment loads these services lazily through ordinary Ruby
 # level = "L1"
 
 # ---------------------------------------------------------------------------------------------------------------------
+# [index]: files bgraph must not analyze, such as vendored third-party trees.                             (NARROWING)
+#
+# Excluded files are not scanned and define no project, test unit or unresolved import, so an upstream C or PHP tree
+# copied into the repository stops adding its own units and widenings to every selection. They stay plain leaf files:
+# an import of an analyzed file still resolves to them and their changes still reach that importer's tests; a changed
+# excluded file that nothing analyzed depends on selects nothing.
+#
+#   exclude : globs of the excluded files (required).
+#   reason  : why no test depends on their analysis (required).
+# ---------------------------------------------------------------------------------------------------------------------
+
+# [index]
+# exclude = ["third_party/upstream/**"]
+# reason = "vendored upstream; its suites run upstream and no test here goes through it"
+
+# ---------------------------------------------------------------------------------------------------------------------
 # [options]
-#   max_changed : above this many changed files, run the full suite (diff_too_large). Default 5000.
+#   max_changed          : above this many changed files, run the full suite (diff_too_large). Default 5000.
+#   nested_global_inputs : "full" (default) — a Dockerfile, Makefile, .env, toolchain pin or workspace definition
+#                          selects the full suite wherever it lies.
+#                          "subtree" — one below the repository root (CI files excepted) widens only to the subtree of
+#                          its project or directory, nested projects included.                           (NARROWING)
 # ---------------------------------------------------------------------------------------------------------------------
 
 [options]
 max_changed = 5000
+# nested_global_inputs = "full"

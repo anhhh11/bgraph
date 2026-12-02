@@ -55,17 +55,21 @@ head tree ─┘
 4. **Classification** of each changed file, in this order:
    1. A gitlink (submodule pointer) change: `full` (`submodule`).
    2. `[[rule]]` entries of `bgraph.toml` that match the file (see [Rules come first](#rules-come-first)).
-   3. The [global widening table](#global-inputs-and-harmless-files): `full` (`global_input`).
-   4. Every ecosystem's change classifier: a manifest, configuration file or lockfile of that ecosystem produces the
+   3. A file excluded by `bgraph.toml` [`[index] exclude`](configuration.md#index): no widening; it is a seed only when
+      an analyzed file depends on it.
+   4. The [global widening table](#global-inputs-and-harmless-files): `full` (`global_input`), or, with
+      [`[options] nested_global_inputs = "subtree"`](configuration.md#nested_global_inputs), `module` over the subtree of
+      a file below the repository root (the ecosystems' classifiers then run on it too).
+   5. Every ecosystem's change classifier: a manifest, configuration file or lockfile of that ecosystem produces the
       ecosystem's widenings (for example `manifest_changed`, `test_config_changed`, `lock_changed`). Several ecosystems may
       claim the same file; their widenings add up.
-   5. A **graph node** (a file some ecosystem gives a role, or that something depends on) becomes a **seed** of the
-      backward walk. If nothing depends on it, no ecosystem claimed it in step 4, and it is not a test, config, manifest
+   6. A **graph node** (a file some ecosystem gives a role, or that something depends on) becomes a **seed** of the
+      backward walk. If nothing depends on it, no ecosystem claimed it in step 5, and it is not a test, config, manifest
       or lockfile, a test may still use it
       outside the graph (read as data, run as a script): it widens to its nearest project (`unreferenced_file`), or to
       `full` when it lies outside every project.
-   6. Otherwise, a file claimed by an ecosystem, a harmless file or a documentation file is ignored.
-   7. Anything else widens to its nearest project, or to `full` outside every project (`unknown_file`).
+   7. Otherwise, a file claimed by an ecosystem, a harmless file or a documentation file is ignored.
+   8. Anything else widens to its nearest project, or to `full` outside every project (`unknown_file`).
 5. **Unresolved imports** whose scope contains a changed file fire: the importing file becomes a seed (see
    [Unresolved imports](#unresolved-imports)).
 6. **Walk and select.** The graph is walked backwards from the seeds with no depth limit. A unit is selected when the
@@ -241,7 +245,11 @@ Files in the global widening table affect every test and widen to `full` (`globa
 | `git_attributes` | `**/.gitattributes` |
 | `package_manager_config` | `**/.npmrc`, `**/.yarnrc`, `**/.yarnrc.yml`, `**/.pnpmfile.cjs`, `**/bunfig.toml`, `**/.yarn/**` |
 
-A `[[rule]]` that matches the file overrides the table.
+A `[[rule]]` that matches the file overrides the table. With
+[`[options] nested_global_inputs = "subtree"`](configuration.md#nested_global_inputs), a file of the table below the
+repository root (other than the `ci` category) widens to `module` over the subtree of its nearest enclosing project, or of
+its own directory, instead of `full`. A file excluded by [`[index] exclude`](configuration.md#index) is never a global
+input.
 
 Harmless files are ignored when no ecosystem claims them: `LICENSE*`, `COPYING*`, `NOTICE*` (root), `**/.gitignore`,
 `CODEOWNERS`, `.github/CODEOWNERS`, `docs/CODEOWNERS`, `.github/ISSUE_TEMPLATE/**`, `.github/PULL_REQUEST_TEMPLATE*`,

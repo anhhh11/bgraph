@@ -95,7 +95,7 @@ Widenings below, except the global `.python-version` row, are `module` tier and 
 | `pdm.lock`, `Pipfile.lock`, `pylock.toml`, `pylock.*.toml`; requirements files: a `.txt` or `.in` whose name starts with `requirements`, `constraints` or `requirement-`, or ends with `-requirements`/`_requirements` (case-insensitive), or any `.txt`/`.in` in a directory named `requirements`, `reqs` or `requirement` | `lock_changed` at L0, scope = the deepest enclosing Python project (the repository root when none) |
 | `.flake8`, `.pylintrc`, `.isort.cfg`, `mypy.ini`, `ruff.toml`, `.coveragerc`, `.pre-commit-config.yaml`, `.editorconfig`, `MANIFEST.in`, `codecov.yml`, `.readthedocs.yaml`, `pyrightconfig.json`… and `docs/conf.py` (in `docs/`, `doc/`, `source/`) | Nothing |
 | Native sources (`.pyx`, `.pxd`, `.pxi`, `.c`, `.h`, `.cpp`, `.f90`, `.rs`, `.cu`…, `meson.build`, `CMakeLists.txt`) in a project that builds extensions | `unknown_file`, scope = the project |
-| `.python-version` | `full`, `global_input` (global table, see [architecture](../architecture.md)) |
+| `.python-version` | `full`, `global_input` (global table, see [architecture](../architecture.md)) (`module` over its subtree when below the root with `[options] nested_global_inputs = "subtree"`) |
 
 ### Lockfiles at level L1
 

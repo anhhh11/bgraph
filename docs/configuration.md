@@ -27,7 +27,7 @@ widening in `bgraph affected` output may carry a `suggest` snippet.
 | **Widening** (safe) | adds dependencies, so more tests run | only costs CI time |
 | **Narrowing** (trusted) | tells bgraph that something it would widen on is fine | can make bgraph **skip a test the change breaks** |
 
-`[[config]]`, `[[dynamic]]` and `[[ruby_autoload]]` entries require a `reason`; give one to `affects = "none"` rules too (it is optional
+`[[config]]`, `[[dynamic]]`, `[[ruby_autoload]]` and `[index]` entries require a `reason`; give one to `affects = "none"` rules too (it is optional
 there). Review narrowing entries like code, and re-check them when what they describe changes.
 
 ## Tables at a glance
@@ -41,7 +41,8 @@ there). Review narrowing entries like code, and re-check them when what they des
 | [`[[ruby_autoload]]`](#ruby_autoload) | narrowing | Ruby | which lazy autoload targets can follow constant references |
 | [`[dynamic_layer]`](#dynamic_layer) | narrowing | Python, Node, JVM, .NET, Ruby, PHP, Go | enable the record-based dynamic layer |
 | [`[lockfile]`](#lockfile) | narrowing at `L2` | Node, Rust, Python | lockfile comparison level |
-| [`[options]`](#options) | – | selector | thresholds |
+| [`[index]`](#index) | narrowing | all ecosystems | files bgraph must not analyze (vendored third-party trees) |
+| [`[options]`](#options) | – (`nested_global_inputs = "subtree"`: narrowing) | selector | thresholds, scope of nested global inputs |
 
 ## `[[rule]]`
 
@@ -258,3 +259,53 @@ See [Lockfiles](lockfiles.md) for what each level does and which formats support
 | Key | Default | Value |
 |---|---|---|
 | `max_changed` | `5000` | above this many changed files, run the full suite (`diff_too_large`); must be at least 1 |
+| `nested_global_inputs` | `"full"` | `"full"` or `"subtree"`: how far a file of the [global widening table](architecture.md#global-inputs-and-harmless-files) below the repository root widens (below) |
+
+### `nested_global_inputs`
+
+Files of the global widening table (Dockerfiles, Makefiles, `.env` files, toolchain pins, workspace definitions...) select
+the full suite wherever they lie (`"full"`, the default). In a monorepo that runs every test of every project when one
+service's `Dockerfile` or one child workspace's `pnpm-workspace.yaml` changes.
+
+With `"subtree"` (**narrowing**), such a file below the repository root widens to tier `module` instead, over a subtree:
+the directory of its nearest enclosing project when that project is not at the repository root, otherwise its own
+directory. Every test unit inside the subtree is selected, including the units of projects nested in it (a child pnpm
+workspace's packages, the modules of a `go.work`). The reason stays `global_input`; the detail is the category followed
+by `(nested_global_inputs = subtree: scoped to <dir>)`. The ecosystems still classify the file, so a `go.work` also
+widens to the modules its `use` directives name outside its directory. A subtree without test units selects nothing.
+
+What stays `full` in both modes: every file at the repository root, `.gitmodules`, and the `ci` category (a nested
+`Jenkinsfile` or `azure-pipelines.yml` can run anything).
+
+The trade-off: the mode assumes such a file only affects the tests of its own subtree. That is wrong when a file reaches
+outside it, for example a `docker-compose.yaml` that builds sibling services, a Dockerfile whose build context is a parent
+directory, or a `Makefile` that runs other directories' tests. Cover those with a `[[rule]]` (rules come first and
+override the table), or keep the default.
+
+## `[index]`
+
+Files bgraph must not analyze, typically vendored third-party trees (an upstream C project, a copied PHP application)
+whose own suites are not run from this repository. **Narrowing.**
+
+| Key | Required | Value |
+|---|---|---|
+| `exclude` | yes | non-empty list of globs (`"vendor/upstream/**"`); `**`, `**/*` and a glob matching `bgraph.toml` are rejected |
+| `reason` | yes | why no test depends on the analysis of these files |
+
+An excluded file is not analyzed: it is not scanned for imports, and it contributes no project, build, runner config,
+test unit or unresolved import (so none of its `dynamic_import`, `uncertain_scan` or `unknown_import` widenings). A
+manifest under it (`CMakeLists.txt`, `*.csproj`, `package.json`, `go.mod`...) defines no project.
+
+It still exists as a plain leaf file: an import of an analyzed file resolves to it, and a change to it reaches that
+importer and its tests. A changed excluded file that no analyzed file depends on selects nothing: it is never a global
+input, a manifest or an unknown file. A `[[rule]]` matching the file still applies (rules come first), and an unresolved
+import of an analyzed file still fires on a changed excluded file within its scope.
+
+What a wrong entry costs: a test inside the excluded tree is never selected, and a dependency that only the analysis of
+the excluded files would have shown is missed (an excluded file that runs or loads an analyzed file, for example).
+
+```toml
+[index]
+exclude = ["third_party/freeswitch/**", "third_party/fusionpbx/**"]
+reason = "vendored upstream trees; their suites run upstream and no test here goes through them"
+```

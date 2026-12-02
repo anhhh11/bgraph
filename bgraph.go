@@ -204,10 +204,11 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 		in.Ecos = append(in.Ecos, memoEco{Ecosystem: e, m: &ix.memo, rules: rulesKey})
 	}
 	// Scan the cache-missing parts of both trees in parallel (unchanged files hit the cache by blob OID and are not read).
-	if err := ix.cache.Prefetch(ctx, in.HeadTree, in.HeadTree.Files(), 0); err != nil {
+	// Files excluded by bgraph.toml [index] exclude are never scanned.
+	if err := ix.cache.Prefetch(ctx, in.HeadTree, withoutExcluded(in.HeadTree.Files(), rf), 0); err != nil {
 		return Selection{}, err
 	}
-	if err := ix.cache.Prefetch(ctx, bt, bt.Files(), 0); err != nil {
+	if err := ix.cache.Prefetch(ctx, bt, withoutExcluded(bt.Files(), rf), 0); err != nil {
 		return Selection{}, err
 	}
 	res := selector.Run(ctx, in)
@@ -215,9 +216,9 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 	return ix.applyDynamic(ctx, ch, in, res), nil
 }
 
-// Ecosystems are the supported ecosystems.
+// Ecosystems are the supported ecosystems; with bgraph.toml [index] exclude they analyze the trees without the excluded files.
 func Ecosystems(rf *rules.File) []eco.Ecosystem {
-	return []eco.Ecosystem{node.New(rf), rust.New(rf), python.New(rf), dotnet.New(rf), jvm.New(rf), golang.New(rf), php.New(rf), ruby.New(rf), swift.New(), cpp.New(), dart.New(rf)}
+	return withExclude([]eco.Ecosystem{node.New(rf), rust.New(rf), python.New(rf), dotnet.New(rf), jvm.New(rf), golang.New(rf), php.New(rf), ruby.New(rf), swift.New(), cpp.New(), dart.New(rf)}, rf)
 }
 
 func loadRules(t tree.Tree) (*rules.File, error) {

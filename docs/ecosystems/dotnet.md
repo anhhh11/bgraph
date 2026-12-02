@@ -95,7 +95,7 @@ segment and glued to a name after it, it is any directories (`**/*`): `eng/$(Pro
 
 | Change | Effect |
 |---|---|
-| `global.json` (any directory) | `full`, `global_input` (global table, see [architecture](../architecture.md)) |
+| `global.json` (any directory) | `full`, `global_input` (global table, see [architecture](../architecture.md)) (`module` over its subtree when below the root with `[options] nested_global_inputs = "subtree"`) |
 | `nuget.config` (any case) | `global_input`, module tier, every .NET unit (no other ecosystem's) |
 | `.config/dotnet-tools.json` | `global_input`, every .NET unit |
 | `Directory.Solution.props`, `Directory.Solution.targets` | `global_input`, every .NET unit |

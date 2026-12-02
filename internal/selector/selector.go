@@ -73,6 +73,8 @@ type ChangeInfo struct {
 	Claimed []string
 	// Rule: a bgraph.toml [[rule]] matched the file.
 	Rule bool
+	// Excluded: the file matches bgraph.toml [index] exclude (not analyzed; only analyzed files that depend on it are affected).
+	Excluded bool
 	// Dependents: some file of the graph depends on it (a direct or glob edge points to it).
 	Dependents bool
 	// Linked: the file is a symbolic link, or other paths read it through one (docs/architecture.md, "Paths, case, symlinks and
@@ -249,6 +251,15 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		if skip {
 			continue
 		}
+		// An excluded file ([index] exclude) is not analyzed: it affects only the analyzed files that depend on it (its importers,
+		// reached by the walk when it is a node), never a global, manifest or unknown-file widening.
+		if !ruled && in.Rules.Excluded(p) {
+			info[p].Excluded = true
+			if g.IsNode(p) {
+				seeds = append(seeds, graph.Seed{Path: p, Reason: seedReason})
+			}
+			continue
+		}
 		// A rule with targets already declared the file's impact (docs/architecture.md, "Rules come first": rules override the widening table): no further widening; still walk backwards if it is a node.
 		if ruled {
 			if g.IsNode(p) {
@@ -286,9 +297,25 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 				continue
 			}
 		}
-		// 2. Global inputs.
+		// 2. Global inputs. With [options] nested_global_inputs = "subtree", one below the root widens to its subtree only (and the
+		// ecosystems still classify it: a go.work also reaches the modules it uses outside its directory).
 		if w, ok := classify.Global(p); ok {
 			info[p].Global = true
+			if sw, ok := nestedGlobal(w, in.Rules, projects); ok {
+				s.widen(sw)
+				for _, e := range in.Ecos {
+					if ws, ok := e.ClassifyChange(p, in.BaseTree, in.HeadTree, headA[e.Name()]); ok {
+						info[p].Claimed = append(info[p].Claimed, e.Name())
+						for _, w := range ws {
+							s.widen(w)
+							for _, sd := range w.Seeds {
+								seeds = append(seeds, graph.Seed{Path: sd, Reason: w.Reason + " " + p})
+							}
+						}
+					}
+				}
+				continue
+			}
 			s.widen(w)
 			continue
 		}
@@ -506,6 +533,22 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	}
 	s.sel.IndexStats = map[string]int{"units": len(units), "seeds": len(seeds), "reached": len(reach), "unresolved": len(g.Unresolved)}
 	return s.sel
+}
+
+// nestedGlobal scopes the global input w ([options] nested_global_inputs = "subtree", docs/configuration.md): a file below the
+// repository root, other than a CI definition, widens to tier module over the subtree of its nearest enclosing project (below the
+// root) or, outside every such project, of its own directory, nested projects included. ok=false: keep the full widening.
+func nestedGlobal(w model.Widening, rf *rules.File, projects []eco.Project) (model.Widening, bool) {
+	if rf.NestedGlobal() != rules.NestedGlobalSubtree || w.Detail == "ci" || !strings.Contains(w.Path, "/") {
+		return w, false
+	}
+	scope := path.Dir(w.Path)
+	if pr, ok := eco.NearestProject(projects, w.Path); ok && pr.Dir != "." && pr.Dir != "" && eco.Within(scope, pr.Dir) {
+		scope = pr.Dir
+	}
+	w.Tier, w.Scope = model.TierModule, scope
+	w.Detail += " (nested_global_inputs = subtree: scoped to " + scope + ")"
+	return w, true
 }
 
 func (s *state) finishFull(ws ...model.Widening) model.Selection {

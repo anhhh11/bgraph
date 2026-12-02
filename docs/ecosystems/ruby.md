@@ -157,7 +157,7 @@ Widenings below are `module` tier and tagged `ruby`: they select Ruby units only
 | `.rubocop.yml`, `.rubocop_todo.yml`, `.reek.yml`, `.yardopts`, `.document`, `.standard.yml` at a project root; `CHANGELOG*` and `*.rdoc` outside test directories | Nothing |
 | Native extension sources below `ext/` (C, C++, Java, yacc, `extconf.rb`, `depend`) | `unknown_file`, scope = the project |
 | Any file below a `spec`, `test` or `tests` directory that nothing references (test-site markdown, fixtures) | `unreferenced_file`, scope = the project |
-| `.ruby-version` | `full`, `global_input` (global table, see [architecture](../architecture.md)) |
+| `.ruby-version` | `full`, `global_input` (global table, see [architecture](../architecture.md)) (`module` over its subtree when below the root with `[options] nested_global_inputs = "subtree"`) |
 
 ## Unresolved and uncertain imports
 

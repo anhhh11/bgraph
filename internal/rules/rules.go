@@ -99,7 +99,52 @@ var ConfigKeys = slices.Concat(AliasKeys, TestPatternKeys, ProjectKeys)
 // Options holds the optional knobs.
 type Options struct {
 	MaxChanged int
+	// NestedGlobalInputs: NestedGlobalFull (default) or NestedGlobalSubtree (docs/configuration.md, [options]).
+	NestedGlobalInputs string
 }
+
+// Values of [options] nested_global_inputs.
+const (
+	// NestedGlobalFull: a file of the global widening table selects the full suite wherever it lies (default).
+	NestedGlobalFull = "full"
+	// NestedGlobalSubtree: a global input below the repository root (except CI definitions) widens only to the subtree of its
+	// project or directory (narrowing: see docs/configuration.md).
+	NestedGlobalSubtree = "subtree"
+)
+
+// NestedGlobal returns the configured nested_global_inputs mode (NestedGlobalFull when f is nil or the key is not set).
+func (f *File) NestedGlobal() string {
+	if f == nil || f.Options.NestedGlobalInputs == "" {
+		return NestedGlobalFull
+	}
+	return f.Options.NestedGlobalInputs
+}
+
+// Index is the [index] table.
+type Index struct {
+	// Exclude: files that are not analyzed (vendored third-party trees...). They stay in the trees as plain leaf files: imports of
+	// analyzed files still resolve to them and their changes still reach those importers, but they contribute no project, test
+	// unit, import or unresolved import, and a changed excluded file that no analyzed file depends on selects nothing.
+	Exclude    []*glob.Pattern
+	RawExclude []string
+	Reason     string
+}
+
+// Excluded reports whether p matches [index] exclude (false when f is nil).
+func (f *File) Excluded(p string) bool {
+	if f == nil {
+		return false
+	}
+	for _, g := range f.Index.Exclude {
+		if g.Match(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasExclude reports whether [index] exclude lists at least one pattern.
+func (f *File) HasExclude() bool { return f != nil && len(f.Index.Exclude) > 0 }
 
 // DynamicEcosystems are the ecosystems with a dynamic layer (docs/dynamic-layer.md).
 var DynamicEcosystems = []string{"python", "node", "jvm", "dotnet", "ruby", "php", "go"}
@@ -138,6 +183,7 @@ type File struct {
 	Dynamics     []Dynamic
 	RubyAutoload []RubyAutoload
 	Options      Options
+	Index        Index        // [index]
 	Dynamic      DynamicLayer // [dynamic_layer]
 	Lockfile     Lockfile     // [lockfile]
 	Path         string       // path of the file read; empty if there is no file
@@ -197,8 +243,13 @@ type rawFile struct {
 		Reason string   `toml:"reason"`
 	} `toml:"ruby_autoload"`
 	Options struct {
-		MaxChanged *int64 `toml:"max_changed"`
+		MaxChanged         *int64 `toml:"max_changed"`
+		NestedGlobalInputs string `toml:"nested_global_inputs"`
 	} `toml:"options"`
+	Index struct {
+		Exclude []string `toml:"exclude"`
+		Reason  string   `toml:"reason"`
+	} `toml:"index"`
 	DynamicLayer struct {
 		Ecosystems     []string `toml:"ecosystems"`
 		Python         string   `toml:"python"`
@@ -442,6 +493,38 @@ func Parse(name string, data []byte) (*File, error) {
 			return nil, fmt.Errorf("%s: options.max_changed: must be ≥ 1 (got %d)", name, *m)
 		}
 		f.Options.MaxChanged = int(*m)
+	}
+	switch v := raw.Options.NestedGlobalInputs; v {
+	case "", NestedGlobalFull, NestedGlobalSubtree:
+		f.Options.NestedGlobalInputs = v
+	default:
+		return nil, fmt.Errorf("%s: options.nested_global_inputs: %q is not a mode (%q or %q)", name, v, NestedGlobalFull, NestedGlobalSubtree)
+	}
+	if ix := raw.Index; len(ix.Exclude) > 0 || ix.Reason != "" {
+		if len(ix.Exclude) == 0 {
+			return nil, fmt.Errorf("%s: index: 'exclude' is required with 'reason' (globs of the files bgraph must not analyze)", name)
+		}
+		if strings.TrimSpace(ix.Reason) == "" {
+			return nil, fmt.Errorf("%s: index: 'reason' is required (excluding files narrows the selection: say why no test depends on their analysis)", name)
+		}
+		f.Index.Reason = ix.Reason
+		for _, g := range ix.Exclude {
+			if strings.TrimSpace(g) == "" {
+				return nil, fmt.Errorf("%s: index.exclude: empty glob", name)
+			}
+			if g == "**" || g == "**/*" {
+				return nil, fmt.Errorf("%s: index.exclude: %q excludes the whole repository", name, g)
+			}
+			p, err := glob.Compile(g)
+			if err != nil {
+				return nil, fmt.Errorf("%s: index.exclude: %w", name, err)
+			}
+			if p.Match(FileName) {
+				return nil, fmt.Errorf("%s: index.exclude: %q matches %s itself", name, g, FileName)
+			}
+			f.Index.Exclude = append(f.Index.Exclude, p)
+			f.Index.RawExclude = append(f.Index.RawExclude, g)
+		}
 	}
 	dl := raw.DynamicLayer
 	for _, e := range dl.Ecosystems {

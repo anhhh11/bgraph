@@ -41,14 +41,15 @@ func (ix *Index) analyzeRev(ctx context.Context, rev string) (*analyzed, error) 
 		}
 		t = ct
 	}
-	if err := ix.cache.Prefetch(ctx, t, t.Files(), 0); err != nil {
-		return nil, err
-	}
-	defer ix.cache.Flush()
 	rf, err := loadRules(t)
 	if err != nil {
 		return nil, err
 	}
+	// Files excluded by bgraph.toml [index] exclude are never scanned.
+	if err := ix.cache.Prefetch(ctx, t, withoutExcluded(t.Files(), rf), 0); err != nil {
+		return nil, err
+	}
+	defer ix.cache.Flush()
 	rulesKey := ""
 	if b, err := t.Read(rules.FileName); err == nil {
 		rulesKey = string(b)

@@ -125,7 +125,7 @@ The comparison is structural: both versions are parsed, so comments and formatti
 | `build.yaml` or `build.<name>.yaml` at a package root | `module`, `test_config_changed`: the package and its in-repository dependents (builders can apply to dependents) |
 | `melos.yaml` | `module`, `test_config_changed`: every Dart package below it |
 | `analysis_options.yaml`, at any depth | none: only the analyzer reads it, never the compiler or the test runners |
-| `.fvmrc`, `.fvm/fvm_config.json` | `full`, `global_input` (`toolchain_pin`, see [Architecture](../architecture.md#global-inputs-and-harmless-files)) |
+| `.fvmrc`, `.fvm/fvm_config.json` | `full`, `global_input` (`toolchain_pin`, see [Architecture](../architecture.md#global-inputs-and-harmless-files)) (`module` over its subtree when below the root with `[options] nested_global_inputs = "subtree"`) |
 
 Every Dart widening applies to Dart units only. It names packages exactly (a package nested in a widened one is widened
 only when it is named itself), except for `melos.yaml` and for a `pubspec.yaml` that does not parse on either side of
