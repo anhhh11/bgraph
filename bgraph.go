@@ -6,7 +6,11 @@ package bgraph
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
@@ -194,6 +198,9 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 		}
 		in.HeadTree = wt
 		for _, f := range change.Files {
+			if localRules(f) {
+				continue
+			}
 			in.Changed = append(in.Changed, selector.Changed{Path: f.Path, Status: byte(f.Status), OldMode: f.OldMode, NewMode: f.NewMode})
 		}
 	} else {
@@ -216,12 +223,8 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 	if in.Changed == nil && !ch.Worktree && ch.Head != "" {
 		in.Changed = diffTrees(bt, in.HeadTree.(*gitx.CommitTree))
 	}
-	rf, rerr := loadRules(in.HeadTree)
+	rf, rulesKey, rerr := ix.loadRules(in.HeadTree)
 	in.Rules, in.RulesErr = rf, rerr
-	rulesKey := ""
-	if b, err := in.HeadTree.Read(rules.FileName); err == nil {
-		rulesKey = string(b)
-	}
 	for _, e := range Ecosystems(rf) {
 		in.Ecos = append(in.Ecos, memoEco{Ecosystem: e, m: &ix.memo, rules: rulesKey})
 	}
@@ -243,16 +246,29 @@ func Ecosystems(rf *rules.File) []eco.Ecosystem {
 	return withExclude([]eco.Ecosystem{node.New(rf), rust.New(rf), python.New(rf), dotnet.New(rf), jvm.New(rf), golang.New(rf), php.New(rf), ruby.New(rf), swift.New(), cpp.New(), dart.New(rf)}, rf)
 }
 
-func loadRules(t tree.Tree) (*rules.File, error) {
-	if !t.Has(rules.FileName) {
-		return nil, nil
+// loadRules reads bgraph.toml of tree t, or, when t has none, the one on disk at the repository root: a bgraph.toml that git
+// ignores or that is in no commit (a local configuration the repository does not share) still applies, in the working tree and
+// with Change.Head naming a commit without it. key is the content (memo key of the analyses), empty without a file.
+func (ix *Index) loadRules(t tree.Tree) (rf *rules.File, key string, err error) {
+	var b []byte
+	if t.Has(rules.FileName) {
+		if b, err = t.Read(rules.FileName); err != nil {
+			return nil, "", err
+		}
+	} else if b, err = os.ReadFile(filepath.Join(ix.repo.Root, rules.FileName)); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, "", nil
+		}
+		return nil, "", fmt.Errorf("%s: %w", rules.FileName, err)
 	}
-	b, err := t.Read(rules.FileName)
-	if err != nil {
-		return nil, err
-	}
-	return rules.Parse(rules.FileName, b)
+	rf, err = rules.Parse(rules.FileName, b)
+	return rf, string(b), err
 }
+
+// localRules: f is a bgraph.toml at the repository root that git does not track (untracked, not ignored). It is a local
+// configuration of this working tree, not a change of the code: it configures the selection (loadRules) and is not in its
+// change set, so it neither widens to full nor blocks Record. A tracked bgraph.toml that changes is a change like any other.
+func localRules(f gitx.ChangedFile) bool { return f.Untracked && f.Path == rules.FileName }
 
 func noBase(in selector.Input, detail string) Selection {
 	return Selection{Scope: model.TierFull, Base: in.Base, Head: in.Head, Changed: []string{},

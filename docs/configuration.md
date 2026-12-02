@@ -1,8 +1,9 @@
 # Configuration: `bgraph.toml`
 
-`bgraph.toml` is optional. Put it at the repository root and commit it. It declares what bgraph cannot infer from the
-code: dependencies no import expresses, generated files, runner-config keys computed by code, targets of dynamic imports,
-and conventional Ruby files reached through lazy constant lookup. It also holds a few settings.
+`bgraph.toml` is optional. Put it at the repository root and commit it, or keep it local (ignored or untracked: see the
+general rules). It declares what bgraph cannot infer from the code: dependencies no import expresses, generated files,
+runner-config keys computed by code, targets of dynamic imports, and conventional Ruby files reached through lazy constant
+lookup. It also holds a few settings.
 
 A complete annotated example is [`bgraph.example.toml`](bgraph.example.toml). Start from what bgraph reports:
 `bgraph unresolved` prints a ready-to-edit snippet next to every import or config key it could not read, and every
@@ -12,9 +13,13 @@ widening in `bgraph affected` output may carry a `suggest` snippet.
 
 - **Strict parsing.** Unknown keys and invalid values are errors. A `bgraph.toml` that does not parse or validate makes
   every selection `full` (`user_rule`), and the error says where.
-- **Read from the head tree.** The file of the tree being tested is used (the working tree by default).
-- **Changing the file** is a change like any other: unless a `[[rule]]` matches it, `bgraph.toml` is an unclaimed file
-  and widens to the project at the repository root (`unknown_file`), or to `full` when no project sits at the root.
+- **Read from the head tree.** The file of the tree being tested is used (the working tree by default). When that tree has
+  no `bgraph.toml` (the file is git-ignored, untracked, or absent from the commit `--head` names), the file on disk at the
+  repository root is used: a local configuration that the repository does not share still applies.
+- **Changing the file** is a change like any other once git tracks it: unless a `[[rule]]` matches it, `bgraph.toml` is an
+  unclaimed file and widens to the project at the repository root (`unknown_file`), or to `full` when no project sits at the
+  root. An untracked or ignored `bgraph.toml` is local configuration, not a change: it is left out of the change set and does
+  not make `bgraph record` see a dirty working tree.
 - **Paths** are repo-relative with forward slashes. The single-path keys of `[[config]]` and `[[dynamic]]` (`file`,
   alias targets, `sources`, `ignore_paths`) must stay inside the repository; a path that leaves it is an error.
 - **Globs**: `*` (within one path segment), `**` (any depth), `?`, `[abc]`, `[!a]`, `{a,b}`; case-sensitive. A pattern

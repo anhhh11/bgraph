@@ -41,7 +41,7 @@ func (ix *Index) analyzeRev(ctx context.Context, rev string) (*analyzed, error) 
 		}
 		t = ct
 	}
-	rf, err := loadRules(t)
+	rf, rulesKey, err := ix.loadRules(t)
 	if err != nil {
 		return nil, err
 	}
@@ -50,10 +50,6 @@ func (ix *Index) analyzeRev(ctx context.Context, rev string) (*analyzed, error) 
 		return nil, err
 	}
 	defer ix.cache.Flush()
-	rulesKey := ""
-	if b, err := t.Read(rules.FileName); err == nil {
-		rulesKey = string(b)
-	}
 	out := &analyzed{Tree: t, Rules: rf}
 	for _, e := range Ecosystems(rf) {
 		a, err := memoEco{Ecosystem: e, m: &ix.memo, rules: rulesKey}.Analyze(ctx, t, ix.cache)

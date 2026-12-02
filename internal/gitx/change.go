@@ -20,6 +20,9 @@ type ChangedFile struct {
 	Status  Status
 	OldMode string
 	NewMode string
+	// Untracked: the file exists only in the working tree, git does not track it (status '?'), and no tracked entry of base
+	// or the index has its path.
+	Untracked bool
 }
 
 // Change is the set of changes between base and the working tree.
@@ -91,8 +94,10 @@ func (r *Repo) Snapshot(ctx context.Context, base string) (Change, *WorkTree, er
 	for _, p := range ls.untracked {
 		if strings.HasSuffix(p, "/") {
 			addChange(files, ChangedFile{Path: strings.TrimRight(p, "/"), Status: 'A', OldMode: "000000", NewMode: "160000"})
-		} else {
+		} else if _, tracked := files[p]; tracked {
 			addChange(files, ChangedFile{Path: p, Status: 'A', OldMode: "000000", NewMode: "100644"})
+		} else {
+			files[p] = ChangedFile{Path: p, Status: 'A', OldMode: "000000", NewMode: "100644", Untracked: true}
 		}
 	}
 	ch := Change{Base: base, Files: make([]ChangedFile, 0, len(files))}

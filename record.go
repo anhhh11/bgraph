@@ -207,6 +207,7 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	if err != nil {
 		return sum, err
 	}
+	change.Files = slices.DeleteFunc(change.Files, localRules)
 	if len(change.Files) > 0 && !opt.AllowDirty {
 		ex := make([]string, 0, 3)
 		for i, f := range change.Files {
@@ -221,7 +222,7 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	if opt.Out == "" && ix.stateDir == "" {
 		return sum, errors.New("no state directory to store records in (use --out)")
 	}
-	rf, err := loadRules(wt)
+	rf, _, err := ix.loadRules(wt)
 	if err != nil {
 		return sum, err
 	}
