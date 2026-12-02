@@ -51,6 +51,10 @@ type RecordOptions struct {
 	BuildArgs []string
 	// KeepLogs keeps the JVM collector logs (for debugging; they are removed by default).
 	KeepLogs bool
+	// Resume (Go): do not run again the test functions whose stored record (in the state directory, or Out) is still current at
+	// the recorded tree: same environment and collector, passed, dependencies unchanged. Their records stay as they are. With a
+	// recording cancelled midway (whose finished records are stored), the next Resume run only runs what is left.
+	Resume bool
 	// Progress is called after each unit.
 	Progress func(done, total int, rec DynamicRecord, elapsed time.Duration, tail string)
 }
@@ -59,6 +63,7 @@ type RecordOptions struct {
 type RecordSummary struct {
 	Ecos       []string       `json:"ecos"`
 	Units      int            `json:"units"`
+	Reused     int            `json:"reused,omitempty"` // test functions not run because their record is current (Resume)
 	Recorded   int            `json:"recorded"`
 	Complete   int            `json:"complete"`   // complete and passed: usable at the recorded commit
 	Incomplete int            `json:"incomplete"` // not complete (passed or not)
@@ -181,7 +186,8 @@ func recordEcos(opt RecordOptions, rf *rules.File, an *analyzed) ([]string, erro
 }
 
 // Record runs every test unit of the working tree in its own process (tree) with the collector of its ecosystem and stores the
-// records (docs/dynamic-layer.md §4, §8). It refuses a working tree that differs from HEAD unless AllowDirty.
+// records (docs/dynamic-layer.md §4, §8). It refuses a working tree that differs from HEAD unless AllowDirty. When ctx is
+// cancelled, the records already made (Go: those of the test functions that finished) are stored before the error is returned.
 func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, error) {
 	t0 := time.Now()
 	sum := RecordSummary{Reasons: map[string]int{}}
@@ -231,6 +237,9 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	now := time.Now()
 	stores := map[string][]dynamic.Record{}
 	var all []dynamic.Record
+	// stopped: ctx was cancelled; the records made so far (an ecosystem may hand back those of the units that finished) are
+	// stored and the cancellation is returned.
+	var stopped error
 	for _, e := range ecos {
 		var recs []dynamic.Record
 		var skipped []string
@@ -251,7 +260,7 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 			recs, skipped, err = ix.recordGo(ctx, opt, rf, an, wt, head, now, keep, &sum)
 		}
 		sum.Skipped = append(sum.Skipped, skipped...)
-		if err != nil {
+		if err != nil && ctx.Err() == nil {
 			return sum, err
 		}
 		if len(recs) > 0 {
@@ -259,8 +268,15 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 			stores[e] = recs
 			all = append(all, recs...)
 		}
+		if err != nil {
+			stopped = err
+			break
+		}
 	}
-	if sum.Units == 0 {
+	if stopped != nil && len(all) == 0 {
+		return sum, stopped
+	}
+	if stopped == nil && sum.Units == 0 && sum.Reused == 0 {
 		return sum, errors.New("no test unit to record")
 	}
 	for _, r := range all {
@@ -283,9 +299,14 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 			sum.Toolchain[t]++
 		}
 	}
+	err = nil // the loop's error is in stopped
 	if opt.Out != "" {
 		sum.Store = opt.Out
-		err = dynamic.Save(opt.Out, dynamic.Merge(nil, all))
+		var old []dynamic.Record
+		if opt.Resume {
+			old, _ = dynamic.Load(opt.Out) // the records Resume did not run again
+		}
+		err = dynamic.Save(opt.Out, dynamic.Merge(old, all))
 	} else {
 		var paths []string
 		for _, e := range sum.Ecos {
@@ -300,6 +321,9 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 		sum.Store = strings.Join(paths, ", ")
 	}
 	sum.Elapsed = time.Since(t0)
+	if stopped != nil {
+		return sum, errors.Join(stopped, err)
+	}
 	return sum, err
 }
 

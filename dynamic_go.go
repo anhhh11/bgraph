@@ -171,8 +171,27 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 		return nil, nil, err
 	}
 	env := godyn.Fingerprint(probe, opt.BuildArgs, opt.Env)
+	// Resume: the test functions whose stored record is still current are not run again (their record stays in the store).
+	var current map[string]bool
+	if opt.Resume {
+		store := opt.Out
+		if store == "" {
+			store = dynamic.StorePath(ix.stateDir, godyn.Eco)
+		}
+		old, _ := dynamic.Load(store)
+		current = godyn.Current(old, env, wt)
+	}
 	ropt := godyn.RunOptions{Go: exe, Probe: probe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: opt.Jobs,
-		Env: opt.Env, BuildArgs: opt.BuildArgs, Keep: func(unit, sub string) bool { return keep(unit) || keep(sub) }}
+		Env: opt.Env, BuildArgs: opt.BuildArgs, Keep: func(unit, sub string) bool {
+			if !keep(unit) && !keep(sub) {
+				return false
+			}
+			if current[sub] {
+				sum.Reused++ // Keep is called once per listed function, from one goroutine
+				return false
+			}
+			return true
+		}}
 	if ropt.Jobs <= 0 {
 		ropt.Jobs = godyn.DefaultJobs()
 	}
@@ -202,7 +221,10 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 		}
 	}
 	pkgs, outs, err := godyn.Collect(ctx, ropt, units)
-	if err != nil {
+	// Cancelled while the functions ran: the records of the functions that finished are kept (and stored by Record), so that a
+	// later run with Resume does not run them again.
+	partial := err != nil && ctx.Err() != nil && len(outs) > 0
+	if err != nil && !partial {
 		return nil, nil, err
 	}
 	var recs []dynamic.Record
@@ -219,7 +241,7 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 			sum.Warnings = append(sum.Warnings, p.Unit.ID+": "+p.Err+" (no record: the package will not be narrowed)")
 			continue
 		}
-		if !recorded[p.Unit.ID] && !keep(p.Unit.ID) {
+		if !recorded[p.Unit.ID] && (partial || !keep(p.Unit.ID)) {
 			continue
 		}
 		r := godyn.ListRecordOf(p, wt, env, head, now, data(p.Unit))
@@ -228,5 +250,5 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 		}
 		recs = append(recs, r)
 	}
-	return recs, skipped, nil
+	return recs, skipped, err
 }

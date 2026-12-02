@@ -418,7 +418,8 @@ func build(ctx context.Context, opt RunOptions, dir string, i int, p *Package) {
 
 // Collect builds every unit's test binary, lists its test functions, then runs each kept function alone in a process tree of
 // its own.
-// It returns the packages (in the order of units) and the outcomes of the functions (by package, then name).
+// It returns the packages (in the order of units) and the outcomes of the functions (by package, then name). When ctx is done
+// while the functions run, the error is ctx's and the outcomes are those of the runs that finished before.
 func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]*Package, []Outcome, error) {
 	if why := CheckFlags(opt.BuildArgs, GOFLAGS(opt.Env)); why != "" {
 		return nil, nil, errors.New(why)
@@ -464,6 +465,7 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]*Package, []O
 		}
 	}
 	outs := make([]Outcome, len(jobsList))
+	finished := make([]bool, len(jobsList))
 	var mu sync.Mutex
 	done := 0
 	parallel(ctx, jobs, len(jobsList), func(i int) {
@@ -474,6 +476,8 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]*Package, []O
 		mu.Lock()
 		defer mu.Unlock()
 		outs[i] = o
+		// A run that ends after ctx is done may have been killed by the cancellation: its outcome says nothing about the test.
+		finished[i] = ctx.Err() == nil
 		done++
 		if left[j.p]--; left[j.p] == 0 {
 			os.Remove(j.p.bin)
@@ -482,7 +486,17 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]*Package, []O
 			opt.Progress(done, len(jobsList), o)
 		}
 	})
-	return pkgs, outs, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		// Cancelled: hand back the outcomes of the runs that finished before, so that the caller can keep them.
+		var kept []Outcome
+		for i, o := range outs {
+			if finished[i] {
+				kept = append(kept, o)
+			}
+		}
+		return pkgs, kept, err
+	}
+	return pkgs, outs, nil
 }
 
 // parallel runs f(0..n-1) on jobs goroutines, stopping to hand out work when ctx is done.

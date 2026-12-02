@@ -2,6 +2,7 @@ package bgraph
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -400,6 +401,107 @@ func TestRecordGoIntegration(t *testing.T) {
 	s = check("stale data", map[string]unitRun{"go:shop": whole, "go:report": whole})
 	if !strings.Contains(notes(s), "stale") {
 		t.Errorf("stale data notes %s", notes(s))
+	}
+}
+
+// TestRecordGoCancelResume: a cancelled recording stores the records of the functions that finished (not the one the cancellation
+// interrupted), and Resume runs only the functions without a current record.
+func TestRecordGoCancelResume(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds instrumented test binaries")
+	}
+	goExe, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOTOOLCHAIN", "local")
+	root := testRepo(t, map[string]string{
+		"go.mod":                 "module example.com/shop\n\ngo 1.21\n",
+		"shop/cart.go":           goCart,
+		"shop/price.go":          goPrice,
+		"shop/cart_test.go":      goCartTest,
+		"report/report.go":       "package report\n\nimport \"example.com/shop/shop\"\n\n// Render renders a cart.\nfunc Render() string {\n\treturn shop.Describe(shop.Cart{Items: []int{1, 2}})\n}\n",
+		"report/report_test.go":  goReportTest,
+		"report/testdata/a.json": "{}\n",
+		"lint/lint.go":           goLint,
+		"lint/lint_test.go":      goLintTest,
+	})
+	state := t.TempDir()
+	ix, err := Open(context.Background(), root, Options{MemoryOnly: true, StateDir: state, Go: goExe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	funcs := func() map[string]dynamic.Record {
+		t.Helper()
+		recs, warn := dynamic.Load(dynamic.StorePath(state, "go"))
+		if len(warn) > 0 {
+			t.Fatal(warn)
+		}
+		m := map[string]dynamic.Record{}
+		for _, r := range recs {
+			if strings.Contains(r.Unit, "#") {
+				m[r.Unit] = r
+			}
+		}
+		return m
+	}
+
+	// One job: the first function finishes, the progress callback cancels; the function already handed out when the
+	// cancellation came is killed and must not be stored.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sum, err := ix.Record(ctx, RecordOptions{Eco: "go", Jobs: 1, Timeout: 5 * time.Minute,
+		Progress: func(done, _ int, _ DynamicRecord, _ time.Duration, _ string) {
+			if done == 1 {
+				cancel()
+			}
+		}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled recording: %v", err)
+	}
+	first := funcs()
+	if len(first) != 1 || sum.Recorded != 2 { // one function record and its package's function list
+		t.Fatalf("after cancel: %d function records %v, summary %+v", len(first), first, sum)
+	}
+	for u, r := range first {
+		if !r.Pass {
+			t.Fatalf("stored record of %s did not pass: %s", u, r.Incomplete)
+		}
+	}
+
+	// Resume: the stored function is not run again, the 9 others are.
+	ctx = context.Background()
+	sum, err = ix.Record(ctx, RecordOptions{Eco: "go", Jobs: 2, Timeout: 5 * time.Minute, Resume: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Reused != 1 || sum.Units != 9 || len(funcs()) != 10 {
+		t.Fatalf("resume: summary %+v, %d function records", sum, len(funcs()))
+	}
+	for u, r := range first {
+		if got := funcs()[u]; !got.Recorded.Equal(r.Recorded) {
+			t.Errorf("%s was recorded again (%v, was %v)", u, got.Recorded, r.Recorded)
+		}
+	}
+
+	// Nothing changed: nothing runs, every record is current (incomplete ones included: TestExternal, TestEnv).
+	if sum, err = ix.Record(ctx, RecordOptions{Eco: "go", Jobs: 2, Timeout: 5 * time.Minute, Resume: true}); err != nil || sum.Units != 0 || sum.Reused != 10 {
+		t.Fatalf("resume of a current store: %v, summary %+v", err, sum)
+	}
+
+	// price.go changed: every function of shop compiles it and report's import it (TestSource also reads it); lint's does not.
+	if err := os.WriteFile(filepath.Join(root, "shop", "price.go"), []byte(strings.Replace(goPrice, "x * 2", "x + x", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum, err = ix.Record(ctx, RecordOptions{Eco: "go", Jobs: 2, Timeout: 5 * time.Minute, Resume: true, AllowDirty: true})
+	if err != nil || sum.Units != 9 || sum.Reused != 1 {
+		t.Fatalf("resume after a change: %v, summary %+v", err, sum)
 	}
 }
 

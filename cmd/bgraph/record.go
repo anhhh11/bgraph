@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"strings"
 	"time"
 
@@ -31,6 +33,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	jobs := fs.Int("jobs", 0, "units run in parallel (default: half the CPUs for Python, a quarter for Node; jvm and dotnet: parallel test JVMs or test hosts, default min(4, CPUs/2))")
 	timeout := fs.Duration("timeout", 10*time.Minute, "per-unit timeout (a unit that times out gets an incomplete record)")
 	allowDirty := fs.Bool("allow-dirty", false, "record a working tree that differs from HEAD")
+	resume := fs.Bool("resume", false, "go: do not run again the test functions whose stored record is still current (same environment, passed, dependencies unchanged); an interrupted recording stores what finished, so --resume continues it")
 	out := fs.String("out", "", "write the records to this JSONL file instead of the state directory (import elsewhere with `bgraph dynamic import`)")
 	quiet := fs.Bool("quiet", false, "no per-unit progress")
 	asJSON := fs.Bool("json", false, "print the summary in JSON")
@@ -44,7 +47,9 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "record: extra arguments: %v\n", fs.Args())
 		return 2
 	}
-	ctx := context.Background()
+	// Ctrl+C cancels the recording: the records of the units that finished are stored (Index.Record) before exiting.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -52,7 +57,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	}
 	defer ix.Close()
 	opt := bgraph.RecordOptions{Eco: *ecoName, Units: *units, Jobs: *jobs, Timeout: *timeout, AllowDirty: *allowDirty, Out: *out,
-		BuildArgs: strings.Fields(*buildArgs), KeepLogs: *keepLogs}
+		BuildArgs: strings.Fields(*buildArgs), KeepLogs: *keepLogs, Resume: *resume}
 	if !*quiet {
 		opt.Progress = func(done, total int, r bgraph.DynamicRecord, elapsed time.Duration, tail string) {
 			state := "complete"
@@ -78,6 +83,9 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	}
 	sum, err := ix.Record(ctx, opt)
 	if err != nil {
+		if sum.Recorded > 0 && ctx.Err() != nil {
+			fmt.Fprintf(stderr, "interrupted: %d records of the finished units stored in %s (continue with --resume)\n", sum.Recorded, sum.Store)
+		}
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
@@ -89,6 +97,9 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "commit: %s\nunits: %d\nrecorded: %d\ncomplete (and passed): %d\nincomplete: %d\nfailed: %d\nstore: %s\nelapsed: %s\n",
 		sum.Commit, sum.Units, sum.Recorded, sum.Complete, sum.Incomplete, sum.Failed, sum.Store, sum.Elapsed.Round(time.Millisecond))
+	if sum.Reused > 0 {
+		fmt.Fprintf(stdout, "reused (record still current, not run): %d\n", sum.Reused)
+	}
 	if len(sum.Toolchain) > 0 {
 		fmt.Fprintln(stdout, "native toolchain addons loaded (accepted, docs/dynamic-layer.md §8.3):")
 		for _, k := range bgraph.SortedReasons(sum.Toolchain) {

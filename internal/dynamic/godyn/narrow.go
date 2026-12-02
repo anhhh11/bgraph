@@ -215,6 +215,42 @@ func latest(recs []dynamic.Record, env string) map[string]dynamic.Record {
 	return byUnit
 }
 
+// Current returns the sub-unit IDs of the test functions whose latest record for environment env is still current in tree t:
+// made by this collector, passed, every dependency unchanged in t and every package directory of its build closure holding the
+// same .go files. Running such a function again would produce the same record, so a resumed recording skips it. Completeness is
+// not required: an incomplete record never narrows, and recording it again (same binary, same inputs) gives the same verdict.
+func Current(recs []dynamic.Record, env string, t tree.Tree) map[string]bool {
+	out := map[string]bool{}
+	var goByDir map[string][]string
+	for unit, r := range latest(recs, env) {
+		if !strings.Contains(unit, "#") || r.Collector != CollectorID || !r.Pass || len(r.Deps) == 0 {
+			continue
+		}
+		stale := false
+		for f, k := range r.Deps {
+			if !t.Has(f) || t.Key(f) != k {
+				stale = true
+				break
+			}
+		}
+		if stale {
+			continue
+		}
+		if goByDir == nil {
+			goByDir = map[string][]string{}
+			for _, f := range t.Files() {
+				if strings.HasSuffix(f, ".go") && !strings.HasSuffix(f, "_test.go") {
+					goByDir[path.Dir(f)] = append(goByDir[path.Dir(f)], f)
+				}
+			}
+		}
+		if sameGoFiles(r, goByDir) == "" {
+			out[unit] = true
+		}
+	}
+	return out
+}
+
 // keepReason returns why the usable record rec of a test function keeps it for the changed files, "" when none of the changed
 // functions it compiled ran and no line it executed moves.
 func keepReason(rec dynamic.Record, changed []Changed) string {
