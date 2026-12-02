@@ -504,7 +504,10 @@ func (ix *Index) ImportRecords(file string) (int, []string, error) {
 
 // DynamicStatus describes the record store of one ecosystem against HEAD.
 type DynamicStatus struct {
-	Eco        string         `json:"eco"`
+	Eco string `json:"eco"`
+	// Enabled: eco is in bgraph.toml [dynamic_layer] ecosystems (the configuration in effect, local file included): selections
+	// narrow it by default, so missing or stale records cost narrowing.
+	Enabled    bool           `json:"enabled"`
 	Store      string         `json:"store"`
 	Records    int            `json:"records"`
 	Units      int            `json:"units"`       // distinct units with a record
@@ -548,6 +551,7 @@ func (ix *Index) DynamicStatusOf(ctx context.Context, eco string) (DynamicStatus
 	if err != nil {
 		return st, err
 	}
+	st.Enabled = an.Rules != nil && slices.Contains(an.Rules.Dynamic.Ecosystems, eco)
 	for _, a := range an.Analyses {
 		for _, u := range a.Tests {
 			if u.Eco == eco && !u.Whole {

@@ -104,3 +104,29 @@ func TestLocalRulesFile(t *testing.T) {
 		}
 	})
 }
+
+// DynamicStatus.Enabled follows [dynamic_layer] ecosystems of the configuration in effect, a git-ignored bgraph.toml included.
+func TestDynamicStatusEnabled(t *testing.T) {
+	for _, c := range []struct {
+		toml string
+		want bool
+	}{{"[dynamic_layer]\necosystems = [\"go\"]\n", true}, {"[dynamic_layer]\necosystems = [\"python\"]\n", false}, {"", false}} {
+		root := excludeRepo(t, "")
+		if c.toml != "" {
+			writeIn(t, root, ".git/info/exclude", "/bgraph.toml\n")
+			writeIn(t, root, "bgraph.toml", c.toml)
+		}
+		ix, err := Open(context.Background(), root, Options{MemoryOnly: true, StateDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := ix.DynamicStatusOf(context.Background(), "go")
+		ix.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Enabled != c.want || st.TestUnits == 0 || st.Records != 0 {
+			t.Errorf("%q: enabled=%v test units=%d records=%d, want enabled=%v", c.toml, st.Enabled, st.TestUnits, st.Records, c.want)
+		}
+	}
+}
