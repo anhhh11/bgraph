@@ -41,6 +41,7 @@ type RunOptions struct {
 	Jobs      int
 	Env       []string // extra KEY=VALUE for the go command and the test processes
 	BuildArgs []string // extra build arguments (-tags, -race...) of go list and go test -c
+	TestArgs  []string // extra test-binary arguments (-test.short...) of each test function's run
 	// Keep reports whether a test function (sub-unit ID "go:<dir>#<Name>") is recorded (nil: every one).
 	Keep func(unit, sub string) bool
 	// Progress is called after each test function (serialized).
@@ -589,8 +590,9 @@ func runFunc(ctx context.Context, opt RunOptions, covdata []string, spawn *spawn
 	}
 	rctx, cancel := context.WithTimeout(ctx, opt.Timeout+time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(rctx, p.bin, "-test.run=^"+name+"$", "-test.count=1", "-test.v=true", "-test.paniconexit0",
-		"-test.gocoverdir="+covDir, "-test.timeout="+opt.Timeout.String())
+	runArgs := append([]string{"-test.run=^" + name + "$", "-test.count=1", "-test.v=true", "-test.paniconexit0",
+		"-test.gocoverdir=" + covDir, "-test.timeout=" + opt.Timeout.String()}, opt.TestArgs...)
+	cmd := exec.CommandContext(rctx, p.bin, runArgs...)
 	cmd.Dir = opt.abs(p.Unit.Dir)
 	// As go test does: GOROOT/bin first on PATH (a test that runs "go" gets the same toolchain).
 	cmd.Env = append(withPathFirst(goEnv(opt.Env), filepath.Join(opt.Probe.Get("GOROOT"), "bin")), "GOCOVERDIR="+covDir)

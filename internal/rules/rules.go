@@ -186,7 +186,78 @@ type File struct {
 	Index        Index        // [index]
 	Dynamic      DynamicLayer // [dynamic_layer]
 	Lockfile     Lockfile     // [lockfile]
-	Path         string       // path of the file read; empty if there is no file
+	// RunnerArgs and RunnerEnv: [runner_args] and [runner_env], by "<runner>" or "<runner>@<project directory>" (see
+	// bgraph.Options.RunnerArgs).
+	RunnerArgs map[string][]string
+	RunnerEnv  map[string][]string
+	Path       string // path of the file read; empty if there is no file
+}
+
+// RunnerArgsTable returns [runner_args] (nil when f is nil).
+func (f *File) RunnerArgsTable() map[string][]string {
+	if f == nil {
+		return nil
+	}
+	return f.RunnerArgs
+}
+
+// RunnerEnvTable returns [runner_env] (nil when f is nil).
+func (f *File) RunnerEnvTable() map[string][]string {
+	if f == nil {
+		return nil
+	}
+	return f.RunnerEnv
+}
+
+var (
+	runnerNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+	envNameRe    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
+
+// ValidRunnerName reports whether s is a runner name (go, pytest, node-test...).
+func ValidRunnerName(s string) bool { return runnerNameRe.MatchString(s) }
+
+// ValidEnvEntry reports whether e is KEY=VALUE with a valid variable name.
+func ValidEnvEntry(e string) bool {
+	k, _, ok := strings.Cut(e, "=")
+	return ok && envNameRe.MatchString(k)
+}
+
+// NormRunnerProject normalizes the project directory of a "<runner>@<project>" key: repo-relative, forward slashes, no "./" prefix
+// nor trailing slash, "." for the root. "" when p is not such a directory (absolute, backslash, "..", empty).
+func NormRunnerProject(p string) string {
+	if p == "" || strings.Contains(p, "\\") || path.IsAbs(p) || (len(p) > 1 && p[1] == ':') {
+		return ""
+	}
+	c := path.Clean(p)
+	if c == ".." || strings.HasPrefix(c, "../") {
+		return ""
+	}
+	return c
+}
+
+// parseRunnerTable validates a [runner_args] / [runner_env] table.
+func parseRunnerTable(name, table string, m map[string][]string, env bool) (map[string][]string, error) {
+	if len(m) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]string, len(m))
+	for k, v := range m {
+		run, proj, at := strings.Cut(k, "@")
+		if !ValidRunnerName(run) || at && NormRunnerProject(proj) == "" {
+			return nil, fmt.Errorf("%s: %s: invalid key %q (want <runner> or <runner>@<project directory>)", name, table, k)
+		}
+		if at {
+			k = run + "@" + NormRunnerProject(proj)
+		}
+		for _, e := range v {
+			if env && !ValidEnvEntry(e) {
+				return nil, fmt.Errorf("%s: %s.%s: %q is not KEY=VALUE", name, table, k, e)
+			}
+		}
+		out[k] = v
+	}
+	return out, nil
 }
 
 // Lockfile levels (docs/lockfiles.md).
@@ -262,6 +333,8 @@ type rawFile struct {
 	Lockfile struct {
 		Level string `toml:"level"`
 	} `toml:"lockfile"`
+	RunnerArgs map[string][]string `toml:"runner_args"`
+	RunnerEnv  map[string][]string `toml:"runner_env"`
 }
 
 // Load reads <root>/bgraph.toml. No file → an empty File with defaults, no error.
@@ -525,6 +598,13 @@ func Parse(name string, data []byte) (*File, error) {
 			f.Index.Exclude = append(f.Index.Exclude, p)
 			f.Index.RawExclude = append(f.Index.RawExclude, g)
 		}
+	}
+	var err error
+	if f.RunnerArgs, err = parseRunnerTable(name, "runner_args", raw.RunnerArgs, false); err != nil {
+		return nil, err
+	}
+	if f.RunnerEnv, err = parseRunnerTable(name, "runner_env", raw.RunnerEnv, true); err != nil {
+		return nil, err
 	}
 	dl := raw.DynamicLayer
 	for _, e := range dl.Ecosystems {

@@ -43,6 +43,7 @@ type RunOptions struct {
 	Jobs    int
 	Trust   bool     // trust_native_env
 	Env     []string // extra environment (KEY=VALUE); not fingerprinted
+	Args    []string // runner arguments (bgraph.toml [runner_args]) for each unit's runner command (Args)
 	// Progress is called after each unit (serialized).
 	Progress func(done, total int, o Outcome)
 }
@@ -170,14 +171,18 @@ func versionAtLeast(v string, major, minor int) bool {
 }
 
 // Args returns the arguments after the node executable that run unit u alone (docs/dynamic-layer.md §8.1). bin is the runner's JS
-// entry point and version its package version (unused for node-test). file is the unit's file relative to the project.
-func Args(runner, bin, version, file string) ([]string, error) {
+// entry point and version its package version (unused for node-test). file is the unit's file relative to the project. extra are
+// runner arguments (bgraph.toml [runner_args]): right after the file operand and before bgraph's own flags, so that an option
+// taking a value or a list (jest's --selectProjects) cannot take the operand, and bgraph's flags, given last, keep their values;
+// node --test takes them before the file, node's own options having to precede it.
+func Args(runner, bin, version, file string, extra ...string) ([]string, error) {
 	if strings.HasPrefix(file, "-") {
 		file = "./" + file
 	}
 	switch runner {
 	case "vitest":
-		a := []string{bin, "run", file, "--coverage.enabled=false", "--reporter=dot"}
+		a := append([]string{bin, "run", file}, extra...)
+		a = append(a, "--coverage.enabled=false", "--reporter=dot")
 		if versionAtLeast(version, 4, 1) {
 			a = append(a, "--update=none")
 		}
@@ -189,11 +194,12 @@ func Args(runner, bin, version, file string) ([]string, error) {
 		}
 		return a, nil
 	case "jest":
-		return []string{bin, "--runTestsByPath", file, "-i", "--ci", "--no-cache", "--no-watchman", "--coverage=false"}, nil
+		a := append([]string{bin, "--runTestsByPath", file}, extra...)
+		return append(a, "-i", "--ci", "--no-cache", "--no-watchman", "--coverage=false"), nil
 	case "mocha", "ava":
-		return []string{bin, file}, nil
+		return append([]string{bin, file}, extra...), nil
 	case "node-test":
-		return []string{"--test", file}, nil
+		return append(append([]string{"--test"}, extra...), file), nil
 	}
 	return nil, fmt.Errorf("runner %s is not supported by the Node collector", runner)
 }
@@ -229,7 +235,7 @@ func runUnit(ctx context.Context, opt RunOptions, dir string, u Unit) (o Outcome
 		}
 		file = r
 	}
-	args, err := Args(u.Runner, bin, version, file)
+	args, err := Args(u.Runner, bin, version, file, opt.Args...)
 	if err != nil {
 		o.Err = err.Error()
 		return o

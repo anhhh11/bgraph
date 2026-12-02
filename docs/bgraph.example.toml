@@ -293,3 +293,17 @@ reason = "The test environment loads these services lazily through ordinary Ruby
 [options]
 max_changed = 5000
 # nested_global_inputs = "full"
+
+# ---------------------------------------------------------------------------------------------------------------------
+# [runner_args] / [runner_env]
+#   What your test command adds to a runner (build tags, markers, profiles, environment). Keys: a runner name ("go",
+#   "pytest", "jest", "maven"...) or "<runner>@<project directory>" (wins). The dynamic layer records each unit with them
+#   and uses a record only while they are unchanged; neutral flags (-v, -count=1, -timeout...) are ignored.
+# ---------------------------------------------------------------------------------------------------------------------
+
+# [runner_args]
+# go = ["-tags=integration"]
+# "pytest@services/api" = ["-m", "not slow"]
+#
+# [runner_env]
+# go = ["CGO_ENABLED=0"]

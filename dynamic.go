@@ -201,6 +201,7 @@ func (ix *Index) applyDynamic(ctx context.Context, ch Change, in selector.Input,
 			sel = dynamic.Skip(sel, eco, msg)
 			continue
 		}
+		recs = rekey(recs, ix.selectedKeys(in.Rules, sel.Tests), func(string) string { return env }) // runner arguments (runnerargs.go)
 		bt := in.BaseTree
 		sel = dynamic.Narrow(sel, changes, dynamic.Params{Eco: eco, Collector: collector, Env: env, Records: recs, UnitEco: res.UnitEco,
 			BaseOID: func(p string) string {

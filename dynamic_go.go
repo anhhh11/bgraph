@@ -105,6 +105,7 @@ func (ix *Index) applyGoTests(ctx context.Context, in selector.Input, res select
 			tainted[t.Unit] = true
 		}
 	}
+	recs = rekey(recs, ix.selectedKeys(in.Rules, sel.Tests), func(string) string { return env }) // runner arguments (runnerargs.go)
 	return godyn.Narrow(sel, godyn.Params{Env: env, Records: recs, Base: in.BaseTree, Head: in.HeadTree, UnitEco: res.UnitEco,
 		Changed: changed, Tainted: tainted})
 }
@@ -162,7 +163,7 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 	if len(units) == 0 {
 		return nil, nil, nil
 	}
-	if why := godyn.CheckFlags(opt.BuildArgs, godyn.GOFLAGS(opt.Env)); why != "" {
+	if why := godyn.CheckFlags(opt.buildArgs(), godyn.GOFLAGS(opt.runEnv())); why != "" {
 		return nil, nil, fmt.Errorf("go: %s", why)
 	}
 	// The build and the test processes get opt.Env: the probe and the fingerprint see the same environment.
@@ -170,7 +171,8 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 	if err != nil {
 		return nil, nil, err
 	}
-	env := godyn.Fingerprint(probe, opt.BuildArgs, opt.Env)
+	// Runner arguments are mixed in as a key (runnerargs.go), like the selection does: the base fingerprint stays the plain one.
+	env := mixEnv(godyn.Fingerprint(probe, opt.BuildArgs, opt.Env), opt.runnerKey)
 	// Resume: the test functions whose stored record is still current are not run again (their record stays in the store).
 	var current map[string]bool
 	if opt.Resume {
@@ -182,7 +184,7 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 		current = godyn.Current(old, env, wt)
 	}
 	ropt := godyn.RunOptions{Go: exe, Probe: probe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: opt.Jobs,
-		Env: opt.Env, BuildArgs: opt.BuildArgs, Keep: func(unit, sub string) bool {
+		Env: opt.runEnv(), BuildArgs: opt.buildArgs(), TestArgs: opt.runnerTest, Keep: func(unit, sub string) bool {
 			if !keep(unit) && !keep(sub) {
 				return false
 			}

@@ -67,6 +67,7 @@ func (ix *Index) applyJVMClasses(ctx context.Context, in selector.Input, res sel
 	if err != nil {
 		return dynamic.Skip(sel, jvmdyn.Eco, "environment fingerprint: "+err.Error())
 	}
+	recs = rekey(recs, ix.selectedKeys(in.Rules, sel.Tests), func(string) string { return env }) // runner arguments (runnerargs.go)
 	return jvmdyn.Narrow(sel, jvmdyn.Params{Collector: collector, Env: env, Records: recs, Base: in.BaseTree, Head: in.HeadTree,
 		UnitEco: res.UnitEco})
 }
@@ -129,7 +130,7 @@ func (ix *Index) recordJVM(ctx context.Context, opt RecordOptions, rf *rules.Fil
 	var recs []dynamic.Record
 	for _, b := range jvmdyn.Builds(units, all) {
 		ropt := jvmdyn.RunOptions{Root: ix.repo.Root, TmpDir: tmp, JavaHome: home, Agent: agent, Jobs: jobs, Timeout: opt.Timeout,
-			Env: opt.Env, BuildArgs: opt.BuildArgs}
+			Env: opt.runEnv(), BuildArgs: opt.buildArgs()}
 		o, err := jvmdyn.Run(ctx, ropt, b)
 		if o.LogDir != "" && !opt.KeepLogs {
 			defer removeAll(o.LogDir)

@@ -66,6 +66,14 @@ type Options struct {
 	PHP string
 	// Go: go command of the dynamic layer, overriding bgraph.toml [dynamic_layer] go.
 	Go string
+	// RunnerArgs: arguments the caller adds to a test runner's command (-tags dev, -m "not slow"...), by runner ("go", "pytest",
+	// "jest"...) or "<runner>@<project directory>" (a project of a monorepo; wins over "<runner>"). They replace bgraph.toml
+	// [runner_args] entries with the same key. The dynamic layer records with them and uses a record only when they still match
+	// (docs/dynamic-layer.md "Runner arguments"); flags that only change reporting or scheduling (-v, -count=1...) are ignored.
+	RunnerArgs map[string][]string
+	// RunnerEnv: environment variables (KEY=VALUE) the caller sets for a test runner, same keys and rules as RunnerArgs (bgraph.toml
+	// [runner_env]).
+	RunnerEnv map[string][]string
 }
 
 // Index is the index of one repo. It keeps the scan cache between Select calls (the MCP server lives for the whole session).
@@ -92,6 +100,20 @@ func Open(ctx context.Context, root string, opt Options) (*Index, error) {
 	r, err := gitx.Open(ctx, root)
 	if err != nil {
 		return nil, err
+	}
+	for _, m := range []map[string][]string{opt.RunnerArgs, opt.RunnerEnv} {
+		for k := range m {
+			if !runnerKeyValid(k) {
+				return nil, fmt.Errorf("runner arguments: invalid key %q (want <runner> or <runner>@<project directory>)", k)
+			}
+		}
+	}
+	for k, env := range opt.RunnerEnv {
+		for _, e := range env {
+			if !rules.ValidEnvEntry(e) {
+				return nil, fmt.Errorf("runner environment %q: %q is not KEY=VALUE", k, e)
+			}
+		}
 	}
 	ix := &Index{repo: r, cache: scancache.New(), opt: opt, stateDir: opt.StateDir}
 	if !opt.MemoryOnly {

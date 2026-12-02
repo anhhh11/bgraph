@@ -91,6 +91,7 @@ func (ix *Index) applyRubyMethods(ctx context.Context, in selector.Input, res se
 	if why != "" {
 		return rubySkip(sel, res.UnitEco, why)
 	}
+	recs = rekey(recs, ix.selectedKeys(in.Rules, sel.Tests), func(string) string { return env }) // runner arguments (runnerargs.go)
 	return rbdyn.Narrow(sel, rbdyn.Params{Env: env, Records: recs, Base: in.BaseTree, UnitEco: res.UnitEco, Changed: changed})
 }
 
@@ -160,7 +161,8 @@ func (ix *Index) recordRuby(ctx context.Context, opt RecordOptions, rf *rules.Fi
 	for _, u := range todo {
 		byID[u.ID] = u
 	}
-	ropt := rbdyn.RunOptions{Ruby: exe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: jobs, Env: opt.Env}
+	ropt := rbdyn.RunOptions{Ruby: exe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: jobs, Env: opt.runEnv(),
+		Args: opt.runnerArgs}
 	if opt.Progress != nil {
 		ropt.Progress = func(done, total int, o rbdyn.Outcome) {
 			opt.Progress(done, total, rbdyn.RecordOf(o, byID[o.Unit], wt, ix.repo.Root, env, head, now), o.Elapsed, o.Tail)

@@ -64,6 +64,7 @@ type RunOptions struct {
 	Timeout time.Duration
 	Jobs    int
 	Env     []string // extra KEY=VALUE for the unit processes
+	Args    []string // runner arguments (bgraph.toml [runner_args]) for each test file's command (Argv)
 	Vendors []string // every Composer vendor directory of the repository (repo-relative): never dependencies
 	// Progress is called after each test file (serialized).
 	Progress func(done, total int, o Outcome)
@@ -90,8 +91,10 @@ func Check(p Probe) string {
 
 // Argv returns the command that records test file f of unit u, run from u's project directory: the runner as the runner
 // adapter runs a narrowed unit with one operand, plus the flags that keep it from writing reports and from reading or writing the
-// repository's result cache (cacheDir, outside the repository, replaces it).
-func Argv(u Unit, file, php, root, cacheDir string) ([]string, error) {
+// repository's result cache (cacheDir, outside the repository, replaces it). extra are runner arguments (bgraph.toml
+// [runner_args]: --group, -d, --testsuite...): after the configuration and before bgraph's own flags and the operand, so that
+// bgraph's flags, given last, keep their values and an option taking a value cannot take the operand.
+func Argv(u Unit, file, php, root, cacheDir string, extra ...string) ([]string, error) {
 	if u.Config == "" {
 		return nil, errors.New("no PHPUnit XML configuration")
 	}
@@ -113,6 +116,7 @@ func Argv(u Unit, file, php, root, cacheDir string) ([]string, error) {
 	if u.Runner == RunnerPest && len(u.RunnerPaths) == 1 {
 		argv = append(argv, "--test-directory="+relFrom(u.Project, u.RunnerPaths[0]))
 	}
+	argv = append(argv, extra...)
 	return append(argv, "--no-coverage", "--do-not-cache-result", "--cache-directory", cacheDir, "--no-logging", "--colors=never", f), nil
 }
 
@@ -379,7 +383,7 @@ func runFile(ctx context.Context, opt RunOptions, iniDir, outDir string, f FileU
 	o = Outcome{Unit: f.ID(), File: f.File, Exit: -1, Tests: -1}
 	t0 := time.Now()
 	defer func() { o.Elapsed = time.Since(t0) }()
-	argv, err := Argv(f.Unit, f.File, opt.PHP, opt.Root, filepath.Join(outDir, "cache"))
+	argv, err := Argv(f.Unit, f.File, opt.PHP, opt.Root, filepath.Join(outDir, "cache"), opt.Args...)
 	if err != nil {
 		o.Err = err.Error()
 		return o

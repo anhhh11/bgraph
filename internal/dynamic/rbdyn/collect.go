@@ -45,6 +45,7 @@ type RunOptions struct {
 	Timeout time.Duration
 	Jobs    int
 	Env     []string // extra KEY=VALUE for the unit processes
+	Args    []string // runner arguments (bgraph.toml [runner_args]) for each unit's command (Argv)
 	// Progress is called after each unit (serialized).
 	Progress func(done, total int, o Outcome)
 }
@@ -154,8 +155,11 @@ func rubyConfig(c string) (gemfile string, libs []string) {
 
 // Argv returns the command that runs unit u as the runner adapter does (internal/runner, rubyCommands), from u's project
 // directory, with the Ruby executable ruby: `bundle exec` goes through `ruby <bindir>/bundle` (or `ruby -S bundle`) so that the
-// process is Ruby itself.
-func Argv(u Unit, ruby string) ([]string, error) {
+// process is Ruby itself. extra are runner arguments (bgraph.toml [runner_args]): after the file for rspec and rails test, whose
+// option parsers take options anywhere (an option with an optional value, such as rails' --profile, would otherwise take the file);
+// for minitest they are Ruby interpreter options (-W0, -r<feature>, -I<dir>), before -e: the loader requires every argument after
+// it as a file, so Minitest's own options (-n, --seed) cannot be passed on that command line.
+func Argv(u Unit, ruby string, extra ...string) ([]string, error) {
 	gemfile, libs := rubyConfig(u.Config)
 	f := relFrom(u.Project, u.ID)
 	if strings.HasPrefix(f, "../") {
@@ -174,9 +178,9 @@ func Argv(u Unit, ruby string) ([]string, error) {
 	switch u.Runner {
 	case "rspec":
 		if gemfile != "" {
-			return append(script("bundle"), "exec", "rspec", f), nil
+			return append(append(script("bundle"), "exec", "rspec", f), extra...), nil
 		}
-		return append(script("rspec"), f), nil
+		return append(append(script("rspec"), f), extra...), nil
 	case "minitest":
 		var args []string
 		if gemfile != "" {
@@ -187,9 +191,10 @@ func Argv(u Unit, ruby string) ([]string, error) {
 		for _, l := range libs {
 			args = append(args, "-I"+l)
 		}
+		args = append(args, extra...)
 		return append(args, "-e", MinitestLoader, f), nil
 	case "rails":
-		return []string{ruby, "bin/rails", "test", f}, nil
+		return append([]string{ruby, "bin/rails", "test", f}, extra...), nil
 	}
 	return nil, fmt.Errorf("runner %q is not supported by the Ruby collector", u.Runner)
 }
@@ -278,7 +283,7 @@ func runUnit(ctx context.Context, opt RunOptions, lib, outDir string, u Unit) (o
 	o = Outcome{Unit: u.ID, Exit: -1, Tests: -1}
 	t0 := time.Now()
 	defer func() { o.Elapsed = time.Since(t0) }()
-	argv, err := Argv(u, opt.Ruby)
+	argv, err := Argv(u, opt.Ruby, opt.Args...)
 	if err != nil {
 		o.Err = err.Error()
 		return o

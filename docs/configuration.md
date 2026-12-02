@@ -42,6 +42,7 @@ there). Review narrowing entries like code, and re-check them when what they des
 | [`[dynamic_layer]`](#dynamic_layer) | narrowing | Python, Node, JVM, .NET, Ruby, PHP, Go | enable the record-based dynamic layer |
 | [`[lockfile]`](#lockfile) | narrowing at `L2` | Node, Rust, Python | lockfile comparison level |
 | [`[index]`](#index) | narrowing | all ecosystems | files bgraph must not analyze (vendored third-party trees) |
+| [`[runner_args]`, `[runner_env]`](#runner_args-and-runner_env) | – | dynamic layer | arguments and environment your test command adds to a runner |
 | [`[options]`](#options) | – (`nested_global_inputs = "subtree"`: narrowing) | selector | thresholds, scope of nested global inputs |
 
 ## `[[rule]]`
@@ -309,3 +310,32 @@ the excluded files would have shown is missed (an excluded file that runs or loa
 exclude = ["third_party/freeswitch/**", "third_party/fusionpbx/**"]
 reason = "vendored upstream trees; their suites run upstream and no test here goes through them"
 ```
+
+## `[runner_args]` and `[runner_env]`
+
+What your test command adds to a runner beyond the command bgraph composes: build tags, markers, profiles, environment
+variables. Keys are a runner name (`go`, `pytest`, `jest`, `vitest`, `mocha`, `node-test`, `rspec`, `minitest`,
+`phpunit`, `pest`, `maven`, `gradle`, `dotnet`…) or `"<runner>@<project directory>"` for one project of a monorepo (the
+directory of the unit's project, repo-relative; it wins over the plain runner key). Values are arrays of arguments, or of
+`KEY=VALUE` for `[runner_env]`.
+
+```toml
+[runner_args]
+go = ["-tags=integration"]
+"pytest@services/api" = ["-m", "not slow", "-p", "myplugin"]
+
+[runner_env]
+go = ["CGO_ENABLED=0"]
+```
+
+Library callers pass the same thing as `Options.RunnerArgs` / `Options.RunnerEnv`; an entry there replaces the
+`bgraph.toml` entry with the same key.
+
+They matter to the [dynamic layer](dynamic-layer.md#51-runner-arguments): such arguments can change which code a test
+loads (a file compiled only with `-tags integration`, a plugin, a marker), so the recorder runs each unit with its
+arguments and environment, and a record is used only while they are unchanged. Flags that only change how a run is
+reported, scheduled or timed (`-v`, `-count=1`, `-timeout`, `-n 4`, `--reporter`, `-B`…) are ignored, so adding one does
+not invalidate the records. Without the tables, a recording made without your build tags could narrow away a test that
+runs a tag-only file.
+
+bgraph does not append them to the commands of the run plan: the caller that runs the plan adds them, as it does today.

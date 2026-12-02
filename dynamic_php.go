@@ -108,8 +108,12 @@ func (ix *Index) applyPHPFiles(ctx context.Context, in selector.Input, res selec
 	}
 	changed = phpdyn.Downgrade(changed, phpdyn.CrossCheck(ctx, exe, files), checked)
 	envOf := ix.phpUnitEnvs(probe)
+	keys := ix.selectedKeys(in.Rules, sel.Tests) // runner arguments (runnerargs.go): part of each unit's environment
 	return phpdyn.Narrow(sel, phpdyn.Params{Records: recs, Base: in.BaseTree, UnitEco: res.UnitEco, Changed: changed,
-		Env: func(t model.SelectedTest) (string, string) { return envOf(t.BinDir) }})
+		Env: func(t model.SelectedTest) (string, string) {
+			env, why := envOf(t.BinDir)
+			return mixEnv(env, keys[t.Unit]), why
+		}})
 }
 
 // phpSkip returns sel with a dynamic_skipped warning for the PHP layer, and the reason on every PHP unit it would have considered
@@ -180,7 +184,7 @@ func (ix *Index) recordPHP(ctx context.Context, opt RecordOptions, rf *rules.Fil
 	envOf := ix.phpUnitEnvs(probe)
 	tmp := ix.tmpDir()
 	ropt := phpdyn.RunOptions{PHP: exe, Probe: probe, Root: ix.repo.Root, TmpDir: tmp, Timeout: opt.Timeout, Jobs: opt.Jobs,
-		Env: opt.Env, Vendors: vendors}
+		Env: opt.runEnv(), Vendors: vendors, Args: opt.runnerArgs}
 	if ropt.Jobs <= 0 {
 		ropt.Jobs = phpdyn.DefaultJobs()
 	}

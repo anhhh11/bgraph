@@ -57,6 +57,14 @@ type RecordOptions struct {
 	Resume bool
 	// Progress is called after each unit.
 	Progress func(done, total int, rec DynamicRecord, elapsed time.Duration, tail string)
+
+	// The runner arguments of the units being recorded (runnerargs.go), set per group of units by Record: they are applied to the
+	// runner but stay out of the base fingerprint, which the selection computes without them; runnerKey is mixed into it instead.
+	runnerKey   string
+	runnerEnv   []string // KEY=VALUE for the unit processes
+	runnerBuild []string // build arguments (go list / go test -c, Maven/Gradle, dotnet build/test)
+	runnerArgs  []string // arguments of the runner command of each unit (pytest, Node runners, RSpec/Minitest/Rails, PHPUnit/Pest)
+	runnerTest  []string // Go test-binary arguments (-test.short...)
 }
 
 // RecordSummary is the outcome of Index.Record.
@@ -243,22 +251,7 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	for _, e := range ecos {
 		var recs []dynamic.Record
 		var skipped []string
-		switch e {
-		case python.Name:
-			recs, skipped, err = ix.recordPython(ctx, opt, rf, an, wt, head, now, keep, &sum)
-		case node.Name:
-			recs, skipped, err = ix.recordNode(ctx, opt, rf, an, wt, head, now, keep, &sum)
-		case jvm.Name:
-			recs, skipped, err = ix.recordJVM(ctx, opt, rf, an, wt, head, now, keep, &sum)
-		case dotnetdyn.Eco:
-			recs, skipped, err = ix.recordDotnet(ctx, opt, an, wt, head, now, keep, &sum)
-		case rbdyn.Eco:
-			recs, skipped, err = ix.recordRuby(ctx, opt, rf, an, wt, head, now, keep, &sum)
-		case phpdyn.Eco:
-			recs, skipped, err = ix.recordPHP(ctx, opt, rf, an, wt, head, now, keep, &sum)
-		case godyn.Eco:
-			recs, skipped, err = ix.recordGo(ctx, opt, rf, an, wt, head, now, keep, &sum)
-		}
+		recs, skipped, err = ix.recordWithRunners(ctx, e, opt, rf, an, wt, head, now, keep, &sum)
 		sum.Skipped = append(sum.Skipped, skipped...)
 		if err != nil && ctx.Err() == nil {
 			return sum, err
@@ -356,7 +349,8 @@ func (ix *Index) recordPython(ctx context.Context, opt RecordOptions, rf *rules.
 	for _, u := range units {
 		byID[u.ID] = u
 	}
-	ropt := pydyn.RunOptions{Python: exe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: jobs, TrustNative: trust, Env: opt.Env}
+	ropt := pydyn.RunOptions{Python: exe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: jobs, TrustNative: trust, Env: opt.runEnv(),
+		Args: opt.runnerArgs}
 	if opt.Progress != nil {
 		ropt.Progress = func(done, total int, o pydyn.Outcome) {
 			opt.Progress(done, total, pydyn.RecordOf(o, byID[o.Unit], wt, ix.repo.Root, env, collector, head, now), o.Elapsed, o.Tail)
@@ -370,7 +364,35 @@ func (ix *Index) recordPython(ctx context.Context, opt RecordOptions, rf *rules.
 	for i, o := range outs {
 		recs = append(recs, pydyn.RecordOf(o, units[i], wt, ix.repo.Root, env, collector, head, now))
 	}
-	return recs, skipped, nil
+	return recs, dedupe(skipped), nil
+}
+
+// dedupe drops repeated entries, keeping the first (each group's recorder call lists the units it can never record again).
+func dedupe(ss []string) []string {
+	seen := map[string]bool{}
+	return slices.DeleteFunc(ss, func(s string) bool {
+		if seen[s] {
+			return true
+		}
+		seen[s] = true
+		return false
+	})
+}
+
+// runEnv is the environment of the unit processes: the caller's (Env) then the runner environment of the group being recorded.
+func (o RecordOptions) runEnv() []string {
+	if len(o.runnerEnv) == 0 {
+		return o.Env
+	}
+	return append(slices.Clone(o.Env), o.runnerEnv...)
+}
+
+// buildArgs are the caller's build arguments (BuildArgs) then the runner build arguments of the group being recorded.
+func (o RecordOptions) buildArgs() []string {
+	if len(o.runnerBuild) == 0 {
+		return o.BuildArgs
+	}
+	return append(slices.Clone(o.BuildArgs), o.runnerBuild...)
 }
 
 // recordNode records the Node units (docs/dynamic-layer.md §8).
@@ -406,7 +428,8 @@ func (ix *Index) recordNode(ctx context.Context, opt RecordOptions, rf *rules.Fi
 	for _, u := range units {
 		byID[u.ID] = u
 	}
-	ropt := nodedyn.RunOptions{Node: exe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: jobs, Trust: trust, Env: opt.Env}
+	ropt := nodedyn.RunOptions{Node: exe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: jobs, Trust: trust, Env: opt.runEnv(),
+		Args: opt.runnerArgs}
 	if opt.Progress != nil {
 		ropt.Progress = func(done, total int, o nodedyn.Outcome) {
 			opt.Progress(done, total, nodedyn.RecordOf(o, byID[o.Unit], wt, ix.repo.Root, env, collector, head, now), o.Elapsed, o.Tail)
@@ -559,6 +582,12 @@ func (ix *Index) DynamicStatusOf(ctx context.Context, eco string) (DynamicStatus
 		st.Env, collector = env, c
 		envOf = func(string) string { return env }
 	}
+	// Runner arguments (runnerargs.go) are part of each unit's environment.
+	keys := ix.analysisKeys(an, eco)
+	if len(keys) > 0 {
+		plain := envOf
+		envOf = func(unit string) string { return mixEnv(plain(unit), keys[unitOf(unit)]) }
+	}
 	units := map[string]bool{}
 	for _, r := range recs {
 		units[r.Unit] = true
@@ -619,4 +648,112 @@ func SortedReasons(m map[string]int) []string {
 		return keys[i] < keys[j]
 	})
 	return keys
+}
+
+// recordEco runs the recorder of ecosystem e.
+func (ix *Index) recordEco(ctx context.Context, e string, opt RecordOptions, rf *rules.File, an *analyzed, wt tree.Tree, head string,
+	now time.Time, keep func(string) bool, sum *RecordSummary) ([]dynamic.Record, []string, error) {
+	switch e {
+	case python.Name:
+		return ix.recordPython(ctx, opt, rf, an, wt, head, now, keep, sum)
+	case node.Name:
+		return ix.recordNode(ctx, opt, rf, an, wt, head, now, keep, sum)
+	case jvm.Name:
+		return ix.recordJVM(ctx, opt, rf, an, wt, head, now, keep, sum)
+	case dotnetdyn.Eco:
+		return ix.recordDotnet(ctx, opt, an, wt, head, now, keep, sum)
+	case rbdyn.Eco:
+		return ix.recordRuby(ctx, opt, rf, an, wt, head, now, keep, sum)
+	case phpdyn.Eco:
+		return ix.recordPHP(ctx, opt, rf, an, wt, head, now, keep, sum)
+	case godyn.Eco:
+		return ix.recordGo(ctx, opt, rf, an, wt, head, now, keep, sum)
+	}
+	return nil, nil, nil
+}
+
+// argsRecorders are the ecosystems whose recorder applies runner arguments: to the build tool (runnerBuild: JVM, .NET) or to each
+// unit's runner command (runnerArgs: Python, Node, Ruby, PHP). Go splits them itself (splitGoArgs). An ecosystem missing here
+// records the runner environment only and skips units whose runner arguments are not neutral; every recorder applies them today.
+var argsRecorders = map[string]bool{godyn.Eco: true, jvm.Name: true, dotnetdyn.Eco: true, python.Name: true, node.Name: true,
+	rbdyn.Eco: true, phpdyn.Eco: true}
+
+// commandArgsRecorders are the ecosystems of argsRecorders that apply them to each unit's runner command rather than to a build.
+var commandArgsRecorders = map[string]bool{python.Name: true, node.Name: true, rbdyn.Eco: true, phpdyn.Eco: true}
+
+// recordWithRunners records ecosystem e one group of units at a time, a group sharing the same runner arguments and environment
+// (runnerargs.go): each group runs with them and its records carry them in their environment.
+func (ix *Index) recordWithRunners(ctx context.Context, e string, opt RecordOptions, rf *rules.File, an *analyzed, wt tree.Tree,
+	head string, now time.Time, keep func(string) bool, sum *RecordSummary) ([]dynamic.Record, []string, error) {
+	setups := map[string]runnerSetup{} // unit ID -> setup (only units with a key)
+	var keys []string
+	for _, a := range an.Analyses {
+		for _, u := range a.Tests {
+			if u.Eco != e {
+				continue
+			}
+			s := ix.runnerSetupOf(rf, u.Runner, u.Project)
+			if s.key == "" {
+				continue
+			}
+			s.args = relevantArgs(u.Runner, s.args)
+			setups[u.ID] = s
+			if !slices.Contains(keys, s.key) {
+				keys = append(keys, s.key)
+			}
+		}
+	}
+	if len(keys) == 0 {
+		return ix.recordEco(ctx, e, opt, rf, an, wt, head, now, keep, sum)
+	}
+	slices.Sort(keys)
+	keyOf := func(id string) string { return setups[unitOf(id)].key }
+	// Units without a key first, as before.
+	recs, skipped, err := ix.recordEco(ctx, e, opt, rf, an, wt, head, now, func(id string) bool { return keyOf(id) == "" && keep(id) }, sum)
+	if err != nil {
+		return recs, skipped, err
+	}
+	for _, k := range keys {
+		var s runnerSetup
+		var members []string
+		for id, us := range setups {
+			if us.key == k {
+				s = us
+				members = append(members, id)
+			}
+		}
+		slices.Sort(members)
+		g := opt
+		g.runnerKey, g.runnerEnv = k, s.env
+		why := ""
+		switch {
+		case e == godyn.Eco:
+			g.runnerBuild, g.runnerTest, why = splitGoArgs(s.args)
+		case commandArgsRecorders[e]:
+			g.runnerArgs = s.args
+		case argsRecorders[e]:
+			g.runnerBuild = s.args
+		case len(s.args) > 0:
+			why = "runner arguments " + strings.Join(s.args, " ") + " are not applied by the " + e + " recorder"
+		}
+		if why != "" {
+			for _, id := range members {
+				if keep(id) {
+					skipped = append(skipped, id+": "+why)
+				}
+			}
+			continue
+		}
+		rs, sk, err := ix.recordEco(ctx, e, g, rf, an, wt, head, now, func(id string) bool { return keyOf(id) == k && keep(id) }, sum)
+		if e != godyn.Eco { // the Go recorder mixes the key itself (its Resume compares environments)
+			for i := range rs {
+				rs[i].Env = mixEnv(rs[i].Env, k)
+			}
+		}
+		recs, skipped = append(recs, rs...), append(skipped, sk...)
+		if err != nil {
+			return recs, skipped, err
+		}
+	}
+	return recs, skipped, nil
 }

@@ -64,6 +64,7 @@ func (ix *Index) applyDotnetClasses(ctx context.Context, in selector.Input, res 
 	if err != nil {
 		return dynamic.Skip(sel, dotnetdyn.Eco, "environment fingerprint: "+err.Error())
 	}
+	recs = rekey(recs, ix.selectedKeys(in.Rules, sel.Tests), func(string) string { return env }) // runner arguments (runnerargs.go)
 	return dotnetdyn.Narrow(sel, dotnetdyn.Params{Env: env, Records: recs, Base: in.BaseTree, Head: in.HeadTree, UnitEco: res.UnitEco,
 		Guarded: g})
 }
@@ -102,8 +103,8 @@ func (ix *Index) recordDotnet(ctx context.Context, opt RecordOptions, an *analyz
 	m := &dotnetdyn.Mapper{Root: ix.repo.Root, Tree: wt}
 	var recs []dynamic.Record
 	for _, u := range units {
-		ropt := dotnetdyn.RunOptions{Root: ix.repo.Root, TmpDir: tmp, Jobs: opt.Jobs, Timeout: opt.Timeout, Env: opt.Env,
-			BuildArgs: opt.BuildArgs}
+		ropt := dotnetdyn.RunOptions{Root: ix.repo.Root, TmpDir: tmp, Jobs: opt.Jobs, Timeout: opt.Timeout, Env: opt.runEnv(),
+			BuildArgs: opt.buildArgs()}
 		o, err := dotnetdyn.Run(ctx, ropt, u)
 		if errors.Is(err, dotnetdyn.ErrNotTestProject) {
 			continue // a library project: nothing to record

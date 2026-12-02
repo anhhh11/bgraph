@@ -25,6 +25,7 @@ Section numbers are stable: code comments refer to them.
 - [3. Records](#3-records)
 - [4. Python collector](#4-python-collector)
 - [5. Environment fingerprint](#5-environment-fingerprint)
+  - [5.1 Runner arguments](#51-runner-arguments)
 - [6. Output and tooling](#6-output-and-tooling)
 - [7. Evaluation](#7-evaluation)
 - [8. Node](#8-node)
@@ -205,6 +206,25 @@ record. A diff that changes a manifest, lockfile or configuration still blocks n
 [2](#2-when-narrowing-is-allowed). `conftest.py` files are dependencies in the records, not part of the fingerprint.
 `trust_native_env = true` changes the collector ID (`python-audit-1+trust-native`), so records made under one setting
 are not used under the other.
+
+### 5.1 Runner arguments
+
+Every ecosystem's fingerprint also covers the **runner arguments and environment** of the unit
+([`[runner_args]`, `[runner_env]`](configuration.md#runner_args-and-runner_env), `Options.RunnerArgs` / `RunnerEnv`), resolved
+per unit by its runner and project (`"<runner>@<project>"` wins over `"<runner>"`). Neutral flags (reporting, scheduling,
+timeouts; a table per runner in `runnerargs.go`) are left out; every other argument and every environment entry counts, in
+order. With none, the fingerprint is the plain one above, so records made before the feature stay usable.
+
+- **Recording** groups the units of an ecosystem by their runner arguments and records each group with them: Go splits
+  them into build flags (`-tags`, `-race`, `-gcflags`…, given to `go list` and `go test -c`) and test-binary flags
+  (`-short`, `-benchtime`, given as `-test.<name>`); an argument that is neither, or that filters the test functions
+  itself (`-run`, `-skip`), cannot be reproduced and the group is skipped with that reason. JVM and .NET append them to
+  the build tool's arguments, Python, Node, Ruby and PHP to the runner's command line. bgraph keeps its own collector options in effect (they come after yours where the runner lets the last one win). A `minitest` unit is loaded by bgraph's own loader, so its arguments can only be Ruby options (`-W0`, `-r<lib>`, `-I<dir>`), not Minitest ones. The environment entries are set
+  for the unit processes. The records' environment is the plain fingerprint mixed with the canonical arguments.
+- **Selection** mixes each selected unit's current arguments into the fingerprint the same way: a record made with other
+  arguments, or without them, is in another environment and is not used (the unit is kept, `dynamic` note "recorded in
+  another environment"). `bgraph dynamic status` counts them as such, so a changed setting shows every record as stale
+  until the next recording.
 
 ## 6. Output and tooling
 
