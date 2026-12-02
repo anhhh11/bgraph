@@ -1,0 +1,39 @@
+A bang eager load (eager_load!) reaches every declared lazy file, like the plain setting.
+-- base/bgraph.toml --
+[[ruby_autoload]]
+paths = ["app/services/**/*.rb"]
+reason = "Services in the test environment are only reached by ordinary constant lookup"
+-- base/Gemfile --
+gem "rails"
+-- base/config/application.rb --
+class Application < Rails::Application
+end
+-- base/config/environments/test.rb --
+Rails.application.configure do
+  config.eager_load = false
+end
+-- base/app/services/email_sender.rb --
+class EmailSender
+  def deliver
+    :ok
+  end
+end
+-- base/spec/zeitwerk_spec.rb --
+require_relative "../config/application"
+Rails.application.eager_load!
+-- base/spec/email_spec.rb --
+require_relative "../config/application"
+EmailSender.new.deliver
+-- base/spec/plain_spec.rb --
+require_relative "../config/application"
+-- head/app/services/email_sender.rb --
+class EmailSender
+  def deliver
+    :failed
+  end
+end
+-- want --
+scope graph
+select spec/zeitwerk_spec.rb
+select spec/email_spec.rb
+noselect spec/plain_spec.rb

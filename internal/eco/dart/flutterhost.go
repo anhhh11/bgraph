@@ -128,7 +128,9 @@ func nativeHostSource(file string) bool {
 
 func (b *builder) flutterHosts(files map[string]*flutterHostFiles) {
 	readerInputs := map[string][]string{}
-	for dir, paths := range files {
+	// Sorted so the fallback Unresolved entries come out in a stable order.
+	for _, dir := range slices.Sorted(maps.Keys(files)) {
+		paths := files[dir]
 		p := b.r.pkgs[dir]
 		// Plugins, add-to-app modules and native asset hooks can contribute to a
 		// downstream test build, including builds that do not launch this app.

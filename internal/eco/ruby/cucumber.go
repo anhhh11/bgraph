@@ -231,8 +231,14 @@ func (b *builder) addCucumber(files []string) {
 	for _, project := range b.a.Projects {
 		dir := project.Dir
 		s := suites[dir]
-		if s == nil || len(s.features) == 0 && len(s.profiles) == 0 ||
-			!s.rubyGlue && (s.foreignGlue || b.javascriptCucumber(dir, s.profiles)) && !b.bundledCucumber(dir) {
+		if s == nil || len(s.features) == 0 && len(s.profiles) == 0 {
+			continue
+		}
+		// A features/ tree alone does not make a Ruby suite: Cucumber.js, Playwright-BDD and others use the same
+		// layout. Require Ruby glue, Cucumber in the bundle, or a Ruby-style profile with no foreign glue.
+		rubySuite := s.rubyGlue || b.bundledCucumber(dir) ||
+			len(s.profiles) != 0 && !s.foreignGlue && !b.javascriptCucumber(dir, s.profiles)
+		if !rubySuite {
 			continue
 		}
 		for _, p := range s.profiles {
@@ -256,6 +262,16 @@ func (b *builder) addCucumber(files []string) {
 				b.a.Roles[p] = model.RoleData
 			}
 			b.edge(shared, p, model.EdgeImplicit, "Cucumber shared support under features/", 0)
+		}
+		// cucumber-rails boots the application itself (env.rb only requires "cucumber/rails"), so no repository
+		// require reaches the app. Every feature of a Rails project depends on its boot file and, through it, the app.
+		if b.rails[dir] {
+			for _, boot := range []string{"config/environment.rb", "config/application.rb"} {
+				if p := path.Join(dir, boot); b.t.Has(p) {
+					b.edge(shared, p, model.EdgeImplicit, "Cucumber boots the Rails application", 0)
+					break
+				}
+			}
 		}
 		for _, p := range s.features {
 			b.a.Roles[p] = model.RoleTest

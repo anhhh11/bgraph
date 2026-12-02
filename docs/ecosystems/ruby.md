@@ -66,8 +66,10 @@ a Rails application (a project with `bin/rails` and `config/application.rb`); `m
 A Ruby project's `features/**/*.feature` files are Cucumber units. Each unit runs every scenario in that file. Each
 depends on the shared support tree, including hooks, step definitions, parameter types, nearby data and any code the
 support files load. A step definition can satisfy any feature, so changing it selects every feature of the suite.
-If a suite uses a Cucumber.js options mapping as its default profile, bgraph requires Ruby glue under `features/` or a
-bundled Cucumber gem to classify the suite as Ruby.
+A `features/` tree alone does not make a Ruby suite, because Cucumber.js, Playwright-BDD and others use the same layout.
+bgraph classifies a suite as Ruby only with Ruby glue under `features/`, a bundled Cucumber gem, or a Ruby-style profile
+(not a Cucumber.js options mapping) and no foreign glue under `features/`. In a Rails application, every feature also
+depends on `config/environment.rb` (or `config/application.rb`), because cucumber-rails boots the application itself.
 
 A `cucumber.yml` or `cucumber.yaml` at the project root, under `.config/`, or under `config/` delegates discovery to
 Cucumber. Tracked glue under `vendor/gems/*/cucumber` or `vendor/plugins/*/cucumber` and overlapping nested Ruby projects

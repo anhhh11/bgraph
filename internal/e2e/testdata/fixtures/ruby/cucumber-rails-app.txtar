@@ -1,0 +1,41 @@
+cucumber-rails boots the application itself, so a feature depends on application code no step definition names.
+-- base/Gemfile --
+gem "rails"
+gem "cucumber-rails", require: false
+-- base/bin/rails --
+#!/usr/bin/env ruby
+require_relative "../config/boot"
+-- base/config/boot.rb --
+require "bundler/setup"
+-- base/config/application.rb --
+class Application < Rails::Application
+end
+-- base/config/environment.rb --
+require_relative "application"
+Rails.application.initialize!
+-- base/app/models/order.rb --
+class Order
+  def total
+    1
+  end
+end
+-- base/features/checkout.feature --
+Feature: Checkout
+  Scenario: Pay
+    Given an order
+-- base/features/support/env.rb --
+require "cucumber/rails"
+-- base/features/step_definitions/checkout_steps.rb --
+Given("an order") { visit "/" }
+-- base/spec/plain_spec.rb --
+RSpec.describe("plain") {}
+-- head/app/models/order.rb --
+class Order
+  def total
+    2
+  end
+end
+-- want --
+scope graph
+select features/checkout.feature
+noselect spec/plain_spec.rb
