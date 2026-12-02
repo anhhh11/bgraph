@@ -82,19 +82,22 @@ func TestRecordRubyIntegration(t *testing.T) {
 	root := testRepo(t, map[string]string{
 		"Gemfile":               rubyGemfile,
 		"Gemfile.lock":          lock,
-		"lib/shop.rb":           "require \"shop/cart\"\nrequire \"shop/price\"\nrequire \"shop/report\"\n",
-		"lib/shop/cart.rb":      rubyCart,
-		"lib/shop/price.rb":     "module Price\n  def self.format(x)\n    \"$#{x}\"\n  end\n\n  def self.tax(x)\n    x * 2\n  end\nend\n",
-		"lib/shop/report.rb":    "module Report\n  def self.render\n    File.read(File.expand_path(\"../../data/template.txt\", __dir__)).strip\n  end\nend\n",
-		"data/template.txt":     "report\n",
-		"README.md":             "# shop\n",
-		"test/test_helper.rb":   "require \"minitest/autorun\"\nrequire \"shop\"\n",
-		"test/support/extra.rb": "module Extra\n  def self.value\n    1\n  end\nend\n",
-		"test/cart_test.rb":     "require \"test_helper\"\nrequire \"support/extra\"\nclass CartTest < Minitest::Test\n  def test_total\n    assert_equal 3, Cart.new([1, 2]).total + Extra.value - 1\n    assert_equal 2, Cart.new([1, 2]).count\n  end\nend\n",
-		"test/price_test.rb":    "require \"test_helper\"\nclass PriceTest < Minitest::Test\n  def test_format\n    assert_equal \"$1\", Price.format(1)\n  end\nend\n",
-		"test/report_test.rb":   "require \"test_helper\"\nclass ReportTest < Minitest::Test\n  def test_render\n    assert_equal \"report\", Report.render\n  end\nend\n",
-		"test/sub_test.rb":      "require \"test_helper\"\nclass SubTest < Minitest::Test\n  def test_sub\n    assert system(RbConfig.ruby, \"-e\", \"exit 0\")\n  end\nend\n",
-		"test/git_test.rb":      "require \"test_helper\"\nclass GitTest < Minitest::Test\n  def test_git\n    assert_match(/git/, `git --version`)\n  end\nend\n",
+		"features/shop.feature": "Feature: Shop\n  Scenario: Describe the shop\n",
+		// Ruby glue makes features/ a Ruby Cucumber suite; a bare feature tree is not one.
+		"features/support/env.rb": "# Cucumber support\n",
+		"lib/shop.rb":             "require \"shop/cart\"\nrequire \"shop/price\"\nrequire \"shop/report\"\n",
+		"lib/shop/cart.rb":        rubyCart,
+		"lib/shop/price.rb":       "module Price\n  def self.format(x)\n    \"$#{x}\"\n  end\n\n  def self.tax(x)\n    x * 2\n  end\nend\n",
+		"lib/shop/report.rb":      "module Report\n  def self.render\n    File.read(File.expand_path(\"../../data/template.txt\", __dir__)).strip\n  end\nend\n",
+		"data/template.txt":       "report\n",
+		"README.md":               "# shop\n",
+		"test/test_helper.rb":     "require \"minitest/autorun\"\nrequire \"shop\"\n",
+		"test/support/extra.rb":   "module Extra\n  def self.value\n    1\n  end\nend\n",
+		"test/cart_test.rb":       "require \"test_helper\"\nrequire \"support/extra\"\nclass CartTest < Minitest::Test\n  def test_total\n    assert_equal 3, Cart.new([1, 2]).total + Extra.value - 1\n    assert_equal 2, Cart.new([1, 2]).count\n  end\nend\n",
+		"test/price_test.rb":      "require \"test_helper\"\nclass PriceTest < Minitest::Test\n  def test_format\n    assert_equal \"$1\", Price.format(1)\n  end\nend\n",
+		"test/report_test.rb":     "require \"test_helper\"\nclass ReportTest < Minitest::Test\n  def test_render\n    assert_equal \"report\", Report.render\n  end\nend\n",
+		"test/sub_test.rb":        "require \"test_helper\"\nclass SubTest < Minitest::Test\n  def test_sub\n    assert system(RbConfig.ruby, \"-e\", \"exit 0\")\n  end\nend\n",
+		"test/git_test.rb":        "require \"test_helper\"\nclass GitTest < Minitest::Test\n  def test_git\n    assert_match(/git/, `git --version`)\n  end\nend\n",
 	})
 	state := t.TempDir()
 	ctx := context.Background()
@@ -114,6 +117,9 @@ func TestRecordRubyIntegration(t *testing.T) {
 	}
 	if sum.Units != 5 || len(recs) != 5 || len(warn) > 0 {
 		t.Fatalf("summary %+v, %d records, %v", sum, len(recs), warn)
+	}
+	if !slices.Contains(sum.Skipped, "features/shop.feature: Cucumber is handled by static selection") {
+		t.Errorf("recorded Ruby tests should report skipped Cucumber features: %v", sum.Skipped)
 	}
 	for _, u := range []string{"test/cart_test.rb", "test/price_test.rb", "test/report_test.rb", "test/sub_test.rb"} {
 		if r := by[u]; !r.Complete || !r.Pass {
