@@ -84,6 +84,10 @@ func (ix *Index) recordJVM(ctx context.Context, opt RecordOptions, rf *rules.Fil
 			if u.Eco != jvm.Name {
 				continue
 			}
+			if u.Runner != jvm.RunnerMaven && u.Runner != jvm.RunnerGradle {
+				skipped = append(skipped, u.ID+": "+u.Runner+" unit (the JVM class layer records Maven and Gradle only)")
+				continue
+			}
 			bf, _ := jvm.ParseLaunchConfig(u.Config)
 			bdir := "."
 			if bf != "" {

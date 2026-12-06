@@ -191,6 +191,8 @@ type ScanResult struct {
 	Zig *ZigScan `json:"zig,omitempty"`
 	// Elixir is set by the Elixir scanner (.ex/.exs files).
 	Elixir *ElixirScan `json:"elixir,omitempty"`
+	// JVM is set by the JVM source scanner (.scala, .sc, .groovy files).
+	JVM *JVMScan `json:"jvm,omitempty"`
 }
 
 // ZigScan holds Zig-specific lexical facts besides imports/embeds/cIncludes.
@@ -211,6 +213,15 @@ type ElixirScan struct {
 type ElixirImpl struct {
 	Protocol string `json:"protocol"`
 	For      string `json:"for,omitempty"`
+}
+
+// JVMScan holds the package declarations, declared type names, path-like string literals and Spock test flag
+// extracted from a .scala, .sc or .groovy source file.
+type JVMScan struct {
+	Packages  []string `json:"packages,omitempty"`
+	Types     []string `json:"types,omitempty"`
+	Strings   []string `json:"strings,omitempty"`
+	SpockSpec bool     `json:"spock_spec,omitempty"`
 }
 
 // DartScan describes the syntactic subset used for narrowing through re-exports.

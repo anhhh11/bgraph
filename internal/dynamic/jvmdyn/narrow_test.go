@@ -256,4 +256,17 @@ func TestNarrow(t *testing.T) {
 	if got := run(q, "core/src/main/java/a/Foo.java"); got.ClassFilter || !strings.Contains(got.Dynamic, "no class-list record") {
 		t.Errorf("env mismatch: %+v", got)
 	}
+	// Modules containing Scala or Groovy sources stay whole (never narrowed to Java/Kotlin Surefire class lists).
+	withScala := with(baseFiles, map[string]string{"core/src/test/scala/a/ExtraSpec.scala": "package a\nclass ExtraSpec\n"})
+	q = p
+	q.Base, q.Head = withScala, withScala
+	if got := run(q, "core/src/main/java/a/Foo.java"); got.ClassFilter || !strings.Contains(got.Dynamic, "Scala or Groovy") {
+		t.Errorf("Scala module narrowed instead of staying whole: %+v", got)
+	}
+	withGroovy := with(baseFiles, map[string]string{"core/src/test/groovy/a/ExtraSpec.groovy": "package a\nclass ExtraSpec {}\n"})
+	q = p
+	q.Base, q.Head = withGroovy, withGroovy
+	if got := run(q, "core/src/main/java/a/Foo.java"); got.ClassFilter || !strings.Contains(got.Dynamic, "Scala or Groovy") {
+		t.Errorf("Groovy module narrowed instead of staying whole: %+v", got)
+	}
 }

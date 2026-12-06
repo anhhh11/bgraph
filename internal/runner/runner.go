@@ -35,6 +35,7 @@ import (
 	"github.com/qxbao/bgraph/internal/eco/cpp"
 	"github.com/qxbao/bgraph/internal/eco/dart"
 	"github.com/qxbao/bgraph/internal/eco/elixir"
+	"github.com/qxbao/bgraph/internal/eco/jvm"
 	"github.com/qxbao/bgraph/internal/eco/php"
 	"github.com/qxbao/bgraph/internal/eco/ruby"
 	"github.com/qxbao/bgraph/internal/eco/swift"
@@ -135,8 +136,8 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 			dotnetTests = append(dotnetTests, t) // units are MSBuild projects: dedicated adapter
 			continue
 		}
-		if t.Runner == "maven" || t.Runner == "gradle" {
-			jvmTests = append(jvmTests, t) // units are modules/projects: dedicated adapter (maven.go, gradle.go)
+		if t.Runner == jvm.RunnerMaven || t.Runner == jvm.RunnerGradle || t.Runner == jvm.RunnerSbt || t.Runner == jvm.RunnerMill {
+			jvmTests = append(jvmTests, t) // units are modules/projects: dedicated adapter (maven.go, gradle.go, jvm.go)
 			continue
 		}
 		if t.Runner == php.RunnerPHPUnit || t.Runner == php.RunnerPest {

@@ -88,16 +88,20 @@ const Name = "jvm"
 const (
 	RunnerMaven  = "maven"
 	RunnerGradle = "gradle"
+	RunnerSbt    = "sbt"
+	RunnerMill   = "mill"
 )
 
 // AnalyzerVersion: bump whenever the analysis rules change to invalidate stored analysis snapshots.
-const AnalyzerVersion = "jvm-6"
+const AnalyzerVersion = "jvm-8"
 
 // Eco is the JVM ecosystem.
 type Eco struct {
-	mu     sync.Mutex
-	mcache map[tree.Tree]*mvnModel
-	gcache map[tree.Tree]*gradleModel
+	mu      sync.Mutex
+	mcache  map[tree.Tree]*mvnModel
+	gcache  map[tree.Tree]*gradleModel
+	scache  map[tree.Tree]*sbtModel
+	mlcache map[tree.Tree]*millModel
 	// lits caches the path literals of test sources by content key (see pathLiterals).
 	lits map[string][]string
 }
@@ -108,8 +112,9 @@ func New(_ *rules.File) *Eco { return &Eco{} }
 func (e *Eco) Name() string    { return Name }
 func (e *Eco) Version() string { return AnalyzerVersion }
 
-// UnitID returns the unit ID of a Maven module ("maven:<dir>") or of a Gradle project ("gradle:<buildDir><path>"). For Maven the
-// build directory and the project path are ignored; for Gradle dir is the build directory ("." or "" for the repo root).
+// UnitID returns the unit ID of a Maven module ("maven:<dir>"), Gradle project ("gradle:<buildDir><path>"),
+// sbt project ("sbt:<buildDir><path>") or Mill module ("mill:<buildDir><path>"). For Maven the build directory and the project path
+// are ignored; for Gradle, sbt and Mill dir is the build directory ("." or "" for the repo root) and projectPath starts with ":".
 func UnitID(kind, dir, projectPath string) string {
 	if kind == RunnerMaven {
 		return "maven:" + dir
@@ -117,28 +122,35 @@ func UnitID(kind, dir, projectPath string) string {
 	if dir == "." {
 		dir = ""
 	}
-	return "gradle:" + dir + projectPath
+	if !strings.HasPrefix(projectPath, ":") {
+		projectPath = ":" + projectPath
+	}
+	return kind + ":" + dir + projectPath
 }
 
-// ParseUnitID is the inverse of UnitID: kind is RunnerMaven or RunnerGradle; for Maven dir is the module directory and projectPath is
-// empty; for Gradle dir is the build directory ("." for the repo root) and projectPath the project path.
+// ParseUnitID is the inverse of UnitID: kind is RunnerMaven, RunnerGradle, RunnerSbt or RunnerMill; for Maven dir is the module
+// directory and projectPath is empty; for Gradle, sbt and Mill dir is the build directory ("." for the repo root) and projectPath
+// the colon-prefixed project path.
 func ParseUnitID(id string) (kind, dir, projectPath string, ok bool) {
 	if d, found := strings.CutPrefix(id, "maven:"); found {
 		return RunnerMaven, d, "", d != ""
 	}
-	rest, found := strings.CutPrefix(id, "gradle:")
-	if !found {
-		return "", "", "", false
+	for _, k := range []string{RunnerGradle, RunnerSbt, RunnerMill} {
+		rest, found := strings.CutPrefix(id, k+":")
+		if !found {
+			continue
+		}
+		i := strings.IndexByte(rest, ':')
+		if i < 0 {
+			return "", "", "", false
+		}
+		dir, projectPath = rest[:i], rest[i:]
+		if dir == "" {
+			dir = "."
+		}
+		return k, dir, projectPath, true
 	}
-	i := strings.IndexByte(rest, ':')
-	if i < 0 {
-		return "", "", "", false
-	}
-	dir, projectPath = rest[:i], rest[i:]
-	if dir == "" {
-		dir = "."
-	}
-	return RunnerGradle, dir, projectPath, true
+	return "", "", "", false
 }
 
 // Node returns the virtual graph node of a unit ID.
@@ -171,6 +183,8 @@ type unit struct {
 	// workDirs are further directories the unit's tests run in (Gradle test { workingDir = rootDir }): test-source path literals
 	// are resolved against them too.
 	workDirs []string
+	// whole marks an opaque fallback unit whose subprojects/tests could not be enumerated statically.
+	whole bool
 }
 
 type edgeKey struct {
@@ -179,15 +193,16 @@ type edgeKey struct {
 }
 
 type builder struct {
-	t    tree.Tree
-	a    *eco.Analysis
-	seen map[edgeKey]bool
+	t        tree.Tree
+	a        *eco.Analysis
+	seen     map[edgeKey]bool
+	sbtRoots map[string]bool
 	// lits returns the path literals of a test source file (nil: test sources are not scanned).
 	lits func(p string) []string
 }
 
 func newBuilder(t tree.Tree, a *eco.Analysis) *builder {
-	return &builder{t: t, a: a, seen: map[edgeKey]bool{}}
+	return &builder{t: t, a: a, seen: map[edgeKey]bool{}, sbtRoots: map[string]bool{}}
 }
 
 func (b *builder) edge(from, to string, kind model.EdgeKind, spec string) {
@@ -206,18 +221,26 @@ func (b *builder) role(p string, r model.Role) {
 }
 
 // Analyze analyzes tree t.
-func (e *Eco) Analyze(ctx context.Context, t tree.Tree, _ eco.Scanner) (*eco.Analysis, error) {
+func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.Analysis, error) {
 	a := &eco.Analysis{Roles: map[string]model.Role{}}
-	hasMaven, hasGradle := false, false
+	hasMaven, hasGradle, hasSbt, hasMill := false, false, false, false
 	for _, p := range t.Files() {
 		switch path.Base(p) {
 		case "pom.xml":
 			hasMaven = true
 		case "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts":
 			hasGradle = true
+		case "build.sbt":
+			hasSbt = true
+		case "build.properties":
+			if path.Base(path.Dir(p)) == "project" {
+				hasSbt = true
+			}
+		case "build.mill", "build.mill.scala", "build.sc":
+			hasMill = true
 		}
 	}
-	if !hasMaven && !hasGradle {
+	if !hasMaven && !hasGradle && !hasSbt && !hasMill {
 		return a, nil
 	}
 	b := newBuilder(t, a)
@@ -234,18 +257,38 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, _ eco.Scanner) (*eco.Ana
 		g := e.gradleModel(t)
 		units = append(units, g.analyze(b)...)
 	}
+	if hasSbt {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s := e.sbtModel(t)
+		units = append(units, s.analyze(b)...)
+	}
+	if hasMill {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		ml := e.millModel(t)
+		units = append(units, ml.analyze(b)...)
+	}
 	for _, u := range units {
 		a.Projects = append(a.Projects, eco.Project{Eco: Name, Dir: u.dir, Name: u.pkg})
 		a.Tests = append(a.Tests, model.TestUnit{Eco: Name, ID: u.id, Project: u.dir, Files: []string{u.node}, Runner: u.kind,
-			Package: u.pkg, Config: u.config})
+			Whole: u.whole, Package: u.pkg, Config: u.config})
 	}
 	e.prefetchLiterals(t, units)
-	b.own(units)
+	owners, nearOf := b.own(units)
+	if err := b.wireScannedSources(ctx, sc, units, owners, nearOf); err != nil {
+		return nil, err
+	}
 	slices.SortFunc(a.Edges, func(x, y model.Edge) int {
 		if c := strings.Compare(x.From, y.From); c != 0 {
 			return c
 		}
-		return strings.Compare(x.To, y.To)
+		if c := strings.Compare(x.To, y.To); c != 0 {
+			return c
+		}
+		return strings.Compare(string(x.Kind), string(y.Kind))
 	})
 	return a, nil
 }
@@ -259,15 +302,21 @@ func skipFile(p string) bool {
 // outputDir: the first path segment of rel is build output of the unit kind.
 func outputDir(kind, rel string) bool {
 	top, _, _ := strings.Cut(rel, "/")
-	if kind == RunnerMaven {
+	switch kind {
+	case RunnerMaven:
 		return top == "target"
+	case RunnerSbt:
+		return top == "target" || top == ".bsp" || top == ".bloop" || top == ".metals"
+	case RunnerMill:
+		return top == "out" || top == ".bsp" || top == ".bloop" || top == ".metals"
 	}
 	return top == "build" || top == ".gradle"
 }
 
 func isScript(base string) bool {
 	switch base {
-	case "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts":
+	case "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+		"build.sbt", "build.mill", "build.mill.scala", "build.sc":
 		return true
 	}
 	return false
@@ -275,8 +324,11 @@ func isScript(base string) bool {
 
 // own attributes every file to the unit(s) of each kind whose directory is the nearest enclosing one, and shares the files of
 // enclosing units with nested ones.
-func (b *builder) own(units []*unit) {
-	for _, kind := range []string{RunnerMaven, RunnerGradle} {
+func (b *builder) own(units []*unit) (map[string][]*unit, map[string]func(string) string) {
+	owners := map[string][]*unit{}
+	nearOf := map[string]func(string) string{}
+	var foreign map[string]bool
+	for _, kind := range []string{RunnerMaven, RunnerGradle, RunnerSbt, RunnerMill} {
 		byDir := map[string][]*unit{}
 		for _, u := range units {
 			if u.kind == kind {
@@ -285,6 +337,9 @@ func (b *builder) own(units []*unit) {
 		}
 		if len(byDir) == 0 {
 			continue
+		}
+		if (kind == RunnerSbt || kind == RunnerMill) && foreign == nil {
+			foreign = foreignSubtreeDirs(b.t)
 		}
 		// descendants[dir] = units strictly nested below dir.
 		dirs := make([]string, 0, len(byDir))
@@ -315,8 +370,12 @@ func (b *builder) own(units []*unit) {
 			nearest[d] = v
 			return v
 		}
+		nearOf[kind] = near
 		for _, f := range b.t.Files() {
 			if skipFile(f) {
+				continue
+			}
+			if (kind == RunnerSbt || kind == RunnerMill) && inForeignSubtree(f, foreign) {
 				continue
 			}
 			ud := near(path.Dir(f))
@@ -330,13 +389,19 @@ func (b *builder) own(units []*unit) {
 			if outputDir(kind, rel) {
 				continue
 			}
+			// In sbt, <buildRoot>/project/** is the meta-build (claimed by ClassifyChange, with project/target skipped).
+			if kind == RunnerSbt && b.sbtRoots[ud] && strings.HasPrefix(rel, "project/") {
+				continue
+			}
 			base := path.Base(f)
 			role := fileRole(rel)
 			for _, u := range byDir[ud] {
 				b.edge(u.node, f, model.EdgeImplicit, "module file")
+				owners[f] = append(owners[f], u)
 			}
 			b.role(f, role)
-			if b.lits != nil && testSource(rel) {
+			// .scala and .groovy test literals are wired via wireScannedSources (using LexScala/LexGroovy); keep .java/.kt here.
+			if b.lits != nil && testSource(rel) && path.Ext(f) != ".scala" && path.Ext(f) != ".groovy" {
 				b.testLiterals(f, ud, byDir[ud], near)
 			}
 			// Shared with nested units: not under src/ (unless the unit compiles nothing from there and the file is no code), not a
@@ -362,12 +427,16 @@ func (b *builder) own(units []*unit) {
 			}
 		}
 	}
+	return owners, nearOf
 }
 
 // testLiterals adds the dependencies of the units in directory ud on the files and directories that the path literals of their
 // test source f name and that they do not own (nearest unit directory near(target) != ud).
 func (b *builder) testLiterals(f, ud string, us []*unit, near func(string) string) {
-	lits := b.lits(f)
+	b.testLiteralsFromList(f, ud, us, near, b.lits(f))
+}
+
+func (b *builder) testLiteralsFromList(f, ud string, us []*unit, near func(string) string, lits []string) {
 	if len(lits) == 0 {
 		return
 	}
@@ -406,6 +475,10 @@ func fileRole(rel string) model.Role {
 			return model.RoleTest
 		}
 	}
+	// Mill layout: <module>/test/src/... or <module>/it/src/...
+	if strings.HasPrefix(rel, "test/") || strings.HasPrefix(rel, "it/") {
+		return model.RoleTest
+	}
 	return model.RoleSource
 }
 
@@ -417,12 +490,18 @@ func scopeWiden(reason, p, root, detail string) model.Widening {
 	return model.Widening{Tier: model.TierModule, Reason: reason, Path: p, Scope: root, Eco: Name, Detail: detail}
 }
 
-// ClassifyChange classifies Maven POMs/.mvn and Gradle build definitions (docs/ecosystems/jvm.md).
+// ClassifyChange classifies Maven POMs/.mvn, Gradle, sbt and Mill build definitions (docs/ecosystems/jvm.md).
 func (e *Eco) ClassifyChange(p string, base, head tree.Tree, a *eco.Analysis) ([]model.Widening, bool) {
 	if ws, ok := e.classifyMaven(p, base, head); ok {
 		return ws, true
 	}
-	return e.classifyGradle(p, base, head)
+	if ws, ok := e.classifyGradle(p, base, head); ok {
+		return ws, true
+	}
+	if ws, ok := e.classifySbt(p, base, head); ok {
+		return ws, true
+	}
+	return e.classifyMill(p, base, head)
 }
 
 func (e *Eco) mavenModel(t tree.Tree) *mvnModel {

@@ -26,7 +26,7 @@ commit as the feature:
 | Node (JS/TS) | test file | npm and pnpm (up to L2), yarn classic and Berry, bun.lock | widened test files | [node](ecosystems/node.md) |
 | Python | test file | uv.lock, poetry.lock | widened test files | [python](ecosystems/python.md) |
 | Rust | Cargo target | Cargo.lock | test functions, per changed function | [rust](ecosystems/rust.md) |
-| JVM (Maven, Gradle) | module / project | – | test classes | [jvm](ecosystems/jvm.md) |
+| JVM (Maven, Gradle, sbt, Mill) | module / project | – | test classes (Maven/Gradle Java & Kotlin) | [jvm](ecosystems/jvm.md) |
 | .NET (VSTest, Microsoft.Testing.Platform) | MSBuild project | – | test classes | [dotnet](ecosystems/dotnet.md) |
 | Go | package | go.sum (lines only added) | test functions, per changed function | [go](ecosystems/go.md) |
 | PHP | Composer project | – | test files, per changed function | [php](ecosystems/php.md) |
@@ -61,8 +61,10 @@ commit as the feature:
 | Item | Ecosystem | Status | Priority | Notes | Page |
 |---|---|---|---|---|---|
 | Bazel / Buck | any | planned | 3 | Has its own target graph (`rdeps`); integration would map changed files to targets rather than scan sources | |
-| Scala (sbt) | JVM | planned | 1 | Maven/Gradle Scala modules are units today; sbt builds are not read, and the class layer keeps Scala modules whole | |
-| Groovy sources in the class layer | JVM | planned | 3 | Modules with Groovy sources run whole under the class layer | |
+| Scala (`sbt`, `Mill`, Maven/Gradle `.scala`) | JVM | done (unreleased) | 1 | `sbt` (`build.sbt`, `project/*.scala`, `project/plugins.sbt`) and `Mill` (`build.mill`, `build.sc`) project/dependency graphs, Scala 2 & 3 package/import/literal scanner, and `sbt <subproject>/test` / `mill <module>.test` runner commands; class layer keeps Scala modules whole | [jvm](ecosystems/jvm.md) |
+| Scala sources in the JVM class layer | JVM | planned | 3 | Map Scala 2/3 compiled class/tasty names and ScalaTest suites in `jvmdyn` + constant/inline/macro guard; Scala modules stay whole under the class layer today | [jvm](ecosystems/jvm.md) |
+| Groovy / Spock static scanning & Gradle/Maven support | JVM | done (unreleased) | 2 | Groovy & Spock `Specification` scanner (`'''`, `"""`, `/regex/`, `$/.../$`, GStrings, `import static`) and fail-closed whole-module retention in `jvmdyn` | [jvm](ecosystems/jvm.md) |
+| Groovy sources in the class layer | JVM | planned | 3 | Modules with Groovy sources run whole under the class layer | [jvm](ecosystems/jvm.md) |
 | Android (Gradle Android plugin, build variants, `androidTest`) | JVM | planned | 3 | Variants multiply source sets; instrumented tests need a device | |
 | Bun test runner (`bun test`) | Node | planned | 2 | Projects using Bun as runner, not only as package manager | |
 | Cypress | Node | planned | 3 | Its config is recognized; no runner adapter yet | |

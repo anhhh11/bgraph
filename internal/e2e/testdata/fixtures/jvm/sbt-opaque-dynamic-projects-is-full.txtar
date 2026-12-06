@@ -1,0 +1,10 @@
+An sbt build that synthesizes projects dynamically fails closed on source changes.
+-- base/build.sbt --
+val modules = List("core", "api").map(m => Project(m, file(m)))
+-- base/core/src/main/scala/Core.scala --
+object Core { val v = 1 }
+-- head/core/src/main/scala/Core.scala --
+object Core { val v = 2 }
+-- want --
+full
+widen dynamic_import
