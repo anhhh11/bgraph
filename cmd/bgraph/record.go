@@ -8,10 +8,12 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/qxbao/bgraph"
+	"github.com/qxbao/bgraph/internal/rules"
 )
 
 // runRecord implements `bgraph record` (docs/dynamic-layer.md §4, §8): run every test file (Python, Node) in its own process (tree)
@@ -84,7 +86,11 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	sum, err := ix.Record(ctx, opt)
 	if err != nil {
 		if sum.Recorded > 0 && ctx.Err() != nil {
-			fmt.Fprintf(stderr, "interrupted: %d records of the finished units stored in %s (continue with --resume)\n", sum.Recorded, sum.Store)
+			hint := ""
+			if slices.Contains(sum.Ecos, "go") || *ecoName == "go" {
+				hint = " (continue with --resume)"
+			}
+			fmt.Fprintf(stderr, "interrupted: %d records of the finished units stored in %s%s\n", sum.Recorded, sum.Store, hint)
 		}
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
@@ -180,7 +186,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 	}
 	ecos := []string{*ecoName}
 	if *ecoName == "" {
-		ecos = []string{"python", "node", "ruby", "php", "go"}
+		ecos = rules.DynamicEcosystems
 	}
 	var sts []bgraph.DynamicStatus
 	for _, e := range ecos {
@@ -189,7 +195,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "error:", err)
 			return 1
 		}
-		if *ecoName == "" && st.Records == 0 && st.TestUnits == 0 {
+		if *ecoName == "" && st.Records == 0 && st.TestUnits == 0 && !st.Enabled {
 			continue
 		}
 		for _, w := range st.Warnings {
@@ -216,8 +222,12 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 }
 
 func printStatus(stdout io.Writer, st bgraph.DynamicStatus) {
-	fmt.Fprintf(stdout, "%s: %s\nrecords: %d (units %d of %d test units)\ncurrent environment: %d records\nusable at HEAD: %d\n",
-		st.Eco, st.Store, st.Records, st.Units, st.TestUnits, st.CurrentEnv, st.Usable)
+	enabled := "no"
+	if st.Enabled {
+		enabled = "yes"
+	}
+	fmt.Fprintf(stdout, "%s: %s\nenabled: %s\nrecords: %d (units %d of %d test units)\ncurrent environment: %d records\nusable at HEAD: %d\n",
+		st.Eco, st.Store, enabled, st.Records, st.Units, st.TestUnits, st.CurrentEnv, st.Usable)
 	if st.EnvError != "" {
 		fmt.Fprintf(stdout, "environment: %s (no record is usable)\n", st.EnvError)
 	}

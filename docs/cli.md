@@ -8,17 +8,17 @@ repository; default `.`).
 | [`affected`](#affected) | the selection: scope, tests, widenings |
 | [`command`](#command) | the selection as test-runner commands |
 | [`explain`](#explain) | why a test is selected, or where a file leads |
+| [`dependents`](#dependents) | files and test units that depend (transitively) on the given files |
 | [`unresolved`](#unresolved) | unresolved imports with suggested `bgraph.toml` entries |
-| [`index`](#index) | analyze the working tree and print counts |
+| [`index`](#index) | analyze a tree and print counts |
 | [`audit`](#audit) | shadow mode: check a full-suite run against the selection |
 | [`record`](#record) | record per-test dependencies for the dynamic layer |
 | [`dynamic import`, `dynamic status`](#dynamic) | manage dynamic-layer records |
 | [`mcp`](#mcp) | MCP server on stdio |
 | [`agent install`, `agent uninstall`, `agent hook`](#agent) | guidance for coding agents: instruction-file block, skill, hook |
+| [`doctor`](#doctor) | diagnose repository, `bgraph.toml`, cache, ecosystems and dynamic-layer readiness |
 | [`update`](#update) | replace the binary with a newer release |
 | [`version`](#version), `help` | print the version or the usage |
-
-`bgraph doctor` is reserved: it prints "not implemented" and exits with code `2`.
 
 ## Exit codes
 
@@ -38,7 +38,7 @@ An uncertain selection is not an error: it is reported as a widening and the exi
 - `--base REF`: a ref or commit. Default: the merge-base of `HEAD` with the first of `origin/HEAD`, `origin/main`,
   `main`, `master` that exists. When none exists, bgraph warns and the selection is `full` (`no_base`). A base that cannot
   be resolved (for example in a shallow clone) also gives `full` (`no_base`).
-- `--head REF` (`affected`, `audit`): the target commit. Default: the working tree, including staged, unstaged and
+- `--head REF` (`affected`, `command`, `explain`, `audit`): the target commit. Default: the working tree, including staged, unstaged and
   untracked (non-ignored) files.
 
 ## Dynamic-layer flags
@@ -126,7 +126,8 @@ A widening:
 ## `command`
 
 ```text
-bgraph command [--root DIR] [--base REF] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--json] [dynamic flags]
+bgraph command [--root DIR] [--base REF] [--head REF] [--failed ID,...] [--full-threshold RATIO]
+               [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--json] [dynamic flags]
 ```
 
 Turns the selection into runner commands. Text output starts with `# scope: <scope>` and `# <note>` lines, then one
@@ -135,6 +136,9 @@ root. Any environment variables appear before the executable.
 
 | Flag | Meaning |
 |---|---|
+| `--head REF` | target commit (default: the working tree) |
+| `--failed ID,...` | test unit IDs that failed in the previous run; always re-selected (same rules as `affected --failed`) |
+| `--full-threshold RATIO` | `0..1` (`0` = off): when `selected / total` test units exceeds `RATIO`, turn the plan into `full` |
 | `--list-dir DIR` | write list files there (Playwright `--test-list`, pytest `@argfile`, Gradle init scripts for class filters) instead of long argument lists |
 | `--build-dir DIR` | configured CTest or Meson build directory, relative to each project or absolute |
 | `--build-config NAME` | configuration for CMake multi-config builds, such as `Debug` or `Release` |
@@ -165,29 +169,42 @@ $ bgraph command --base origin/main
 ## `explain`
 
 ```text
-bgraph explain [--root DIR] [--base REF] [dynamic flags] <test|file>
+bgraph explain [--root DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [dynamic flags] <test|file>
 ```
 
 For a selected test: every reason chain that selected it. For a file: where it leads. For a unit removed by the dynamic
-layer: why it was removed or kept.
+layer: why it was removed or kept. When the selection scope is `full`, explains that the entire suite runs and lists the
+`full`-tier widenings responsible. `--json` prints `{target, scope, base, head, lines, widening, warnings, narrowed}`.
+
+## `dependents`
+
+```text
+bgraph dependents [--root DIR] [--rev REF] [--json] <file> [<file> ...]
+```
+
+Lists the files that depend (transitively) on the queried files (`--rev REF` analyzes a commit instead of the working
+tree), tests first, each with its dependency chain, followed by the reached test units and any unresolved imports whose
+scope contains a queried file (they may also depend on it). `--json` prints `{files, missing, dependents, tests, unresolved}`.
 
 ## `unresolved`
 
 ```text
-bgraph unresolved [--root DIR] [--class unknown|dynamic|ambiguous|uncertain_scan]
+bgraph unresolved [--root DIR] [--rev REF] [--class unknown|dynamic|ambiguous|uncertain_scan] [--json]
 ```
 
-Lists the unresolved imports of the working tree, one per line (`file:line "spec" [class] widens to <tier> <scope>`),
+Lists the unresolved imports of the working tree (or commit `--rev REF`), one per line (`file:line "spec" [class] widens to <tier> <scope>`),
 with a detail line and a suggested `bgraph.toml` entry (`[[rule]]`, `[[config]]` for computed runner-config keys, or
 `[[dynamic]]` for Python dynamic imports). Stale `[[dynamic]]` declarations are listed too. Ends with `total: N`.
+`--json` prints the array of unresolved entries, each including its `suggest` snippet when applicable.
 
 ## `index`
 
 ```text
-bgraph index [--root DIR]
+bgraph index [--root DIR] [--rev REF] [--json]
 ```
 
-Analyzes the working tree and prints `files`, `edges`, `test units`, `unresolved` and `elapsed`. It also warms the
+Analyzes the working tree (or commit `--rev REF`) and prints `files`, `edges`, `test units`, `unresolved` and `elapsed`
+(`--json`: `{rev, files, edges, test_units, unresolved, elapsed_ms}`). It also warms the
 [caches](architecture.md#index-and-caches).
 
 ## `audit`
@@ -302,9 +319,10 @@ bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [-
 ```
 
 - `import` merges a records file (from `record --out`) into the store, for example records made by CI on the main branch.
-- `status` reports, per ecosystem, the store, the number of records and recorded units, records of the current
-  environment, records usable at `HEAD` (and why the others are not) and the incomplete reasons. Without `--eco` it
-  reports Python, Node, Ruby, PHP and Go when they have records or test units; with `--json`, an object for `--eco`, else an array.
+- `status` reports, per ecosystem, the store, whether `[dynamic_layer]` enables it, the number of records and recorded
+  units, records of the current environment, records usable at `HEAD` (and why the others are not) and the incomplete
+  reasons. Without `--eco` it reports Python, Node, JVM, .NET, Ruby, PHP and Go when they have records, test units or
+  are enabled in `bgraph.toml`; with `--json`, an object for `--eco`, else an array.
 
 ## `mcp`
 
@@ -382,6 +400,27 @@ current is left alone.
 The binary's directory must be writable (rerun with `sudo` if bgraph was installed into a system directory). On Windows
 the old binary is renamed to `bgraph.exe.old`, because a running executable cannot be overwritten; the next `update`
 removes it. A binary managed by a package manager is better updated through that package manager.
+
+## `doctor`
+
+```text
+bgraph doctor [--root DIR] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--json]
+```
+
+Inspects the repository and local setup without modifying project files:
+
+- **git**: `HEAD` (including unborn repositories), shallow-clone detection, and `DefaultBase` resolution;
+- **config**: `bgraph.toml` presence (`tracked`, `local`, or absent), strict TOML validation, and semantic rule checks
+  (`[[rule]]` `affects` targets that match no test unit, `affects = "none"` rules matching graph nodes, stale
+  `[[dynamic]]`, `[[config]]`, and `[[generated]]` declarations);
+- **cache**: durable state directory, `scan.sqlite` presence and byte size, and store warnings;
+- **index & ecosystems**: file, edge, test-unit, and unresolved-import counts across detected ecosystems and runners;
+- **dynamic layer**: interpreter/SDK probe readiness, collector requirements (JDK `javac`/`jar` for JVM, Xdebug 3 for
+  PHP), and `DynamicStatus` counts across all seven dynamic ecosystems (`python`, `node`, `jvm`, `dotnet`, `ruby`,
+  `php`, `go`).
+
+`--json` prints the structured `DoctorReport` (`ok`, `root`, `git`, `config`, `cache`, `index`, `ecosystems`, `dynamic`,
+`issues`, `warnings`).
 
 ## `version`
 
