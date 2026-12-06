@@ -562,3 +562,107 @@ func TestWarnAndNeedsPrefetch(t *testing.T) {
 		t.Error("NeedsPrefetch(.inc) = true when both php and cpp are cached")
 	}
 }
+
+func TestPrefetchBatchSQLite(t *testing.T) {
+	// > 2 full batchLookupSize (500) chunks + remainder, duplicate content keys, and an unscannable file.
+	const nFiles = 1125
+	files := make(map[string]string, nFiles+5)
+	paths := make([]string, 0, nFiles+5)
+	for i := range nFiles {
+		p := fmt.Sprintf("src/m%d/f%d.ts", i%25, i)
+		files[p] = fmt.Sprintf("import { x } from './dep%d'; export const v = %d;\n", i%50, i)
+		paths = append(paths, p)
+	}
+	// Duplicate content across multiple paths + unscannable markdown.
+	files["src/dup1.ts"] = files["src/m0/f0.ts"]
+	files["src/dup2.ts"] = files["src/m0/f0.ts"]
+	files["README.md"] = "# docs"
+	paths = append(paths, "src/dup1.ts", "src/dup2.ts", "README.md", "missing/nope.ts")
+
+	tr := tree.NewMapTree(files)
+	dir := t.TempDir()
+
+	// 1. Cold Prefetch + Flush populates SQLite.
+	c1, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.Prefetch(context.Background(), tr, paths, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Corrupt one row in SQLite to verify lookupBatch skips corrupt rows with a warning and recovers by re-scanning.
+	corruptPath := "src/m0/f0.ts"
+	corruptCK := cacheKey(lang(corruptPath), corruptPath, tr.Key(corruptPath))
+	rawDB, err := sql.Open("sqlite", dsn(filepath.Join(dir, dbName)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`UPDATE scan SET result = ? WHERE key = ?`, []byte{0xff, 0x01, 0x02}, corruptCK); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	// 3. Reopen fresh cache + add one new cold file to mix warm batched hits + corrupt recovery + cold miss.
+	files["src/fresh_cold.ts"] = "import { z } from './z';\n"
+	paths2 := append(append([]string(nil), paths...), "src/fresh_cold.ts")
+	tr2 := tree.NewMapTree(files)
+	ct := &countTree{Tree: tr2}
+
+	c2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	if err := c2.Prefetch(context.Background(), ct, paths2, 8); err != nil {
+		t.Fatal(err)
+	}
+	// Only the corrupt key (deduped across f0/dup1/dup2), fresh_cold.ts, and missing/nope.ts (fails Read) should read the tree.
+	if got := ct.reads.Load(); got != 3 {
+		t.Fatalf("warm+1cold+1corrupt reads = %d, want 3", got)
+	}
+	if len(c2.Warnings()) == 0 {
+		t.Fatal("expected corrupt-row warning during batched lookup")
+	}
+	// Verify every scannable existing file matches a sequential scan and triggers 0 further reads.
+	seq := New()
+	readsBefore := ct.reads.Load()
+	for _, p := range paths2 {
+		if lang(p) == "" || !tr2.Has(p) {
+			continue
+		}
+		want, err := seq.Scan(tr2, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c2.Scan(ct, p)
+		if err != nil || !reflect.DeepEqual(norm(got), norm(want)) {
+			t.Fatalf("%s mismatch: got=%+v want=%+v err=%v", p, got, want, err)
+		}
+	}
+	if ct.reads.Load() != readsBefore {
+		t.Fatalf("Scan after Prefetch performed %d extra reads", ct.reads.Load()-readsBefore)
+	}
+
+	// 4. Concurrent Prefetch calls on the same Cache under -race.
+	c3, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c3.Prefetch(context.Background(), tr, paths, 4); err != nil {
+				t.Errorf("concurrent Prefetch: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+}

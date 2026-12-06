@@ -4,10 +4,13 @@ package selector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/qxbao/bgraph/internal/classify"
 	"github.com/qxbao/bgraph/internal/eco"
@@ -154,23 +157,94 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 			Detail: fmt.Sprintf("%d changed files > threshold %d", len(changed), maxChanged)})
 	}
 
-	// Analyze both trees with every ecosystem.
-	var all []*eco.Analysis
-	headA := map[string]*eco.Analysis{}
-	var projects []eco.Project
-	var units []model.TestUnit
-	for _, e := range in.Ecos {
+	// Analyze both trees with every ecosystem in parallel, merging in deterministic ecosystem order.
+	baseRes := make([]*eco.Analysis, len(in.Ecos))
+	headRes := make([]*eco.Analysis, len(in.Ecos))
+	baseErr := make([]error, len(in.Ecos))
+	headErr := make([]error, len(in.Ecos))
+	if len(in.Ecos) > 0 {
 		if err := ctx.Err(); err != nil {
 			return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: err.Error()})
 		}
-		ba, err := e.Analyze(ctx, in.BaseTree, in.Scanner)
-		if err != nil {
-			return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: e.Name() + " (base): " + err.Error()})
+		type analyzeJob struct {
+			idx  int
+			head bool
 		}
-		ha, err := e.Analyze(ctx, in.HeadTree, in.Scanner)
-		if err != nil {
-			return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: e.Name() + ": " + err.Error()})
+		jobs := make([]analyzeJob, 0, len(in.Ecos)*2)
+		for i := range in.Ecos {
+			jobs = append(jobs, analyzeJob{idx: i, head: false}, analyzeJob{idx: i, head: true})
 		}
+		workers := min(len(jobs), max(2, runtime.NumCPU()))
+		actx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		ch := make(chan analyzeJob, len(jobs))
+		for _, j := range jobs {
+			ch <- j
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range ch {
+					if actx.Err() != nil {
+						return
+					}
+					e := in.Ecos[j.idx]
+					if j.head {
+						a, err := e.Analyze(actx, in.HeadTree, in.Scanner)
+						headRes[j.idx], headErr[j.idx] = a, err
+						if err != nil {
+							cancel()
+						}
+					} else {
+						a, err := e.Analyze(actx, in.BaseTree, in.Scanner)
+						baseRes[j.idx], baseErr[j.idx] = a, err
+						if err != nil {
+							cancel()
+						}
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: err.Error()})
+	}
+	// Report the first non-cancellation error in deterministic ecosystem order (base before head),
+	// falling back to any error if all failing jobs returned context.Canceled.
+	firstCancelDetail := ""
+	for i, e := range in.Ecos {
+		if err := baseErr[i]; err != nil {
+			detail := e.Name() + " (base): " + err.Error()
+			if !errors.Is(err, context.Canceled) {
+				return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: detail})
+			}
+			if firstCancelDetail == "" {
+				firstCancelDetail = detail
+			}
+		}
+		if err := headErr[i]; err != nil {
+			detail := e.Name() + ": " + err.Error()
+			if !errors.Is(err, context.Canceled) {
+				return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: detail})
+			}
+			if firstCancelDetail == "" {
+				firstCancelDetail = detail
+			}
+		}
+	}
+	if firstCancelDetail != "" {
+		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: firstCancelDetail})
+	}
+	all := make([]*eco.Analysis, 0, len(in.Ecos)*2)
+	headA := make(map[string]*eco.Analysis, len(in.Ecos))
+	var projects []eco.Project
+	var units []model.TestUnit
+	for i, e := range in.Ecos {
+		ba, ha := baseRes[i], headRes[i]
 		all = append(all, ba, ha)
 		headA[e.Name()] = ha
 		projects = append(projects, ha.Projects...)
@@ -382,13 +456,14 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	}
 
 	// Unresolved import: a changed file within its scope → the file containing the import counts as affected.
+	var triggerMatcher eco.TriggerMatcher
 	for _, u := range g.Unresolved {
 		if u.ScopeTier == model.TierNone {
 			continue // report only: the ecosystem already encoded the dependency as an edge (glob)
 		}
 		hit := ""
 		for _, c := range work {
-			if eco.Triggers(u, c.Path) {
+			if triggerMatcher.Triggers(u, c.Path) {
 				if u.SkipTests && g.Role(c.Path) == model.RoleTest && !g.Referenced(c.Path) {
 					continue
 				}
