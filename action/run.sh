@@ -234,20 +234,26 @@ while [ "$idx" -lt "${#extra[@]}" ]; do
   idx=$((idx + 1))
 done
 
-state_flags=()
+import_state_flags=()
+cmd_state_flags=()
 if [ -n "$user_state_dir" ]; then
-  state_flags=(--state-dir "$user_state_dir")
+  import_state_flags=(--state-dir "$(native "$user_state_dir")")
 elif [ "${CACHE:-false}" = "true" ]; then
   cache_root="$tmp/bgraph-cache"
   mkdir -p "$cache_root"
-  export BGRAPH_CACHE_DIR="${BGRAPH_CACHE_DIR:-$cache_root}"
+  if [ -z "${BGRAPH_CACHE_DIR:-}" ]; then
+    export BGRAPH_CACHE_DIR="$(native "$cache_root")"
+  fi
   if [ -n "${GITHUB_WORKSPACE:-}" ]; then
     ws_dir=$(cd "$(posix "$GITHUB_WORKSPACE")" 2>/dev/null && pwd || true)
     repo_top=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)
     if [ -n "$ws_dir" ] && [ -n "$repo_top" ]; then
       repo_top=$(cd "$repo_top" 2>/dev/null && pwd || printf '%s' "$repo_top")
       if [ "$repo_top" = "$ws_dir" ]; then
-        state_flags=(--state-dir "$cache_root/workspace")
+        mkdir -p "$cache_root/workspace"
+        ws_state="$(native "$cache_root/workspace")"
+        import_state_flags=(--state-dir "$ws_state")
+        cmd_state_flags=(--state-dir "$ws_state")
       fi
     fi
   fi
@@ -269,7 +275,7 @@ fi
 # optional: without them nothing is narrowed, which is always safe, so a missing or unreadable file is not an error.
 if [ "$mode" != "record" ] && [ -n "$records" ]; then
   if [ -f "$records" ]; then
-    "$bin" dynamic import --root "$root" ${state_flags[@]+"${state_flags[@]}"} "$records" ||
+    "$bin" dynamic import --root "$root" ${import_state_flags[@]+"${import_state_flags[@]}"} "$records" ||
       echo "::warning title=bgraph::cannot import the records in $RECORDS; the dynamic layer will not narrow"
   else
     echo "::notice title=bgraph::no records file at $RECORDS (nothing to import)"
@@ -288,15 +294,28 @@ field() {
 code=0
 case "$mode" in
   command)
-    "$bin" command --root "$root" ${state_flags[@]+"${state_flags[@]}"} --base "$base" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
+    "$bin" command --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
     [ "$code" -eq 0 ] || err "bgraph command failed (exit $code)"
     scope=$(field scope)
+    has_cmds=0
     if command -v jq >/dev/null 2>&1; then
       notes=$(jq -r '.notes[]? // empty' "$json" | tr -d '\r')
       commands=$(jq -r '.commands[]?.shell // empty' "$json" | tr -d '\r')
+      if [ -z "$commands" ] && jq -e '(.commands // [] | length) > 0' "$json" >/dev/null 2>&1; then
+        has_cmds=1
+      fi
     else
       notes=$(json_array_lines notes "$json")
       commands=$(json_array_lines shell "$json")
+      if [ -z "$commands" ] && grep -q '^      "argv": \[' "$json"; then
+        has_cmds=1
+      fi
+    fi
+    # Backward compatibility with older bgraph releases whose `command --json` omits `shell`.
+    if [ -z "$commands" ] && [ "$has_cmds" -eq 1 ]; then
+      "$bin" command --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" ${extra[@]+"${extra[@]}"} >"$out/commands.txt" || code=$?
+      [ "$code" -eq 0 ] || err "bgraph command failed (exit $code)"
+      commands=$(grep -v '^#' "$out/commands.txt" | grep -v '^[[:space:]]*$' | tr -d '\r' || true)
     fi
     printf '# scope: %s\n' "$scope"
     if [ -n "$notes" ]; then
@@ -308,11 +327,11 @@ case "$mode" in
     { echo "set -e"; [ -z "$commands" ] || printf '%s\n' "$commands"; } >"$script"
     ;;
   affected)
-    "$bin" affected --root "$root" ${state_flags[@]+"${state_flags[@]}"} --base "$base" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
+    "$bin" affected --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
     [ "$code" -eq 0 ] || err "bgraph affected failed (exit $code)"
     ;;
   audit)
-    "$bin" audit --root "$root" ${state_flags[@]+"${state_flags[@]}"} --base "$base" --head HEAD --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
+    "$bin" audit --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" --head HEAD --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
     case "$code" in
       0) ;;
       3) echo "::warning title=bgraph audit::a failed test lies outside the selection (or, with --strict, could not be mapped); see $(native "$json")" ;;
@@ -324,7 +343,7 @@ case "$mode" in
     [ -n "$records" ] || records="$out/records.jsonl"
     mkdir -p "$(dirname "$records")"
     records="$(cd "$(dirname "$records")" && pwd)/$(basename "$records")"
-    "$bin" record --root "$root" ${state_flags[@]+"${state_flags[@]}"} --out "$records" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
+    "$bin" record --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --out "$records" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
     [ "$code" -eq 0 ] || err "bgraph record failed (exit $code)"
     cat "$json"
     ;;

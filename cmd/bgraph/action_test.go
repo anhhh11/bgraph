@@ -288,6 +288,10 @@ printf '{\n  "scope": "none",\n  "commands": []\n}\n'
 		if !strings.Contains(calls[1], "ARG:--state-dir\nARG:"+customState+"\n") {
 			t.Errorf("dynamic import did not receive --state-dir:\n%s", calls[1])
 		}
+		// Ensure --state-dir was NOT duplicated on the primary affected call when user supplied --state-dir in ARGS.
+		if n := strings.Count(calls[2], "ARG:--state-dir\n"); n != 1 {
+			t.Errorf("expected exactly 1 --state-dir on primary command, got %d:\n%s", n, calls[2])
+		}
 		wantArgs := []string{
 			"ARG:--build-args",
 			"ARG:-c Release -p:Foo=Bar",
@@ -350,6 +354,176 @@ printf '{\n  "scope": "none",\n  "commands": []\n}\n'
 		}
 		if !strings.Contains(string(out), "::warning title=bgraph audit::") || !strings.Contains(string(mustRead(t, ghOut)), "clean=false\n") {
 			t.Fatalf("expected warning and clean=false, got stdout=%s\ngh_out=%s", out, mustRead(t, ghOut))
+		}
+	})
+
+	// Backward compatibility: older bgraph releases (< v0.2.8) omit `shell` in `command --json`; run.sh must fall back
+	// to text-mode `bgraph command` rather than silently producing an empty script (tested both with and without jq).
+	for _, withJQ := range []bool{true, false} {
+		subName := "legacy_binary_without_shell_jq"
+		if !withJQ {
+			subName = "legacy_binary_without_shell_no_jq"
+		}
+		t.Run(subName, func(t *testing.T) {
+			work := t.TempDir()
+			callsLog := filepath.Join(work, "legacy-calls.log")
+			stub := filepath.Join(work, "stub-legacy.sh")
+			stubSrc := fmt.Sprintf(`#!/usr/bin/env bash
+echo "$*" >> %q
+if [[ " $* " == *" --json "* ]]; then
+  cat <<'JSON'
+{
+  "scope": "graph",
+  "commands": [
+    {
+      "runner": "go",
+      "project": ".",
+      "argv": [
+        "go",
+        "test",
+        "./a"
+      ]
+    }
+  ]
+}
+JSON
+else
+  printf '# scope: graph\ngo test ./a\n'
+fi
+`, callsLog)
+			if err := os.WriteFile(stub, []byte(stubSrc), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			pathEnv := os.Getenv("PATH")
+			if !withJQ {
+				noJQDir := filepath.Join(work, "bin-no-jq")
+				if err := os.MkdirAll(noJQDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				for _, tool := range []string{"bash", "sh", "git", "awk", "sed", "tr", "mktemp", "date", "dirname", "basename", "cat", "mkdir", "cp", "mv", "rm", "chmod", "pwd", "head", "grep"} {
+					if p, err := exec.LookPath(tool); err == nil {
+						_ = os.Symlink(p, filepath.Join(noJQDir, tool))
+					}
+				}
+				pathEnv = noJQDir
+			}
+
+			ghOut := filepath.Join(work, "gh_output.txt")
+			cmd := exec.Command(bash, runSh)
+			cmd.Env = append(os.Environ(),
+				"PATH="+pathEnv,
+				"BGRAPH="+stub,
+				"MODE=command",
+				"ROOT="+repo,
+				"BASE=HEAD~1",
+				"RUNNER_TEMP="+work,
+				"GITHUB_OUTPUT="+ghOut,
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("legacy run.sh failed: %v\n%s", err, out)
+			}
+			ghOutStr := string(mustRead(t, ghOut))
+			if !strings.Contains(ghOutStr, "go test ./a\n") {
+				t.Fatalf("expected fallback commands output 'go test ./a', got:\n%s", ghOutStr)
+			}
+			// Find script path from GITHUB_OUTPUT and check its content.
+			var scriptPath string
+			for _, ln := range strings.Split(ghOutStr, "\n") {
+				if p, ok := strings.CutPrefix(ln, "script="); ok {
+					scriptPath = p
+				}
+			}
+			if scriptPath == "" || !strings.Contains(string(mustRead(t, scriptPath)), "go test ./a\n") {
+				t.Fatalf("expected 'go test ./a' in script %q", scriptPath)
+			}
+			callLines := strings.Split(strings.TrimSpace(string(mustRead(t, callsLog))), "\n")
+			if len(callLines) != 2 {
+				t.Fatalf("expected 2 calls (json + text fallback) for legacy binary, got %d:\n%s", len(callLines), mustRead(t, callsLog))
+			}
+		})
+	}
+
+	// Verify RUNNER_OS=Windows + cygpath converts BGRAPH_CACHE_DIR and workspace --state-dir to native Windows paths.
+	t.Run("windows_native_cache_paths", func(t *testing.T) {
+		work := t.TempDir()
+		fakeBin := filepath.Join(work, "win-bin")
+		if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Stub cygpath: -w prefixes WIN: and replaces / with \; -u strips WIN: and replaces \ with /.
+		cygpathStub := filepath.Join(fakeBin, "cygpath")
+		cygSrc := `#!/usr/bin/env bash
+mode="$1"
+val="$2"
+if [ "$mode" = "-w" ]; then
+  val="${val#WIN:}"
+  printf 'WIN:%s' "${val//\//\\}"
+else
+  val="${val#WIN:}"
+  printf '%s' "${val//\\//}"
+fi
+`
+		if err := os.WriteFile(cygpathStub, []byte(cygSrc), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		envLog := filepath.Join(work, "win-env.log")
+		stub := filepath.Join(work, "stub-win.sh")
+		stubSrc := fmt.Sprintf(`#!/usr/bin/env bash
+{
+  printf 'CACHE_ENV=%%s\n' "${BGRAPH_CACHE_DIR:-}"
+  for a in "$@"; do
+    printf 'ARG:%%s\n' "$a"
+  done
+} >> %q
+printf '{\n  "scope": "none",\n  "commands": []\n}\n'
+`, envLog)
+		if err := os.WriteFile(stub, []byte(stubSrc), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		runnerTempPosix := filepath.Join(work, "rtemp")
+		if err := os.MkdirAll(runnerTempPosix, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runnerTempWin := "WIN:" + strings.ReplaceAll(runnerTempPosix, "/", `\`)
+		wsWin := "WIN:" + strings.ReplaceAll(repo, "/", `\`)
+		ghOut := filepath.Join(work, "gh_output.txt")
+
+		cmd := exec.Command(bash, runSh)
+		// Clear BGRAPH_CACHE_DIR from inherited env so run.sh sets it.
+		var cleanEnv []string
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "BGRAPH_CACHE_DIR=") {
+				cleanEnv = append(cleanEnv, kv)
+			}
+		}
+		cmd.Env = append(cleanEnv,
+			"PATH="+fakeBin+":"+os.Getenv("PATH"),
+			"RUNNER_OS=Windows",
+			"BGRAPH="+stub,
+			"MODE=command",
+			"ROOT="+repo,
+			"BASE=HEAD~1",
+			"CACHE=true",
+			"GITHUB_WORKSPACE="+wsWin,
+			"RUNNER_TEMP="+runnerTempWin,
+			"GITHUB_OUTPUT="+ghOut,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("windows run.sh failed: %v\n%s", err, out)
+		}
+		got := string(mustRead(t, envLog))
+		wantCacheEnv := "CACHE_ENV=" + runnerTempWin + `\bgraph-cache`
+		wantStateArg := "ARG:" + runnerTempWin + `\bgraph-cache\workspace`
+		if !strings.Contains(got, wantCacheEnv+"\n") {
+			t.Errorf("expected Windows native BGRAPH_CACHE_DIR %q, got:\n%s", wantCacheEnv, got)
+		}
+		if !strings.Contains(got, "ARG:--state-dir\n"+wantStateArg+"\n") {
+			t.Errorf("expected Windows native --state-dir %q, got:\n%s", wantStateArg, got)
 		}
 	})
 }
