@@ -34,6 +34,7 @@ commit as the feature:
 | Swift (SwiftPM) | test target or package | – | – | [swift](ecosystems/swift.md) |
 | C and C++ (CMake/CTest, Meson) | registered test or build project | – | – | [C and C++](ecosystems/cpp.md) |
 | Dart / Flutter | test file | – | – | [dart](ecosystems/dart.md) |
+| Zig | test root or project | – | – | [zig](ecosystems/zig.md) |
 
 ## New ecosystems
 
@@ -52,6 +53,7 @@ commit as the feature:
 | Dart: Flutter host-app directories | done (unreleased) | 3 | Conventional host files reach the app's integration tests. Shared tooling, plugin inputs and tests that read files directly keep wider coverage. | [dart](ecosystems/dart.md#flutter-host-app-inputs) |
 | Elixir (ExUnit via `mix test`; Mix, `mix.lock`) | planned | 2 | Test-file units, as for Ruby; module dependencies are static and can be cross-checked against `mix xref`; macros, `use` and compile-time dependencies need widening. Not in SWE-bench Multilingual or Multi-SWE-bench, so T1 needs its own dataset | |
 | C / C++ (CMake + CTest, Meson) | done (unreleased) | 3 | Literal test registrations and build graphs narrow by test name. Computed build logic selects the entire project. | [C and C++](ecosystems/cpp.md) |
+| Zig (`zig test`, `zig build test`; `build.zig`, `build.zig.zon`) | done (unreleased) | 2 | Static `build.zig` test targets and module graph, `@import`/`@embedFile`/`@cInclude`, local `build.zig.zon` path dependencies, opaque `::all` fallback | [zig](ecosystems/zig.md) |
 
 ## Build systems and runners inside existing ecosystems
 

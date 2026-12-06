@@ -32,6 +32,7 @@ var kinds = []model.ImportKind{
 	model.ImportRbFixturesAll, model.ImportRbLoadPath,
 	model.ImportDartImport, model.ImportDartExport, model.ImportDartPart, model.ImportDartString, model.ImportDartLoad,
 	model.ImportDartProcess,
+	model.ImportZigImport, model.ImportZigEmbed, model.ImportZigCInclude,
 }
 
 var kindIdx = func() map[model.ImportKind]byte {
@@ -122,6 +123,18 @@ func encode(r model.ScanResult) []byte {
 			b = append(b, hide)
 			b = appendStrings(b, ex.Names)
 		}
+	}
+	if z := r.Zig; z != nil {
+		b = append(b, 4)
+		var fl byte
+		if z.HasTests {
+			fl |= 1
+		}
+		if z.HasCImport {
+			fl |= 2
+		}
+		b = append(b, fl)
+		b = appendStrings(b, z.TestNames)
 	}
 	return b
 }
@@ -228,6 +241,8 @@ func decode(b []byte) (model.ScanResult, error) {
 			out.Go, err = decodeGo(r)
 		case tag == 3 && out.Dart == nil:
 			out.Dart, err = decodeDart(r)
+		case tag == 4 && out.Zig == nil:
+			out.Zig, err = decodeZig(r)
 		default:
 			err = errCodec
 		}
@@ -248,6 +263,15 @@ func decodeDart(r *reader) (*model.DartScan, error) {
 		d.Exports = append(d.Exports, model.DartExport{URI: r.str(), Hide: r.byte() != 0, Names: r.strs()})
 	}
 	return d, r.err
+}
+
+func decodeZig(r *reader) (*model.ZigScan, error) {
+	fl := r.byte()
+	names := r.strs()
+	if r.err != nil {
+		return nil, r.err
+	}
+	return &model.ZigScan{HasTests: fl&1 != 0, HasCImport: fl&2 != 0, TestNames: names}, nil
 }
 
 func decodeRust(r *reader) (*model.RustScan, error) {

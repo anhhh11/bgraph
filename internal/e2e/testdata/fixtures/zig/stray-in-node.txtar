@@ -1,0 +1,14 @@
+A stray .zig file in a Node-only repository (no build.zig / build.zig.zon) is left to Node rules and never widens to full.
+-- base/package.json --
+{"name":"web","devDependencies":{"vitest":"^1.0.0"}}
+-- base/src/app.test.ts --
+console.log("ok")
+-- base/scripts/helper.zig --
+pub fn f() i32 { return 1; }
+-- head/scripts/helper.zig --
+pub fn f() i32 { return 2; }
+-- want --
+scope module
+widen unknown_file
+select src/app.test.ts
+notfull

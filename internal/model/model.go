@@ -150,6 +150,10 @@ const (
 	ImportDartString  ImportKind = "dart_string"  // a string literal that may name a file or directory
 	ImportDartLoad    ImportKind = "dart_load"    // Isolate.spawnUri / loadUri: code loaded at run time
 	ImportDartProcess ImportKind = "dart_process" // Process.run / runSync / start, TestProcess.start
+	// Zig (internal/scan/zig documents Spec, Suffix and Dynamic for each kind).
+	ImportZigImport   ImportKind = "zig_import"   // @import("..."): Suffix "std", "file", or "module" (Dynamic=true for non-literal)
+	ImportZigEmbed    ImportKind = "zig_embed"    // @embedFile("...")
+	ImportZigCInclude ImportKind = "zig_cinclude" // @cInclude("...") inside @cImport({...})
 )
 
 // ImportRef is a reference found in the source text.
@@ -175,6 +179,15 @@ type ScanResult struct {
 	Go *GoScan `json:"go,omitempty"`
 	// Dart is the optional namespace information extracted from a Dart file.
 	Dart *DartScan `json:"dart,omitempty"`
+	// Zig is set by the Zig scanner (.zig files).
+	Zig *ZigScan `json:"zig,omitempty"`
+}
+
+// ZigScan holds Zig-specific lexical facts besides imports/embeds/cIncludes.
+type ZigScan struct {
+	HasTests   bool     `json:"has_tests,omitempty"`
+	HasCImport bool     `json:"has_cimport,omitempty"`
+	TestNames  []string `json:"test_names,omitempty"`
 }
 
 // DartScan describes the syntactic subset used for narrowing through re-exports.

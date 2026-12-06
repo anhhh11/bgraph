@@ -33,6 +33,7 @@ import (
 	"github.com/qxbao/bgraph/internal/eco/php"
 	"github.com/qxbao/bgraph/internal/eco/ruby"
 	"github.com/qxbao/bgraph/internal/eco/swift"
+	"github.com/qxbao/bgraph/internal/eco/zig"
 	"github.com/qxbao/bgraph/internal/model"
 )
 
@@ -102,7 +103,7 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 	type key struct{ project, runner string }
 	groups := map[key][]string{}
 	var keys []key
-	var cargoTests, pyTests, dotnetTests, jvmTests, goTests, rbTests, phpTests, swiftTests, dartTests []model.SelectedTest
+	var cargoTests, pyTests, dotnetTests, jvmTests, goTests, rbTests, phpTests, swiftTests, dartTests, zigTests []model.SelectedTest
 	var cppTests []model.SelectedTest
 	for _, t := range sel.Tests {
 		if t.Runner == "cargo" {
@@ -135,6 +136,10 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 		}
 		if t.Runner == dart.RunnerDart || t.Runner == dart.RunnerFlutter {
 			dartTests = append(dartTests, t) // one command per package, integration tests apart (dart.go)
+			continue
+		}
+		if t.Runner == zig.RunnerZigBuild || t.Runner == zig.RunnerZigTest {
+			zigTests = append(zigTests, t) // Zig test files and build.zig test steps (zig.go)
 			continue
 		}
 		if t.Runner == "rspec" || t.Runner == "rails" || t.Runner == "minitest" || t.Runner == "rake" || t.Runner == ruby.RunnerCucumber {
@@ -251,6 +256,9 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 	}
 	if len(dartTests) > 0 {
 		plan.Commands = append(plan.Commands, dartCommands(dartTests, opt)...)
+	}
+	if len(zigTests) > 0 {
+		plan.Commands = append(plan.Commands, zigCommands(zigTests, opt)...)
 	}
 	return plan, nil
 }

@@ -30,11 +30,12 @@ import (
 	rsscan "github.com/qxbao/bgraph/internal/scan/rust"
 	sfcscan "github.com/qxbao/bgraph/internal/scan/sfc"
 	swiftscan "github.com/qxbao/bgraph/internal/scan/swift"
+	zigscan "github.com/qxbao/bgraph/internal/scan/zig"
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
 // ScannerVersion: bump this string whenever scanner behavior changes (lexer, import recognition rules) to invalidate the durable cache.
-const ScannerVersion = "js-1+sfc-1+rs-2+py-2+go-2+php-5+rb-9+swift-6+cpp-3+dart-4"
+const ScannerVersion = "js-1+sfc-1+rs-2+py-2+go-2+php-5+rb-9+swift-6+cpp-3+dart-4+zig-1"
 
 // Cache is a caching eco.Scanner, safe for concurrent use.
 type Cache struct {
@@ -147,6 +148,8 @@ func lang(p string) string {
 		return "swift"
 	case ".dart":
 		return "dart"
+	case ".zig":
+		return "zig"
 	case ".rb", ".rake", ".ru", ".gemspec":
 		return "rb"
 	}
@@ -248,6 +251,8 @@ func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) {
 		r = swiftscan.Scan(b)
 	case "dart":
 		r = dartscan.Scan(b)
+	case "zig":
+		r = zigscan.Scan(b)
 	default:
 		r = jsscan.Scan(p, b)
 	}

@@ -1,0 +1,21 @@
+@embedFile creates a data dependency edge to the embedded fixture file.
+-- base/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addTest(.{ .root_source_file = b.path("src/parser_test.zig") });
+    _ = b.addTest(.{ .root_source_file = b.path("src/other_test.zig") });
+}
+-- base/testdata/sample.json --
+{"ok": true}
+-- base/src/parser_test.zig --
+const sample = @embedFile("../testdata/sample.json");
+test "parse" { _ = sample; }
+-- base/src/other_test.zig --
+test "other" {}
+-- head/testdata/sample.json --
+{"ok": false}
+-- want --
+scope graph
+select zig:.::test:src/parser_test.zig
+noselect zig:.::test:src/other_test.zig
+notfull
