@@ -253,6 +253,7 @@ type TestCommandsInput struct {
 	FullThreshold    float64  `json:"full_threshold,omitempty" jsonschema:"ratio in [0, 1] above which selected/total units switches the plan to scope=full (0 = off)"`
 	BuildDir         string   `json:"build_dir,omitempty" jsonschema:"configured CTest or Meson build directory, relative to each project or absolute; default build"`
 	BuildConfig      string   `json:"build_config,omitempty" jsonschema:"CMake build configuration for multi-config generators"`
+	NoRunnerArgs     bool     `json:"no_runner_args,omitempty" jsonschema:"do not apply [runner_args] and [runner_env] from bgraph.toml"`
 }
 
 // CommandLine is one command of a run plan, with the shell line to run it from the repository root.
@@ -299,6 +300,7 @@ func (t *Tools) TestCommands(ctx context.Context, in TestCommandsInput) (TestCom
 		FullThreshold: in.FullThreshold,
 		BuildDir:      in.BuildDir,
 		BuildConfig:   in.BuildConfig,
+		NoRunnerArgs:  in.NoRunnerArgs,
 	})
 	if err != nil {
 		return TestCommandsOutput{}, err

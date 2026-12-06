@@ -343,4 +343,8 @@ reported, scheduled or timed (`-v`, `-count=1`, `-timeout`, `-n 4`, `--reporter`
 not invalidate the records. Without the tables, a recording made without your build tags could narrow away a test that
 runs a tag-only file.
 
-bgraph does not append them to the commands of the run plan: the caller that runs the plan adds them, as it does today.
+`bgraph command`, `bgraph.Commands` and the MCP `test_commands` tool apply the resolved `[runner_args]` and
+`[runner_env]` entries (`<runner>@<project>` overriding `<runner>`) to each generated runner command using the same per-runner
+argument placement as `bgraph record`, and merge `[runner_env]` into `Command.Env` (and `ShellLine`). Pass `--no-runner-args`
+(`CommandOptions.NoRunnerArgs` in Go, `no_runner_args: true` in MCP `test_commands`) when a caller injects its own flags and
+wants raw runner commands without them.

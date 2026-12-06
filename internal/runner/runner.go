@@ -20,11 +20,14 @@
 package runner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -43,6 +46,7 @@ type Options struct {
 	FullThreshold float64 // 0 = off; selected units / total units > threshold → full
 	BuildDir      string  // CTest and Meson build directory, relative to each project or absolute; default "build"
 	BuildConfig   string  // CMake multi-config build configuration, e.g. Release
+	NoRunnerArgs  bool    // do not apply SelectedTest.RunnerArgs or SelectedTest.RunnerEnv
 }
 
 // Command is one test-run command.
@@ -77,6 +81,15 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 	if opt.MaxArgChars <= 0 {
 		opt.MaxArgChars = defaultMaxArgChars
 	}
+	if opt.NoRunnerArgs {
+		stripped := make([]model.SelectedTest, len(sel.Tests))
+		copy(stripped, sel.Tests)
+		for i := range stripped {
+			stripped[i].RunnerArgs = nil
+			stripped[i].RunnerEnv = nil
+		}
+		sel.Tests = stripped
+	}
 	plan := Plan{Scope: sel.Scope, Commands: []Command{}}
 	full := func(note string) (Plan, error) {
 		plan.Scope = model.TierFull
@@ -100,8 +113,13 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 		return full(fmt.Sprintf("selected %d/%d units, exceeding threshold %.2f: run the full suite", len(sel.Tests), total, opt.FullThreshold))
 	}
 
-	type key struct{ project, runner string }
-	groups := map[key][]string{}
+	type key struct{ project, runner, setup string }
+	type nodeGroup struct {
+		files      []string
+		runnerArgs []string
+		runnerEnv  []string
+	}
+	groups := map[key]*nodeGroup{}
 	var keys []key
 	var cargoTests, pyTests, dotnetTests, jvmTests, goTests, rbTests, phpTests, swiftTests, dartTests []model.SelectedTest
 	var cppTests []model.SelectedTest
@@ -147,8 +165,11 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 			continue
 		}
 		proj := cleanProject(t.Project)
-		k := key{proj, t.Runner}
-		if _, ok := groups[k]; !ok {
+		k := key{proj, t.Runner, setupKey(t)}
+		grp, ok := groups[k]
+		if !ok {
+			grp = &nodeGroup{runnerArgs: t.RunnerArgs, runnerEnv: t.RunnerEnv}
+			groups[k] = grp
 			keys = append(keys, k)
 		}
 		files := t.Files
@@ -161,21 +182,25 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 			rel, ok := relTo(proj, f)
 			if !ok {
 				// Cannot express the file relative to the project: fall back to the whole project (wider, safe).
-				groups[k] = append(groups[k], outsideMark)
+				grp.files = append(grp.files, outsideMark)
 				continue
 			}
-			groups[k] = append(groups[k], rel)
+			grp.files = append(grp.files, rel)
 		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i].project != keys[j].project {
 			return keys[i].project < keys[j].project
 		}
-		return keys[i].runner < keys[j].runner
+		if keys[i].runner != keys[j].runner {
+			return keys[i].runner < keys[j].runner
+		}
+		return keys[i].setup < keys[j].setup
 	})
 
 	for _, k := range keys {
-		paths := dedupe(groups[k])
+		grp := groups[k]
+		paths := dedupe(grp.files)
 		sp, ok := specs[k.runner]
 		if !ok {
 			return full(fmt.Sprintf("runner %q (project %s) is not supported: run the full suite", k.runner, k.project))
@@ -187,12 +212,13 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 			}
 		}
 		if whole {
-			plan.Commands = append(plan.Commands, Command{Runner: k.runner, Project: k.project, Argv: append([]string(nil), sp.whole...),
+			plan.Commands = append(plan.Commands, Command{Runner: k.runner, Project: k.project,
+				Argv: append(slices.Clone(sp.whole), grp.runnerArgs...), Env: mergeEnv(grp.runnerEnv),
 				Note: "file name has glob characters or is outside the project: running the whole project instead of a list"})
 			plan.Notes = append(plan.Notes, fmt.Sprintf("%s/%s: falling back to a whole-project command", k.project, k.runner))
 			continue
 		}
-		cmds, notes, err := sp.build(k.project, k.runner, paths, opt)
+		cmds, notes, err := sp.build(k.project, k.runner, k.setup, paths, grp.runnerArgs, grp.runnerEnv, opt)
 		if err != nil {
 			return Plan{}, err
 		}
@@ -259,12 +285,17 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 type spec struct {
 	whole  []string // whole-project command
 	globby bool     // positional arguments are globs: names with glob characters cannot be passed safely
-	build  func(project, runner string, paths []string, opt Options) ([]Command, []string, error)
+	build  func(project, runner, setup string, paths, runnerArgs, runnerEnv []string, opt Options) ([]Command, []string, error)
 }
 
-func positional(prefix []string, note string) func(string, string, []string, Options) ([]Command, []string, error) {
-	return func(project, runner string, paths []string, opt Options) ([]Command, []string, error) {
-		cmds, notes := batch(runner, project, prefix, paths, opt.MaxArgChars)
+func positional(prefix []string, extraBeforeFiles bool, note string) func(string, string, string, []string, []string, []string, Options) ([]Command, []string, error) {
+	return func(project, runner, _ string, paths, runnerArgs, runnerEnv []string, opt Options) ([]Command, []string, error) {
+		pre, suf := prefix, runnerArgs
+		if extraBeforeFiles {
+			// `node --test` requires Node's own options (--conditions, --import...) before test file operands (nodedyn.Args).
+			pre, suf = append(slices.Clone(prefix), runnerArgs...), nil
+		}
+		cmds, notes := batchWith(runner, project, pre, paths, suf, runnerEnv, opt.MaxArgChars)
 		if note != "" {
 			notes = append(notes, note)
 		}
@@ -274,16 +305,16 @@ func positional(prefix []string, note string) func(string, string, []string, Opt
 
 var specs = map[string]spec{
 	"vitest": {whole: []string{"npx", "vitest", "run"},
-		build: positional([]string{"npx", "vitest", "run"},
+		build: positional([]string{"npx", "vitest", "run"}, false,
 			"vitest: the argument is a substring of the path, so a.test.ts also matches aa.test.ts (over-selection, safe)")},
 	"jest": {whole: []string{"npx", "jest"},
-		build: positional([]string{"npx", "jest", "--runTestsByPath"}, "")},
+		build: positional([]string{"npx", "jest", "--runTestsByPath"}, false, "")},
 	"mocha": {whole: []string{"npx", "mocha"}, globby: true,
-		build: positional([]string{"npx", "mocha"}, "")},
+		build: positional([]string{"npx", "mocha"}, false, "")},
 	"ava": {whole: []string{"npx", "ava"}, globby: true,
-		build: positional([]string{"npx", "ava"}, "")},
+		build: positional([]string{"npx", "ava"}, false, "")},
 	"node-test": {whole: []string{"node", "--test"}, globby: true,
-		build: positional([]string{"node", "--test"}, "node --test: positional arguments are globs (Node >= 21); the selected paths contain no glob characters")},
+		build: positional([]string{"node", "--test"}, true, "node --test: positional arguments are globs (Node >= 21); the selected paths contain no glob characters")},
 	"playwright": {whole: []string{"npx", "playwright", "test"}, build: buildPlaywright},
 }
 
@@ -291,9 +322,9 @@ var specs = map[string]spec{
 // so each "/" becomes [\\/]. --test-list (Playwright ≥ 1.56) does not say what its paths are relative to: a line that does not match makes
 // Playwright run 0 tests (a silent miss), so it is only used when the list is too long, with a note, and each line is a path relative to
 // the project exactly as --list prints it.
-func buildPlaywright(project, runner string, paths []string, opt Options) ([]Command, []string, error) {
+func buildPlaywright(project, runner, setup string, paths, runnerArgs, runnerEnv []string, opt Options) ([]Command, []string, error) {
 	args := make([]string, len(paths))
-	total := 0
+	total := argLen(runnerArgs)
 	for i, p := range paths {
 		args[i] = strings.ReplaceAll(regexp.QuoteMeta(p), "/", `[\\/]`)
 		total += len(args[i]) + 1
@@ -302,14 +333,15 @@ func buildPlaywright(project, runner string, paths []string, opt Options) ([]Com
 		if err := os.MkdirAll(opt.ListDir, 0o755); err != nil {
 			return nil, nil, err
 		}
-		file := filepath.Join(opt.ListDir, "playwright-"+sanitize(project)+".txt")
+		file := filepath.Join(opt.ListDir, "playwright-"+sanitize(project)+setupSlug(setup)+".txt")
 		if err := os.WriteFile(file, []byte(strings.Join(paths, "\n")+"\n"), 0o644); err != nil {
 			return nil, nil, err
 		}
-		return []Command{{Runner: runner, Project: project, Argv: []string{"npx", "playwright", "test", "--test-list", file}, ListFile: file}},
+		argv := append([]string{"npx", "playwright", "test", "--test-list", file}, runnerArgs...)
+		return []Command{{Runner: runner, Project: project, Argv: argv, Env: mergeEnv(runnerEnv), ListFile: file}},
 			[]string{"playwright: --test-list needs Playwright ≥ 1.56; paths in the file are relative to the project directory — check with --list that the test count is > 0"}, nil
 	}
-	cmds, notes := batch(runner, project, []string{"npx", "playwright", "test"}, args, opt.MaxArgChars)
+	cmds, notes := batchWith(runner, project, []string{"npx", "playwright", "test"}, args, runnerArgs, runnerEnv, opt.MaxArgChars)
 	return cmds, append(notes, "playwright: the argument is a regex (QuoteMeta'd, unanchored): may over-select"), nil
 }
 
@@ -320,12 +352,9 @@ func maxArgs(opt Options) int {
 	return 8000
 }
 
-// batch splits args into batches so that the command-line length is <= max (an over-long argument still gets its own batch and is not dropped).
-func batch(runner, project string, prefix, args []string, max int) ([]Command, []string) {
-	base := 0
-	for _, a := range prefix {
-		base += len(a) + 1
-	}
+// batchWith splits args into batches so that the command-line length is <= max (an over-long argument still gets its own batch and is not dropped).
+func batchWith(runner, project string, prefix, args, suffix, env []string, max int) ([]Command, []string) {
+	base := argLen(prefix) + argLen(suffix)
 	var groups [][]string
 	var cur []string
 	size := base
@@ -341,9 +370,14 @@ func batch(runner, project string, prefix, args []string, max int) ([]Command, [
 	if len(cur) > 0 {
 		groups = append(groups, cur)
 	}
+	mergedEnv := mergeEnv(env)
 	cmds := make([]Command, 0, len(groups))
 	for i, g := range groups {
-		c := Command{Runner: runner, Project: project, Argv: append(append([]string(nil), prefix...), g...)}
+		argv := make([]string, 0, len(prefix)+len(g)+len(suffix))
+		argv = append(argv, prefix...)
+		argv = append(argv, g...)
+		argv = append(argv, suffix...)
+		c := Command{Runner: runner, Project: project, Argv: argv, Env: slices.Clone(mergedEnv)}
 		if len(groups) > 1 {
 			c.Batch, c.Batches = i+1, len(groups)
 			c.Note = "batched: session-scoped fixtures re-run in every batch; exit codes must be merged (take the largest error code)"
@@ -355,6 +389,66 @@ func batch(runner, project string, prefix, args []string, max int) ([]Command, [
 		notes = append(notes, fmt.Sprintf("%s/%s: split into %d batches because the command line exceeds %d characters; batching changes session-scoped fixtures and how exit codes are merged", project, runner, len(groups), max))
 	}
 	return cmds, notes
+}
+
+func argLen(args []string) int {
+	n := 0
+	for _, a := range args {
+		n += len(a) + 1
+	}
+	return n
+}
+
+func setupKey(t model.SelectedTest) string {
+	if len(t.RunnerArgs) == 0 && len(t.RunnerEnv) == 0 {
+		return ""
+	}
+	return "a\x1f" + strings.Join(t.RunnerArgs, "\x1f") + "\x00e\x1f" + strings.Join(t.RunnerEnv, "\x1f")
+}
+
+func setupSlug(sk string) string {
+	if sk == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte(sk))
+	return "-" + hex.EncodeToString(h[:])[:8]
+}
+
+// mergeEnv combines KEY=VALUE slices, deduplicating by variable name (last occurrence wins) while preserving first-seen order.
+func mergeEnv(base []string, extra ...string) []string {
+	all := make([]string, 0, len(base)+len(extra))
+	all = append(all, base...)
+	all = append(all, extra...)
+	if len(all) == 0 {
+		return nil
+	}
+	pos := map[string]int{}
+	var out []string
+	for _, kv := range all {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if idx, exists := pos[k]; exists {
+			out[idx] = kv
+		} else {
+			pos[k] = len(out)
+			out = append(out, kv)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func splitAtToken(args []string, sep string) (before, after []string) {
+	for i, a := range args {
+		if a == sep {
+			return args[:i], args[i:]
+		}
+	}
+	return args, nil
 }
 
 func cleanProject(p string) string {

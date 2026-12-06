@@ -18,6 +18,7 @@ const (
 
 // gradleCommands: `gradlew :a:test :b:test` in the build directory.
 func gradleCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Command, []string) {
+	rArgs, rEnv := tests[0].RunnerArgs, tests[0].RunnerEnv
 	tool := launcher(k.root, k.wrapper, "gradle", ".bat")
 	var tasks []string
 	filters := map[string][]string{}
@@ -43,17 +44,20 @@ func gradleCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Comman
 		tasks = append(tasks, task)
 	}
 	prefix := []string{tool}
+	initFile := ""
 	if len(filters) > 0 {
-		file, err := gradleFilterScript(opt.ListDir, k.root, filters)
+		file, err := gradleFilterScript(opt.ListDir, k.root, k.setup, filters)
 		if err != nil {
 			return nil, []string{"gradle: cannot write the class filter init script: " + err.Error()}
 		}
+		initFile = file
 		prefix = append(prefix, "-I", file)
 	}
-	cmds, bn := batch(jvm.RunnerGradle, k.root, prefix, dedupe(tasks), maxArgs(opt))
+	prefix = append(prefix, rArgs...)
+	cmds, bn := batchWith(jvm.RunnerGradle, k.root, prefix, dedupe(tasks), nil, rEnv, maxArgs(opt))
 	for i := range cmds {
-		if len(filters) > 0 {
-			cmds[i].ListFile = prefix[2]
+		if initFile != "" {
+			cmds[i].ListFile = initFile
 		}
 	}
 	return cmds, append(append([]string{gradleNote}, notes...), bn...)
@@ -62,7 +66,7 @@ func gradleCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Comman
 // gradleFilterScript writes an init script that restricts the Test tasks of each narrowed project to its kept classes and
 // their nested classes (docs/dynamic-layer.md §9.6), with failOnNoMatchingTests = false (a kept type of a changed test file may be
 // no test class).
-func gradleFilterScript(dir, root string, filters map[string][]string) (string, error) {
+func gradleFilterScript(dir, root, setup string, filters map[string][]string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -82,7 +86,7 @@ func gradleFilterScript(dir, root string, filters map[string][]string) (string, 
 	}
 	b.WriteString("]\nallprojects { p ->\n  def f = bgraphFilters[p.path]\n  if (f != null) {\n    p.tasks.withType(Test).configureEach { t ->\n" +
 		"      t.filter.failOnNoMatchingTests = false\n      f.each { t.filter.includeTestsMatching(it) }\n    }\n  }\n}\n")
-	file := filepath.Join(dir, "gradle-classes-"+sanitize(root)+".gradle")
+	file := filepath.Join(dir, "gradle-classes-"+sanitize(root)+setupSlug(setup)+".gradle")
 	return file, os.WriteFile(file, []byte(b.String()), 0o644)
 }
 

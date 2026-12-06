@@ -35,6 +35,35 @@ func TestShellLineRunsEachCommandFromRepositoryRoot(t *testing.T) {
 	}
 }
 
+func TestShellLineEnvQuotingAndExecution(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is required for the POSIX shell test")
+	}
+	root := t.TempDir()
+	sub := "svc's dir"
+	if err := os.Mkdir(filepath.Join(root, sub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := ShellLine(Command{
+		Project: sub,
+		Env: []string{
+			"EMPTY=",
+			"QUOTED=a 'b' $HOME",
+			"PLAIN=ok",
+			"DASH-VAR=dashval",
+		},
+		Argv: []string{"bash", "-c", `printf '%s|%s|%s|' "$EMPTY" "$QUOTED" "$PLAIN"; printenv DASH-VAR`},
+	})
+	cmd := exec.Command(bash, "-c", line)
+	cmd.Dir = root
+	out, err := cmd.CombinedOutput()
+	want := "|a 'b' $HOME|ok|dashval\n"
+	if err != nil || string(out) != want {
+		t.Fatalf("ShellLine=%s\ngot %q (%v), want %q", line, out, err, want)
+	}
+}
+
 func TestCommandsAndExplain(t *testing.T) {
 	sel := Selection{Scope: TierGraph, Tests: []SelectedTest{
 		{Unit: "src/a.test.ts", Project: ".", Runner: "vitest", Files: []string{"src/a.test.ts"}},

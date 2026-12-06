@@ -110,6 +110,7 @@ A selected test:
 | `widened` | selected only because of a widening; only such units can be removed by the dynamic layer |
 | `dynamic` | why the dynamic layer kept the unit |
 | `class_filter`, `classes` | the JVM or .NET class layer narrowed the unit: only these test classes run (the module is still built); the PHP layer: only these test files (repo-relative) run, none when `classes` is empty |
+| `runner_args`, `runner_env` | `[runner_args]` and `[runner_env]` entries resolved for this unit (`<runner>@<project>` overriding `<runner>`) |
 
 A widening:
 
@@ -128,10 +129,11 @@ A widening:
 
 ```text
 bgraph command [--root DIR] [--base REF] [--head REF] [--failed ID,...] [--full-threshold RATIO]
-               [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--json] [dynamic flags]
+               [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--no-runner-args] [--json] [dynamic flags]
 ```
 
-Turns the selection into runner commands. Text output starts with `# scope: <scope>` and `# <note>` lines, then one
+Turns the selection into runner commands, applying any matching [`[runner_args]` and `[runner_env]`](configuration.md#runner_args-and-runner_env)
+entries from `bgraph.toml`. Text output starts with `# scope: <scope>` and `# <note>` lines, then one
 shell line per command. A command for a nested project runs in a subshell, so every line starts from the repository
 root. Any environment variables appear before the executable.
 
@@ -143,6 +145,7 @@ root. Any environment variables appear before the executable.
 | `--list-dir DIR` | write list files there (Playwright `--test-list`, pytest `@argfile`, Gradle init scripts for class filters) instead of long argument lists |
 | `--build-dir DIR` | configured CTest or Meson build directory, relative to each project or absolute |
 | `--build-config NAME` | configuration for CMake multi-config builds, such as `Debug` or `Release` |
+| `--no-runner-args` | omit `[runner_args]` and `[runner_env]` from the generated commands |
 | `--json` | print the plan as JSON |
 
 JSON plan: `scope`, `commands` (each with `runner`, `project` (working directory), `argv`, `shell` (POSIX shell line to

@@ -36,23 +36,25 @@ func dotnetCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 			continue
 		}
 		seen[proj] = true
+		env := mergeEnv(t.RunnerEnv)
 		if t.ClassFilter {
 			if len(t.Classes) == 0 {
-				cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: []string{"dotnet", "build", proj},
+				cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: append([]string{"dotnet", "build", proj}, dotnetBuildArgs(t.RunnerArgs)...), Env: env,
 					Note: "class layer: no test class of this project is affected; it is only built"})
 				continue
 			}
-			if f := dotnetClassFilter(t.Classes); len(f) <= opt.MaxArgChars {
+			if f := dotnetClassFilter(t.Classes); len(f)+argLen(t.RunnerArgs) <= maxArgs(opt) {
 				argv := []string{"dotnet", "test", proj, "--filter", f}
 				if t.Config != "" {
 					argv = []string{"dotnet", "test", "--project", proj, "--filter", f}
 					mtp = true
 				}
-				cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: argv,
+				argv = append(argv, t.RunnerArgs...)
+				cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: argv, Env: env,
 					Note: fmt.Sprintf("class layer: %d test classes", len(t.Classes))})
 				continue
 			}
-			notes = append(notes, fmt.Sprintf("dotnet: the class filter of %s is longer than %d characters: the whole project runs", proj, opt.MaxArgChars))
+			notes = append(notes, fmt.Sprintf("dotnet: the class filter of %s is longer than %d characters: the whole project runs", proj, maxArgs(opt)))
 		}
 		argv := []string{"dotnet", "test"}
 		if t.Config != "" {
@@ -61,7 +63,8 @@ func dotnetCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 		} else {
 			argv = append(argv, proj)
 		}
-		cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: argv})
+		argv = append(argv, t.RunnerArgs...)
+		cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: argv, Env: env})
 	}
 	notes = append(notes, dotnetNote)
 	if mtp {
@@ -84,4 +87,38 @@ func dotnetClassFilter(classes []string) string {
 		parts = append(parts, "FullyQualifiedName~"+b.String())
 	}
 	return strings.Join(parts, "|")
+}
+
+// dotnetBuildArgs filters `dotnet test` runner_args down to switches accepted by `dotnet build` when a narrowed project
+// has 0 affected test classes (dropping `--` RunSettings arguments and test-only switches that fail with MSB1001).
+func dotnetBuildArgs(args []string) []string {
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		name, hasVal := splitDotnetSwitch(a)
+		switch name {
+		case "--no-build", "--blame", "--blame-crash", "--blame-crash-collect-always", "--blame-hang", "--list-tests", "-t", "--report-trx":
+			continue
+		case "--logger", "-l", "--results-directory", "--filter", "--collect", "--settings", "-s",
+			"--diag", "-d", "--test-adapter-path", "-a", "--environment", "-e",
+			"--blame-crash-dump-type", "--blame-hang-dump-type", "--blame-hang-timeout",
+			"--report-trx-filename", "--max-parallel-test-modules", "--minimum-expected-tests":
+			if !hasVal && i+1 < len(args) && args[i+1] != "--" {
+				i++
+			}
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func splitDotnetSwitch(a string) (name string, hasInlineValue bool) {
+	if i := strings.IndexAny(a, "=:"); i > 0 {
+		return a[:i], true
+	}
+	return a, false
 }
