@@ -17,6 +17,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bgraph doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
+	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 	python := fs.String("python", "", "interpreter of the dynamic layer (overrides bgraph.toml [dynamic_layer] python)")
 	nodeExe := fs.String("node", "", "node executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] node)")
 	rubyExe := fs.String("ruby", "", "ruby executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] ruby)")
@@ -37,7 +38,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 
 	ctx := context.Background()
 	ix, err := bgraph.Open(ctx, *root, bgraph.Options{
-		Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust,
+		StateDir: *stateDir, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)

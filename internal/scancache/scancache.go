@@ -90,19 +90,29 @@ func (c *Cache) PutLinkTarget(oid, target string) {
 	c.newLinks[oid] = struct{}{}
 }
 
-// DefaultDir returns the repo's cache directory: os.UserCacheDir()/bgraph/<first 16 hex of sha256(absolute path)>.
-// Never inside the repo.
+// DefaultDir returns the repo's cache directory: $BGRAPH_CACHE_DIR/<first 16 hex of sha256(absolute path)> when
+// BGRAPH_CACHE_DIR is set, else os.UserCacheDir()/bgraph/<first 16 hex of sha256(absolute path)>.
+// Never inside the repo unless BGRAPH_CACHE_DIR points there.
 func DefaultDir(repoRoot string) (string, error) {
 	abs, err := filepath.Abs(repoRoot)
 	if err != nil {
 		return "", err
 	}
-	base, err := os.UserCacheDir()
-	if err != nil {
-		return "", err
+	var base string
+	if env := strings.TrimSpace(os.Getenv("BGRAPH_CACHE_DIR")); env != "" {
+		base, err = filepath.Abs(env)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		u, err := os.UserCacheDir()
+		if err != nil {
+			return "", err
+		}
+		base = filepath.Join(u, "bgraph")
 	}
 	h := sha256.Sum256([]byte(abs))
-	dir := filepath.Join(base, "bgraph", hex.EncodeToString(h[:])[:16])
+	dir := filepath.Join(base, hex.EncodeToString(h[:])[:16])
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}

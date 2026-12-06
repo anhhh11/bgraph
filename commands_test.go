@@ -36,9 +36,15 @@ func TestShellLineRunsEachCommandFromRepositoryRoot(t *testing.T) {
 }
 
 func TestCommandsAndExplain(t *testing.T) {
-	sel := Selection{Scope: TierGraph, Tests: []SelectedTest{{Unit: "src/a.test.ts", Project: ".", Runner: "vitest", Files: []string{"src/a.test.ts"}}}}
+	sel := Selection{Scope: TierGraph, Tests: []SelectedTest{
+		{Unit: "src/a.test.ts", Project: ".", Runner: "vitest", Files: []string{"src/a.test.ts"}},
+		{Unit: "packages/ui/src/b.test.ts", Project: "packages/ui", Runner: "vitest", Files: []string{"packages/ui/src/b.test.ts"}},
+	}}
 	plan, err := Commands(sel, CommandOptions{})
-	if err != nil || plan.Scope != TierGraph || len(plan.Commands) != 1 || !slices.Equal(plan.Commands[0].Argv, []string{"npx", "vitest", "run", "src/a.test.ts"}) {
+	if err != nil || plan.Scope != TierGraph || len(plan.Commands) != 2 ||
+		!slices.Equal(plan.Commands[0].Argv, []string{"npx", "vitest", "run", "src/a.test.ts"}) ||
+		plan.Commands[0].Shell != "npx vitest run src/a.test.ts" ||
+		plan.Commands[1].Shell != "(cd packages/ui && npx vitest run src/b.test.ts)" {
 		t.Fatalf("plan %+v, err %v", plan, err)
 	}
 	if lines := Explain(sel, "src/a.test.ts"); len(lines) == 0 || !strings.Contains(strings.Join(lines, "\n"), "src/a.test.ts") {

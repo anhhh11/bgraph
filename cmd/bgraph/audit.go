@@ -52,6 +52,7 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bgraph audit", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
+	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 	var results multiFlag
 	fs.Var(&results, "results", "test results file (repeatable): JUnit XML, VSTest TRX, Jest/Vitest JSON, Playwright JSON, go test -json")
 	format := fs.String("format", audit.FormatAuto, "results format: "+strings.Join(audit.Formats, "|"))
@@ -107,7 +108,7 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ctx := context.Background()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
 	if err != nil {
 		return fail(err)
 	}

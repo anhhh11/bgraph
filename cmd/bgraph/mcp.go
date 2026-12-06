@@ -18,6 +18,7 @@ func runMCP(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bgraph mcp", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
+	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -30,7 +31,7 @@ func runMCP(args []string, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1

@@ -336,13 +336,33 @@ func TestPrefetchMatchesSequential(t *testing.T) {
 }
 
 func TestDefaultDir(t *testing.T) {
-	a, err := DefaultDir(t.TempDir())
+	t.Setenv("BGRAPH_CACHE_DIR", "")
+	r1 := t.TempDir()
+	r2 := t.TempDir()
+	a, err := DefaultDir(r1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := DefaultDir(t.TempDir())
+	b, _ := DefaultDir(r2)
 	if a == b || len(filepath.Base(a)) != 16 {
 		t.Fatalf("a=%s b=%s", a, b)
+	}
+
+	custom := filepath.Join(t.TempDir(), "custom-bgraph-cache")
+	t.Setenv("BGRAPH_CACHE_DIR", custom)
+	ca, err := DefaultDir(r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, err := DefaultDir(r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(ca) != custom || filepath.Dir(cb) != custom || ca == cb || len(filepath.Base(ca)) != 16 {
+		t.Fatalf("BGRAPH_CACHE_DIR override mismatch: ca=%s cb=%s wantDir=%s", ca, cb, custom)
+	}
+	if st, err := os.Stat(ca); err != nil || !st.IsDir() {
+		t.Fatalf("expected created dir %s: %v", ca, err)
 	}
 }
 

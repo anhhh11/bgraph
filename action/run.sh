@@ -2,8 +2,8 @@
 # Runs bgraph for the composite action (action.yml) and writes the step outputs.
 #
 # Environment: BGRAPH (binary), MODE (command | affected | audit | record), BASE (optional), ROOT, ARGS (extra flags,
-# split on whitespace), RECORDS (optional records file: written by mode record, imported before the other modes),
-# EVENT_NAME, BASE_REF, BEFORE, MERGE_GROUP_BASE.
+# split with shell-style quotes and newlines), RECORDS (optional records file: written by mode record, imported before
+# the other modes), CACHE (optional "true"|"false"), EVENT_NAME, BASE_REF, BEFORE, MERGE_GROUP_BASE.
 set -euo pipefail
 
 err() { echo "::error title=bgraph::$*"; exit 1; }
@@ -12,6 +12,163 @@ native() {
 }
 posix() {
   if [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then cygpath -u "$1"; else printf '%s' "$1"; fi
+}
+
+# split_args splits $1 into `extra` with single/double quotes and newlines, without eval, globbing, or expansion.
+# Backslashes before ordinary characters (such as Windows paths D:\a\_temp\out.trx) stay literal.
+extra=()
+split_args() {
+  local s="$1" len=${#1} i=0 ch next tok="" in_tok=0 quote=""
+  while [ "$i" -lt "$len" ]; do
+    ch="${s:i:1}"
+    if [ -z "$quote" ]; then
+      case "$ch" in
+        ' ' | $'\t' | $'\n' | $'\r')
+          if [ "$in_tok" -eq 1 ]; then
+            extra[${#extra[@]}]="$tok"
+            tok=""
+            in_tok=0
+          fi
+          ;;
+        "#")
+          if [ "$in_tok" -eq 0 ]; then
+            while [ "$i" -lt "$len" ] && [ "${s:i:1}" != $'\n' ]; do
+              i=$((i + 1))
+            done
+          else
+            tok="${tok}#"
+          fi
+          ;;
+        "'" | '"')
+          quote="$ch"
+          in_tok=1
+          ;;
+        "\\")
+          if [ $((i + 1)) -lt "$len" ]; then
+            next="${s:i+1:1}"
+            case "$next" in
+              $'\n')
+                i=$((i + 1))
+                ;;
+              $'\r')
+                i=$((i + 1))
+                if [ $((i + 1)) -lt "$len" ] && [ "${s:i+1:1}" = $'\n' ]; then
+                  i=$((i + 1))
+                fi
+                ;;
+              ' ' | $'\t' | "'" | '"')
+                tok="${tok}${next}"
+                in_tok=1
+                i=$((i + 1))
+                ;;
+              *)
+                tok="${tok}\\"
+                in_tok=1
+                ;;
+            esac
+          else
+            tok="${tok}\\"
+            in_tok=1
+          fi
+          ;;
+        *)
+          tok="${tok}${ch}"
+          in_tok=1
+          ;;
+      esac
+    elif [ "$quote" = "'" ]; then
+      if [ "$ch" = "'" ]; then
+        quote=""
+      else
+        tok="${tok}${ch}"
+      fi
+    else
+      if [ "$ch" = '"' ]; then
+        quote=""
+      elif [ "$ch" = "\\" ] && [ $((i + 1)) -lt "$len" ]; then
+        next="${s:i+1:1}"
+        if [ "$next" = '"' ] || [ "$next" = "\\" ]; then
+          tok="${tok}${next}"
+          i=$((i + 1))
+        else
+          tok="${tok}\\"
+        fi
+      else
+        tok="${tok}${ch}"
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if [ -n "$quote" ]; then
+    err "unterminated quote ($quote) in args"
+  fi
+  if [ "$in_tok" -eq 1 ]; then
+    extra[${#extra[@]}]="$tok"
+  fi
+}
+
+# json_array_lines extracts string lines from indented JSON when jq is unavailable, decoding JSON escapes.
+# mode="shell" extracts `      "shell": "..."` values; mode="notes" extracts elements inside `  "notes": [ ... ]`.
+json_array_lines() {
+  awk -v target="$1" '
+    function unescape(s,    out, i, n, c, nx, hx, hi, lo) {
+      out = ""
+      n = length(s)
+      i = 1
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c != "\\") {
+          out = out c
+          i++
+          continue
+        }
+        if (i == n) {
+          out = out "\\"
+          break
+        }
+        nx = substr(s, i + 1, 1)
+        if (nx == "\"" || nx == "\\" || nx == "/") { out = out nx; i += 2; continue }
+        if (nx == "n") { out = out "\n"; i += 2; continue }
+        if (nx == "r") { out = out "\r"; i += 2; continue }
+        if (nx == "t") { out = out "\t"; i += 2; continue }
+        if (nx == "b") { out = out "\b"; i += 2; continue }
+        if (nx == "f") { out = out "\f"; i += 2; continue }
+        if (nx == "u" && i + 5 <= n) {
+          hx = tolower(substr(s, i + 2, 4))
+          if (substr(hx, 1, 2) == "00") {
+            hi = index("0123456789abcdef", substr(hx, 3, 1)) - 1
+            lo = index("0123456789abcdef", substr(hx, 4, 1)) - 1
+            if (hi >= 0 && lo >= 0) {
+              out = out sprintf("%c", hi * 16 + lo)
+              i += 6
+              continue
+            }
+          }
+        }
+        out = out "\\" nx
+        i += 2
+      }
+      return out
+    }
+    target == "shell" && /^      "shell": "/ {
+      line = $0
+      sub(/\r$/, "", line)
+      sub(/^      "shell": "/, "", line)
+      sub(/",?$/, "", line)
+      print unescape(line)
+    }
+    target == "notes" {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^  "notes": \[/) { in_notes = 1; next }
+      if (in_notes && line ~ /^  \]/) { in_notes = 0; next }
+      if (in_notes && line ~ /^    "/) {
+        sub(/^    "/, "", line)
+        sub(/",?$/, "", line)
+        print unescape(line)
+      }
+    }
+  ' "$2"
 }
 
 bin=$(posix "${BGRAPH:-bgraph}")
@@ -51,13 +208,57 @@ elif [ -z "$base" ]; then
 fi
 [ "$mode" = "record" ] || echo "bgraph $mode: base $base"
 
-extra=()
 if [ -n "${ARGS:-}" ]; then
-  read -r -a extra <<<"$ARGS"
+  split_args "$ARGS"
 fi
 
 tmp="$(posix "${RUNNER_TEMP:-${TMPDIR:-/tmp}}")"
 mkdir -p "$tmp"
+
+# Extract any explicit --state-dir from `extra` so `dynamic import` uses the same store, or configure a portable
+# workspace cache directory when `cache: true` is enabled.
+user_state_dir=""
+idx=0
+while [ "$idx" -lt "${#extra[@]}" ]; do
+  arg="${extra[$idx]}"
+  case "$arg" in
+    --state-dir=* | -state-dir=*)
+      user_state_dir="${arg#*=}"
+      ;;
+    --state-dir | -state-dir)
+      if [ $((idx + 1)) -lt "${#extra[@]}" ]; then
+        user_state_dir="${extra[$((idx + 1))]}"
+      fi
+      ;;
+  esac
+  idx=$((idx + 1))
+done
+
+import_state_flags=()
+cmd_state_flags=()
+if [ -n "$user_state_dir" ]; then
+  import_state_flags=(--state-dir "$(native "$user_state_dir")")
+elif [ "${CACHE:-false}" = "true" ]; then
+  cache_root="$tmp/bgraph-cache"
+  mkdir -p "$cache_root"
+  if [ -z "${BGRAPH_CACHE_DIR:-}" ]; then
+    export BGRAPH_CACHE_DIR="$(native "$cache_root")"
+  fi
+  if [ -n "${GITHUB_WORKSPACE:-}" ]; then
+    ws_dir=$(cd "$(posix "$GITHUB_WORKSPACE")" 2>/dev/null && pwd || true)
+    repo_top=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)
+    if [ -n "$ws_dir" ] && [ -n "$repo_top" ]; then
+      repo_top=$(cd "$repo_top" 2>/dev/null && pwd || printf '%s' "$repo_top")
+      if [ "$repo_top" = "$ws_dir" ]; then
+        mkdir -p "$cache_root/workspace"
+        ws_state="$(native "$cache_root/workspace")"
+        import_state_flags=(--state-dir "$ws_state")
+        cmd_state_flags=(--state-dir "$ws_state")
+      fi
+    fi
+  fi
+fi
+
 out=$(mktemp -d "$tmp/bgraph-XXXXXX") # one directory per invocation: several steps may use the action
 json="$out/bgraph.json"
 script="$out/commands.sh"
@@ -74,31 +275,63 @@ fi
 # optional: without them nothing is narrowed, which is always safe, so a missing or unreadable file is not an error.
 if [ "$mode" != "record" ] && [ -n "$records" ]; then
   if [ -f "$records" ]; then
-    "$bin" dynamic import --root "$root" "$records" ||
+    "$bin" dynamic import --root "$root" ${import_state_flags[@]+"${import_state_flags[@]}"} "$records" ||
       echo "::warning title=bgraph::cannot import the records in $RECORDS; the dynamic layer will not narrow"
   else
     echo "::notice title=bgraph::no records file at $RECORDS (nothing to import)"
   fi
 fi
 
+# Top-level fields of the JSON output (jq when available; the output is indented by two spaces otherwise).
+field() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg k "$1" 'if .[$k] == null then empty else .[$k] | tostring end' "$json" | tr -d '\r'
+  else
+    sed -n "s/^  \"$1\": \"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" "$json" | head -n 1 | tr -d '\r'
+  fi
+}
+
 code=0
 case "$mode" in
   command)
-    "$bin" command --root "$root" --base "$base" ${extra[@]+"${extra[@]}"} >"$out/commands.txt" || code=$?
+    "$bin" command --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
     [ "$code" -eq 0 ] || err "bgraph command failed (exit $code)"
-    "$bin" command --root "$root" --base "$base" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
-    [ "$code" -eq 0 ] || err "bgraph command --json failed (exit $code)"
-    cat "$out/commands.txt"
-    scope=$(sed -n 's/^# scope: *//p' "$out/commands.txt" | head -n 1 | tr -d '\r')
-    commands=$(grep -v '^#' "$out/commands.txt" | grep -v '^[[:space:]]*$' | tr -d '\r' || true)
+    scope=$(field scope)
+    has_cmds=0
+    if command -v jq >/dev/null 2>&1; then
+      notes=$(jq -r '.notes[]? // empty' "$json" | tr -d '\r')
+      commands=$(jq -r '.commands[]?.shell // empty' "$json" | tr -d '\r')
+      if [ -z "$commands" ] && jq -e '(.commands // [] | length) > 0' "$json" >/dev/null 2>&1; then
+        has_cmds=1
+      fi
+    else
+      notes=$(json_array_lines notes "$json")
+      commands=$(json_array_lines shell "$json")
+      if [ -z "$commands" ] && grep -q '^      "argv": \[' "$json"; then
+        has_cmds=1
+      fi
+    fi
+    # Backward compatibility with older bgraph releases whose `command --json` omits `shell`.
+    if [ -z "$commands" ] && [ "$has_cmds" -eq 1 ]; then
+      "$bin" command --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" ${extra[@]+"${extra[@]}"} >"$out/commands.txt" || code=$?
+      [ "$code" -eq 0 ] || err "bgraph command failed (exit $code)"
+      commands=$(grep -v '^#' "$out/commands.txt" | grep -v '^[[:space:]]*$' | tr -d '\r' || true)
+    fi
+    printf '# scope: %s\n' "$scope"
+    if [ -n "$notes" ]; then
+      while IFS= read -r n; do
+        printf '# %s\n' "$n"
+      done <<<"$notes"
+    fi
+    [ -z "$commands" ] || printf '%s\n' "$commands"
     { echo "set -e"; [ -z "$commands" ] || printf '%s\n' "$commands"; } >"$script"
     ;;
   affected)
-    "$bin" affected --root "$root" --base "$base" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
+    "$bin" affected --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
     [ "$code" -eq 0 ] || err "bgraph affected failed (exit $code)"
     ;;
   audit)
-    "$bin" audit --root "$root" --base "$base" --head HEAD --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
+    "$bin" audit --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" --head HEAD --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
     case "$code" in
       0) ;;
       3) echo "::warning title=bgraph audit::a failed test lies outside the selection (or, with --strict, could not be mapped); see $(native "$json")" ;;
@@ -110,20 +343,12 @@ case "$mode" in
     [ -n "$records" ] || records="$out/records.jsonl"
     mkdir -p "$(dirname "$records")"
     records="$(cd "$(dirname "$records")" && pwd)/$(basename "$records")"
-    "$bin" record --root "$root" --out "$records" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
+    "$bin" record --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --out "$records" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
     [ "$code" -eq 0 ] || err "bgraph record failed (exit $code)"
     cat "$json"
     ;;
 esac
 
-# Top-level fields of the JSON output (jq when available; the output is indented by two spaces otherwise).
-field() {
-  if command -v jq >/dev/null 2>&1; then
-    jq -r --arg k "$1" '.[$k] // empty | tostring' "$json" | tr -d '\r'
-  else
-    sed -n "s/^  \"$1\": \"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" "$json" | head -n 1 | tr -d '\r'
-  fi
-}
 full=""
 if [ "$mode" != "record" ]; then
   if [ -z "${scope:-}" ]; then
