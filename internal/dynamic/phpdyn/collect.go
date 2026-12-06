@@ -208,6 +208,7 @@ type Outcome struct {
 }
 
 // Collect runs every test file in its own process tree with the collector and returns the outcomes in order.
+// When ctx is done while test files run, the error is ctx's and the outcomes are those of the runs that finished before cancellation.
 func Collect(ctx context.Context, opt RunOptions, files []FileUnit) ([]Outcome, error) {
 	if why := Check(opt.Probe); why != "" {
 		return nil, errors.New(why)
@@ -234,6 +235,7 @@ func Collect(ctx context.Context, opt RunOptions, files []FileUnit) ([]Outcome, 
 		opt.Timeout = 10 * time.Minute
 	}
 	out := make([]Outcome, len(files))
+	finished := make([]bool, len(files))
 	var mu sync.Mutex
 	done := 0
 	idx := make(chan int)
@@ -243,11 +245,16 @@ func Collect(ctx context.Context, opt RunOptions, files []FileUnit) ([]Outcome, 
 		go func() {
 			defer wg.Done()
 			for i := range idx {
+				if ctx.Err() != nil {
+					continue
+				}
 				od := filepath.Join(dir, fmt.Sprintf("out-%d", i))
 				o := runFile(ctx, opt, iniDir, od, files[i])
 				os.RemoveAll(od)
 				mu.Lock()
 				out[i] = o
+				// A run that ends after ctx is done may have been killed by the cancellation: do not store it as finished.
+				finished[i] = ctx.Err() == nil
 				done++
 				if opt.Progress != nil {
 					opt.Progress(done, len(files), o)
@@ -260,11 +267,26 @@ func Collect(ctx context.Context, opt RunOptions, files []FileUnit) ([]Outcome, 
 		if ctx.Err() != nil {
 			break
 		}
-		idx <- i
+		select {
+		case idx <- i:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
 	}
 	close(idx)
 	wg.Wait()
-	return out, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		var kept []Outcome
+		for i, o := range out {
+			if finished[i] {
+				kept = append(kept, o)
+			}
+		}
+		return kept, err
+	}
+	return out, nil
 }
 
 // lookup returns the value of k in env (last wins; case-insensitive on Windows).

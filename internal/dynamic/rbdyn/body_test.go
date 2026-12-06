@@ -67,7 +67,7 @@ end
 
 func mustGuard(t *testing.T, base, head string) []Span {
 	t.Helper()
-	spans, why := BodyGuard("lib/shop.rb", []byte(base), []byte(head))
+	spans, _, _, why := BodyGuard("lib/shop.rb", []byte(base), []byte(head))
 	if why != "" {
 		t.Fatalf("refused: %s", why)
 	}
@@ -76,7 +76,7 @@ func mustGuard(t *testing.T, base, head string) []Span {
 
 func mustRefuse(t *testing.T, base, head, want string) {
 	t.Helper()
-	_, why := BodyGuard("lib/shop.rb", []byte(base), []byte(head))
+	_, _, _, why := BodyGuard("lib/shop.rb", []byte(base), []byte(head))
 	if why == "" {
 		t.Fatalf("accepted, want a refusal containing %q", want)
 	}
@@ -275,5 +275,39 @@ func TestBodyGuardBareSetterAndCharLiteral(t *testing.T) {
 	s = mustGuard(t, base, strings.Replace(base, "  1\n", "  2\n", 1))
 	if len(s) != 1 || s[0].From != 2 || s[0].To != 4 {
 		t.Fatalf("char literal: spans %+v", s)
+	}
+}
+
+func TestBodyGuardLineShift(t *testing.T) {
+	base := "class Cart\n  def total\n    1\n  end\n\n  def count\n    2\n  end\nend\n"
+	// Same-line edit: no shift.
+	_, shift, first, why := BodyGuard("lib/cart.rb", []byte(base), []byte(strings.Replace(base, "    1\n", "    10\n", 1)))
+	if why != "" || shift || first != 0 {
+		t.Fatalf("same-line edit: shift=%v first=%d why=%q", shift, first, why)
+	}
+	// Inserted line inside total: shift starting at base line 3.
+	_, shift, first, why = BodyGuard("lib/cart.rb", []byte(base), []byte(strings.Replace(base, "    1\n", "    a = 1\n    a\n", 1)))
+	if why != "" || !shift || first != 3 {
+		t.Fatalf("inserted line: shift=%v first=%d why=%q", shift, first, why)
+	}
+	// Compensating hunks (same total line count, but total() moved down 1 line): shift at line 2.
+	comp := strings.Replace(strings.Replace(base, "class Cart\n", "class Cart\n  # note\n", 1), "  end\n\n  def count", "  end\n  def count", 1)
+	_, shift, first, why = BodyGuard("lib/cart.rb", []byte(base), []byte(comp))
+	if why != "" || !shift || first != 2 {
+		t.Fatalf("compensating hunks: shift=%v first=%d why=%q", shift, first, why)
+	}
+	// Large edit distance (> 1000 lines, same total line count): approximate diff conservatively reports shift.
+	var b1, b2 strings.Builder
+	b1.WriteString("class Big\n  def f\n")
+	b2.WriteString("class Big\n  def f\n")
+	for i := 0; i < 600; i++ {
+		b1.WriteString("    a = 1\n")
+		b2.WriteString("    b = 2\n")
+	}
+	b1.WriteString("  end\nend\n")
+	b2.WriteString("  end\nend\n")
+	_, shift, first, why = BodyGuard("lib/big.rb", []byte(b1.String()), []byte(b2.String()))
+	if why != "" || !shift || first != 3 {
+		t.Fatalf("approximate diff: shift=%v first=%d why=%q", shift, first, why)
 	}
 }

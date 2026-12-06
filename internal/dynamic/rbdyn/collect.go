@@ -93,6 +93,7 @@ type Outcome struct {
 }
 
 // Collect runs every unit in its own process tree with the collector and returns the outcomes in unit order.
+// When ctx is done while units run, the error is ctx's and the outcomes are those of the runs that finished before cancellation.
 func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, error) {
 	dir, err := os.MkdirTemp(opt.TmpDir, "bgraph-rbrecord-")
 	if err != nil {
@@ -111,6 +112,7 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 		opt.Timeout = 10 * time.Minute
 	}
 	out := make([]Outcome, len(units))
+	finished := make([]bool, len(units))
 	var mu sync.Mutex
 	done := 0
 	idx := make(chan int)
@@ -120,11 +122,16 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 		go func() {
 			defer wg.Done()
 			for i := range idx {
+				if ctx.Err() != nil {
+					continue
+				}
 				od := filepath.Join(dir, fmt.Sprintf("out-%d", i))
 				o := runUnit(ctx, opt, lib, od, units[i])
 				os.RemoveAll(od)
 				mu.Lock()
 				out[i] = o
+				// A run that ends after ctx is done may have been killed by the cancellation: do not store it as finished.
+				finished[i] = ctx.Err() == nil
 				done++
 				if opt.Progress != nil {
 					opt.Progress(done, len(units), o)
@@ -137,11 +144,26 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 		if ctx.Err() != nil {
 			break
 		}
-		idx <- i
+		select {
+		case idx <- i:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
 	}
 	close(idx)
 	wg.Wait()
-	return out, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		var kept []Outcome
+		for i, o := range out {
+			if finished[i] {
+				kept = append(kept, o)
+			}
+		}
+		return kept, err
+	}
+	return out, nil
 }
 
 // rubyConfig splits a unit's Config into the Gemfile and the -I directories (internal/runner).

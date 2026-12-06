@@ -51,9 +51,9 @@ type RecordOptions struct {
 	BuildArgs []string
 	// KeepLogs keeps the JVM collector logs (for debugging; they are removed by default).
 	KeepLogs bool
-	// Resume (Go): do not run again the test functions whose stored record (in the state directory, or Out) is still current at
-	// the recorded tree: same environment and collector, passed, dependencies unchanged. Their records stay as they are. With a
-	// recording cancelled midway (whose finished records are stored), the next Resume run only runs what is left.
+	// Resume (Python, Node, Ruby, PHP, Go): do not run again the units whose stored record (in the state directory, or Out) is
+	// still current at the recorded tree: same environment and collector, passed, dependencies unchanged. Their records stay as
+	// they are. With a recording cancelled midway (whose finished records are stored), the next Resume run only runs what is left.
 	Resume bool
 	// Progress is called after each unit.
 	Progress func(done, total int, rec DynamicRecord, elapsed time.Duration, tail string)
@@ -71,7 +71,7 @@ type RecordOptions struct {
 type RecordSummary struct {
 	Ecos       []string       `json:"ecos"`
 	Units      int            `json:"units"`
-	Reused     int            `json:"reused,omitempty"` // test functions not run because their record is current (Resume)
+	Reused     int            `json:"reused,omitempty"` // units not run because their record is current (Resume)
 	Recorded   int            `json:"recorded"`
 	Complete   int            `json:"complete"`   // complete and passed: usable at the recorded commit
 	Incomplete int            `json:"incomplete"` // not complete (passed or not)
@@ -195,7 +195,7 @@ func recordEcos(opt RecordOptions, rf *rules.File, an *analyzed) ([]string, erro
 
 // Record runs every test unit of the working tree in its own process (tree) with the collector of its ecosystem and stores the
 // records (docs/dynamic-layer.md §4, §8). It refuses a working tree that differs from HEAD unless AllowDirty. When ctx is
-// cancelled, the records already made (Go: those of the test functions that finished) are stored before the error is returned.
+// cancelled, the records of the units that finished before cancellation are stored before the error is returned.
 func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, error) {
 	t0 := time.Now()
 	sum := RecordSummary{Reasons: map[string]int{}}
@@ -321,6 +321,19 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	return sum, err
 }
 
+// resumeRecords loads existing stored records for ecosystem eco when opt.Resume is set.
+func (ix *Index) resumeRecords(opt RecordOptions, eco string) []dynamic.Record {
+	if !opt.Resume {
+		return nil
+	}
+	store := opt.Out
+	if store == "" {
+		store = dynamic.StorePath(ix.stateDir, eco)
+	}
+	old, _ := dynamic.Load(store)
+	return old
+}
+
 // recordPython records the Python units (docs/dynamic-layer.md §4).
 func (ix *Index) recordPython(ctx context.Context, opt RecordOptions, rf *rules.File, an *analyzed, wt tree.Tree, head string,
 	now time.Time, keep func(string) bool, sum *RecordSummary) ([]dynamic.Record, []string, error) {
@@ -339,9 +352,23 @@ func (ix *Index) recordPython(ctx context.Context, opt RecordOptions, rf *rules.
 		return nil, skipped, fmt.Errorf("python interpreter: %w", err)
 	}
 	collector := pydyn.Collector(trust)
-	env := pydyn.Fingerprint(collector, in.Lines, wt)
-	sum.Units += len(units)
+	env := mixEnv(pydyn.Fingerprint(collector, in.Lines, wt), opt.runnerKey)
 	sum.Env = env
+	if opt.Resume {
+		current := dynamic.Current(ix.resumeRecords(opt, python.Name), python.Name, env, collector, wt)
+		var todo []pydyn.Unit
+		for _, u := range units {
+			if _, ok := current[u.ID]; ok {
+				sum.Reused++
+				continue
+			}
+			todo = append(todo, u)
+		}
+		units = todo
+		if len(units) == 0 {
+			return nil, dedupe(skipped), nil
+		}
+	}
 	jobs := opt.Jobs
 	if jobs <= 0 {
 		jobs = pydyn.DefaultJobs()
@@ -358,14 +385,16 @@ func (ix *Index) recordPython(ctx context.Context, opt RecordOptions, rf *rules.
 		}
 	}
 	outs, err := pydyn.Collect(ctx, ropt, units)
-	if err != nil {
-		return nil, skipped, err
+	partial := err != nil && ctx.Err() != nil && len(outs) > 0
+	if err != nil && !partial {
+		return nil, dedupe(skipped), err
 	}
+	sum.Units += len(outs)
 	recs := make([]dynamic.Record, 0, len(outs))
-	for i, o := range outs {
-		recs = append(recs, pydyn.RecordOf(o, units[i], wt, ix.repo.Root, env, collector, head, now))
+	for _, o := range outs {
+		recs = append(recs, pydyn.RecordOf(o, byID[o.Unit], wt, ix.repo.Root, env, collector, head, now))
 	}
-	return recs, dedupe(skipped), nil
+	return recs, dedupe(skipped), err
 }
 
 // dedupe drops repeated entries, keeping the first (each group's recorder call lists the units it can never record again).
@@ -418,9 +447,23 @@ func (ix *Index) recordNode(ctx context.Context, opt RecordOptions, rf *rules.Fi
 		return nil, skipped, err
 	}
 	collector := nodedyn.Collector(trust)
-	env := nodedyn.Fingerprint(collector, probe, installed, wt)
-	sum.Units += len(units)
+	env := mixEnv(nodedyn.Fingerprint(collector, probe, installed, wt), opt.runnerKey)
 	sum.Env = env
+	if opt.Resume {
+		current := dynamic.Current(ix.resumeRecords(opt, node.Name), node.Name, env, collector, wt)
+		var todo []nodedyn.Unit
+		for _, u := range units {
+			if _, ok := current[u.ID]; ok {
+				sum.Reused++
+				continue
+			}
+			todo = append(todo, u)
+		}
+		units = todo
+		if len(units) == 0 {
+			return nil, skipped, nil
+		}
+	}
 	jobs := opt.Jobs
 	if jobs <= 0 {
 		jobs = nodedyn.DefaultJobs()
@@ -437,14 +480,16 @@ func (ix *Index) recordNode(ctx context.Context, opt RecordOptions, rf *rules.Fi
 		}
 	}
 	outs, err := nodedyn.Collect(ctx, ropt, units)
-	if err != nil {
+	partial := err != nil && ctx.Err() != nil && len(outs) > 0
+	if err != nil && !partial {
 		return nil, skipped, err
 	}
+	sum.Units += len(outs)
 	recs := make([]dynamic.Record, 0, len(outs))
-	for i, o := range outs {
-		recs = append(recs, nodedyn.RecordOf(o, units[i], wt, ix.repo.Root, env, collector, head, now))
+	for _, o := range outs {
+		recs = append(recs, nodedyn.RecordOf(o, byID[o.Unit], wt, ix.repo.Root, env, collector, head, now))
 	}
-	return recs, skipped, nil
+	return recs, skipped, err
 }
 
 // reasonKey drops the file name from per-file reasons so that the histogram groups them.
@@ -750,7 +795,7 @@ func (ix *Index) recordWithRunners(ctx context.Context, e string, opt RecordOpti
 			continue
 		}
 		rs, sk, err := ix.recordEco(ctx, e, g, rf, an, wt, head, now, func(id string) bool { return keyOf(id) == k && keep(id) }, sum)
-		if e != godyn.Eco { // the Go recorder mixes the key itself (its Resume compares environments)
+		if e == jvm.Name || e == dotnetdyn.Eco { // Python, Node, Ruby, PHP and Go mix the key themselves so Resume compares environments
 			for i := range rs {
 				rs[i].Env = mixEnv(rs[i].Env, k)
 			}
