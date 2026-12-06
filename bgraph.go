@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
 	"github.com/qxbao/bgraph/internal/dynamic/nodedyn"
 	"github.com/qxbao/bgraph/internal/dynamic/phpdyn"
@@ -70,6 +71,10 @@ type Options struct {
 	PHP string
 	// Go: go command of the dynamic layer, overriding bgraph.toml [dynamic_layer] go.
 	Go string
+	// Dart: dart executable of the dynamic layer (docs/dynamic-layer.md §13), overriding bgraph.toml [dynamic_layer] dart.
+	Dart string
+	// Flutter: flutter executable of the dynamic layer (docs/dynamic-layer.md §13), overriding bgraph.toml [dynamic_layer] flutter.
+	Flutter string
 	// RunnerArgs: arguments the caller adds to a test runner's command (-tags dev, -m "not slow"...), by runner ("go", "pytest",
 	// "jest"...) or "<runner>@<project directory>" (a project of a monorepo; wins over "<runner>"). They replace bgraph.toml
 	// [runner_args] entries with the same key. The dynamic layer records with them and uses a record only when they still match
@@ -97,6 +102,8 @@ type Index struct {
 	phpProbes phpdyn.ProbeCache
 	// goProbes caches the go command's probe (go env).
 	goProbes godyn.ProbeCache
+	// dartProbes caches the dart and flutter toolchain probes (docs/dynamic-layer.md §13.5).
+	dartProbes dartdyn.ProbeCache
 }
 
 // Open opens the repo containing root.

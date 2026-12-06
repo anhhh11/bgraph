@@ -147,7 +147,7 @@ func (f *File) Excluded(p string) bool {
 func (f *File) HasExclude() bool { return f != nil && len(f.Index.Exclude) > 0 }
 
 // DynamicEcosystems are the ecosystems with a dynamic layer (docs/dynamic-layer.md).
-var DynamicEcosystems = []string{"python", "node", "jvm", "dotnet", "ruby", "php", "go"}
+var DynamicEcosystems = []string{"python", "node", "jvm", "dotnet", "ruby", "php", "go", "dart"}
 
 // DynamicLayer is the [dynamic_layer] table: the dynamic layer (docs/dynamic-layer.md), off by default. It is a table of its own,
 // not [dynamic], because [[dynamic]] is already the array of dynamic-import declarations and TOML cannot hold both.
@@ -170,6 +170,12 @@ type DynamicLayer struct {
 	// Go: the go command used by `bgraph record` and, at selection time, for the Go environment fingerprint (same rules as
 	// Python). Empty: "go".
 	Go string
+	// Dart: the dart executable used by `bgraph record --eco dart`, the Dart environment fingerprint, and the compile check
+	// (same rules as Python). Empty: "dart".
+	Dart string
+	// Flutter: the flutter executable used by `bgraph record --eco dart` and the environment fingerprint for Flutter packages
+	// (same rules as Python). Empty: "flutter".
+	Flutter string
 	// TrustNativeEnv: native extension modules installed in the environment (not CPython's own) do not make a record
 	// incomplete; the environment fingerprint covers their versions.
 	TrustNativeEnv bool
@@ -328,6 +334,8 @@ type rawFile struct {
 		Ruby           string   `toml:"ruby"`
 		PHP            string   `toml:"php"`
 		Go             string   `toml:"go"`
+		Dart           string   `toml:"dart"`
+		Flutter        string   `toml:"flutter"`
 		TrustNativeEnv bool     `toml:"trust_native_env"`
 	} `toml:"dynamic_layer"`
 	Lockfile struct {
@@ -630,8 +638,14 @@ func Parse(name string, data []byte) (*File, error) {
 	if strings.ContainsRune(dl.Go, 0) || dl.Go != strings.TrimSpace(dl.Go) {
 		return nil, fmt.Errorf("%s: dynamic_layer.go: invalid executable %q", name, dl.Go)
 	}
-	f.Dynamic.Python, f.Dynamic.Node, f.Dynamic.Ruby, f.Dynamic.PHP, f.Dynamic.Go, f.Dynamic.TrustNativeEnv = dl.Python, dl.Node, dl.Ruby,
-		dl.PHP, dl.Go, dl.TrustNativeEnv
+	if strings.ContainsRune(dl.Dart, 0) || dl.Dart != strings.TrimSpace(dl.Dart) {
+		return nil, fmt.Errorf("%s: dynamic_layer.dart: invalid executable %q", name, dl.Dart)
+	}
+	if strings.ContainsRune(dl.Flutter, 0) || dl.Flutter != strings.TrimSpace(dl.Flutter) {
+		return nil, fmt.Errorf("%s: dynamic_layer.flutter: invalid executable %q", name, dl.Flutter)
+	}
+	f.Dynamic.Python, f.Dynamic.Node, f.Dynamic.Ruby, f.Dynamic.PHP, f.Dynamic.Go, f.Dynamic.Dart, f.Dynamic.Flutter, f.Dynamic.TrustNativeEnv = dl.Python, dl.Node, dl.Ruby,
+		dl.PHP, dl.Go, dl.Dart, dl.Flutter, dl.TrustNativeEnv
 	switch lv := raw.Lockfile.Level; lv {
 	case "", LockL0, LockL1, LockL2:
 		f.Lockfile.Level = lv

@@ -14,7 +14,7 @@ or Flutter toolchain.
 | Runners | `dart test` (package:test); `flutter test` for packages that depend on the Flutter SDK |
 | Manifests and configuration | `pubspec.yaml`, `pubspec_overrides.yaml`, `dart_test.yaml`, `build.yaml`, `l10n.yaml`, `melos.yaml`, `analysis_options.yaml` |
 | Lockfile | `pubspec.lock` at [L0](../lockfiles.md) |
-| Dynamic layer | None |
+| Dynamic layer | Optional (off by default): per-test-file VM coverage (`dart test --coverage` / `flutter test --coverage`), runtime-I/O audit, body & line-shift guards, and `dart analyze` compile check ([dynamic layer §13](../dynamic-layer.md#13-dart-and-flutter-per-test-file-narrowing)) |
 
 ## Supported layouts
 
@@ -201,6 +201,15 @@ whole-package unit ID such as `<dart-all-tests:packages/core>`. A target that ma
   the tests of the package, of its dependents and of every package sharing a workspace with them, even tests that never
   import it. The list of runner dependencies is fixed in bgraph and follows the runners' current versions.
 - Flutter `integration_test` commands need a device; their selection is still reported.
+
+## Dynamic layer
+
+An optional per-test-file dynamic layer (off by default) can narrow both widened and precise Dart and Flutter test files
+using `bgraph record --eco dart` (`dart test --coverage` / `flutter test --coverage`). Records that touch untraceable
+runtime I/O (`dart:io`, `dart:ffi`, `dart:isolate`, `dart:mirrors`, Flutter `rootBundle`/goldens) are automatically marked
+incomplete and never narrowed; library edits require both a function/method body guard and `dart analyze` head compile
+validation. Whole-package units and Flutter `integration_test/` suites are never narrowed. See
+[Dynamic layer §13](../dynamic-layer.md#13-dart-and-flutter-per-test-file-narrowing).
 
 ## See also
 

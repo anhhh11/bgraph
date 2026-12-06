@@ -230,21 +230,24 @@ reason = "The service classes load lazily and all callers name them as ordinary 
 ## `[dynamic_layer]`
 
 Enables the [dynamic layer](dynamic-layer.md): recorded test dependencies narrow widened selections (and, for JVM, .NET,
-Ruby, PHP and Go, precise ones: see [9](dynamic-layer.md#9-jvm-and-net-per-test-class-narrowing),
-[10](dynamic-layer.md#10-ruby-per-method-narrowing), [11](dynamic-layer.md#11-php-per-test-file-narrowing) and [12](dynamic-layer.md#12-go-per-test-function-narrowing)). Off by default. It
+Ruby, PHP, Go and Dart/Flutter, precise ones: see [9](dynamic-layer.md#9-jvm-and-net-per-test-class-narrowing),
+[10](dynamic-layer.md#10-ruby-per-method-narrowing), [11](dynamic-layer.md#11-php-per-test-file-narrowing),
+[12](dynamic-layer.md#12-go-per-test-function-narrowing) and [13](dynamic-layer.md#13-dart-and-flutter-per-test-file-narrowing)). Off by default. It
 is a table of its own (not `[dynamic]`) because `[[dynamic]]` is the array of dynamic-import declarations.
 
 | Key | Default | Value |
 |---|---|---|
-| `ecosystems` | `[]` (off) | ecosystems to narrow: `"python"`, `"node"`, `"jvm"`, `"dotnet"`, `"ruby"`, `"php"`, `"go"` |
+| `ecosystems` | `[]` (off) | ecosystems to narrow: `"python"`, `"node"`, `"jvm"`, `"dotnet"`, `"ruby"`, `"php"`, `"go"`, `"dart"` |
 | `python` | `"python"` on PATH | interpreter for `bgraph record` and the Python environment fingerprint; a path with a separator is relative to the repository root |
 | `node` | `"node"` on PATH | node executable for `bgraph record` and the Node fingerprint (same rules) |
 | `ruby` | `"ruby"` on PATH | Ruby executable for `bgraph record`, the Ruby fingerprint and the parse check of changed files (same rules); its directory is put first on `PATH` for the recorded test processes |
 | `php` | `"php"` on PATH | PHP executable for `bgraph record` (it must load Xdebug 3), the PHP fingerprint and the tokenizer cross-check of the function-level refinement (same rules) |
 | `go` | `"go"` on PATH | go command for `bgraph record` and the Go fingerprint (same rules) |
+| `dart` | `"dart"` on PATH | Dart executable for `bgraph record --eco dart`, the Dart fingerprint and `dart analyze` compile validation (same rules) |
+| `flutter` | `"flutter"` on PATH | Flutter executable for `bgraph record --eco dart` and the environment fingerprint of Flutter packages (same rules) |
 | `trust_native_env` | `false` | native extension modules of the environment do not make a record incomplete; their versions are in the fingerprint. Records made under the other setting are not used. |
 
-The CLI overrides these with `--dynamic` / `--dynamic=false`, `--python`, `--node`, `--ruby`, `--php`, `--go` and `--trust-native-env`.
+The CLI overrides these with `--dynamic` / `--dynamic=false`, `--python`, `--node`, `--ruby`, `--php`, `--go`, `--dart`, `--flutter` and `--trust-native-env`.
 
 ```toml
 [dynamic_layer]

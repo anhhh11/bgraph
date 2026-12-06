@@ -25,7 +25,9 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	rubyExe := fs.String("ruby", "", "ruby executable (overrides bgraph.toml [dynamic_layer] ruby; default ruby on PATH)")
 	phpExe := fs.String("php", "", "php executable, with Xdebug 3 (overrides bgraph.toml [dynamic_layer] php; default php on PATH)")
 	goExe := fs.String("go", "", "go command (overrides bgraph.toml [dynamic_layer] go; default go on PATH)")
-	ecoName := fs.String("eco", "", "record only this ecosystem: python, node, jvm, dotnet, ruby, php or go (default: [dynamic_layer] ecosystems, else every one with test units)")
+	dartExe := fs.String("dart", "", "dart executable (overrides bgraph.toml [dynamic_layer] dart; default dart on PATH)")
+	flutterExe := fs.String("flutter", "", "flutter executable (overrides bgraph.toml [dynamic_layer] flutter; default flutter on PATH)")
+	ecoName := fs.String("eco", "", "record only this ecosystem: python, node, jvm, dotnet, ruby, php, go or dart (default: [dynamic_layer] ecosystems, else every one with test units)")
 	buildArgs := fs.String("build-args", "", "jvm: extra Maven/Gradle arguments of the recording build; dotnet: extra dotnet build/test arguments (e.g. -c Release); go: extra go list / go test -c build flags (records made with them are used only when GOFLAGS carries the same flags); space-separated")
 	keepLogs := fs.Bool("keep-logs", false, "jvm: keep the collector logs (debugging)")
 	trust := fs.Bool("trust-native-env", false, "as bgraph.toml [dynamic_layer] trust_native_env = true")
@@ -50,7 +52,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	// Ctrl+C cancels the recording: the records of the units that finished are stored (Index.Record) before exiting.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, Dart: *dartExe, Flutter: *flutterExe, TrustNativeEnv: *trust})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
@@ -121,14 +123,14 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 // runDynamic implements `bgraph dynamic import FILE` and `bgraph dynamic status`.
 func runDynamic(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: bgraph dynamic import [--root DIR] FILE | bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--json]")
+		fmt.Fprintln(stderr, "usage: bgraph dynamic import [--root DIR] FILE | bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go|dart] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--json]")
 		return 2
 	}
 	sub, rest := args[0], args[1:]
 	fs := flag.NewFlagSet("bgraph dynamic "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
-	var python, nodeExe, rubyExe, phpExe, goExe, ecoName *string
+	var python, nodeExe, rubyExe, phpExe, goExe, dartExe, flutterExe, ecoName *string
 	var asJSON, trust *bool
 	switch sub {
 	case "import":
@@ -138,7 +140,9 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 		rubyExe = fs.String("ruby", "", "ruby executable (overrides bgraph.toml [dynamic_layer] ruby)")
 		phpExe = fs.String("php", "", "php executable (overrides bgraph.toml [dynamic_layer] php)")
 		goExe = fs.String("go", "", "go command (overrides bgraph.toml [dynamic_layer] go)")
-		ecoName = fs.String("eco", "", "only this ecosystem (python, node, jvm, dotnet, ruby, php or go); default: every one with records or test units; JSON: an object with --eco, else an array")
+		dartExe = fs.String("dart", "", "dart executable (overrides bgraph.toml [dynamic_layer] dart)")
+		flutterExe = fs.String("flutter", "", "flutter executable (overrides bgraph.toml [dynamic_layer] flutter)")
+		ecoName = fs.String("eco", "", "only this ecosystem (python, node, jvm, dotnet, ruby, php, go or dart); default: every one with records or test units; JSON: an object with --eco, else an array")
 		trust = fs.Bool("trust-native-env", false, "as bgraph.toml [dynamic_layer] trust_native_env = true")
 		asJSON = fs.Bool("json", false, "in JSON")
 	default:
@@ -157,7 +161,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 	}
 	opt := bgraph.Options{}
 	if python != nil {
-		opt.Python, opt.Node, opt.Ruby, opt.PHP, opt.Go, opt.TrustNativeEnv = *python, *nodeExe, *rubyExe, *phpExe, *goExe, *trust
+		opt.Python, opt.Node, opt.Ruby, opt.PHP, opt.Go, opt.Dart, opt.Flutter, opt.TrustNativeEnv = *python, *nodeExe, *rubyExe, *phpExe, *goExe, *dartExe, *flutterExe, *trust
 	}
 	ctx := context.Background()
 	ix, err := bgraph.Open(ctx, *root, opt)
@@ -180,7 +184,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 	}
 	ecos := []string{*ecoName}
 	if *ecoName == "" {
-		ecos = []string{"python", "node", "ruby", "php", "go"}
+		ecos = []string{"python", "node", "ruby", "php", "go", "dart"}
 	}
 	var sts []bgraph.DynamicStatus
 	for _, e := range ecos {

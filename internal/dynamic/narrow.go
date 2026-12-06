@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/qxbao/bgraph/internal/classify"
+	"github.com/qxbao/bgraph/internal/eco/dart"
 	"github.com/qxbao/bgraph/internal/eco/jvm"
 	"github.com/qxbao/bgraph/internal/eco/node"
 	"github.com/qxbao/bgraph/internal/eco/php"
@@ -59,6 +60,8 @@ var sourceFile = map[string]func(p string) bool{
 	"php": php.DynamicSource,
 	// go: the per-test-function layer inside Go packages (package godyn) has its own guards and narrowing, like jvm.
 	"go": func(p string) bool { return path.Ext(p) == ".go" },
+	// dart: the Dart/Flutter per-test-file layer (docs/dynamic-layer.md §13, package dartdyn) has its own guards and narrowing.
+	"dart": dart.DynamicSource,
 }
 
 // Supported reports whether eco has a dynamic layer.

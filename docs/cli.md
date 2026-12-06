@@ -239,8 +239,8 @@ default branch, see [`ci/record-github-actions.yml`](ci/record-github-actions.ym
 ## `record`
 
 ```text
-bgraph record [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--units GLOB] [--jobs N] [--timeout D] [--allow-dirty]
-              [--resume] [--out FILE] [--build-args ARGS] [--keep-logs] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE]
+bgraph record [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go|dart] [--units GLOB] [--jobs N] [--timeout D] [--allow-dirty]
+              [--resume] [--out FILE] [--build-args ARGS] [--keep-logs] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--dart EXE] [--flutter EXE]
               [--trust-native-env] [--json] [--quiet]
 ```
 
@@ -250,7 +250,7 @@ Runs test units with a dependency collector and stores the records of the [dynam
 |---|---|---|
 | `--eco` | `[dynamic_layer] ecosystems`, else every ecosystem with test units | record one ecosystem |
 | `--units GLOB` | all | only units matching the glob (PHP: the project unit `<dir>::php` or its test files `<dir>::php#<file>`; Go: the package `go:<dir>` or its functions `go:<dir>#<Name>`) |
-| `--jobs N` | Python, Ruby, PHP and Go: half the CPUs; Node: a quarter; JVM and .NET: min(4, CPUs/2) parallel test JVMs or test hosts | parallelism |
+| `--jobs N` | Python, Ruby, PHP, Go and Dart: half the CPUs; Node: a quarter; JVM and .NET: min(4, CPUs/2) parallel test JVMs or test hosts | parallelism |
 | `--timeout D` | `10m` | per unit (per build for JVM, per test host for .NET); a unit that times out gets an incomplete record |
 | `--allow-dirty` | off | record a working tree that differs from `HEAD` |
 | `--resume` | off | Go: do not run again the test functions whose stored record (state directory, or `--out FILE`) is still current: same environment and collector, passed, every dependency unchanged and the same `.go` files in each package directory of its build. Incomplete records count: running them again gives the same verdict. Packages are still built and listed |
@@ -273,6 +273,11 @@ Go (`--eco go`) builds one coverage-instrumented test binary per package and run
 from the package directory, with `GOCOVERDIR` set; `GOFLAGS` applies to the build (set build tags there: records made
 with `--build-args` are not used at selection time), see [dynamic layer §12.4](dynamic-layer.md#124-collector).
 
+Dart / Flutter (`--eco dart`) runs each narrowable test file alone with `dart test --coverage` (VM JSON) or
+`flutter test --coverage` (LCOV) and `--reporter json`, auditing recorded repository dependencies for untraceable runtime I/O
+(`dart:io`, `dart:ffi`, `dart:isolate`, `dart:mirrors`, Flutter asset/golden APIs), see
+[dynamic layer §13.4](dynamic-layer.md#134-collector).
+
 The summary lists the commit, units, recorded, complete (and passed), incomplete, failed, the store, elapsed time, the native
 toolchain addons accepted (Node), the functions reused by `--resume` and the incomplete reasons. Exit code `0` even when some
 units failed or are incomplete.
@@ -290,13 +295,13 @@ cache, restore the newest records on pull requests.
 
 ```text
 bgraph dynamic import [--root DIR] FILE
-bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--json]
+bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go|dart] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--json]
 ```
 
 - `import` merges a records file (from `record --out`) into the store, for example records made by CI on the main branch.
 - `status` reports, per ecosystem, the store, the number of records and recorded units, records of the current
   environment, records usable at `HEAD` (and why the others are not) and the incomplete reasons. Without `--eco` it
-  reports Python, Node, Ruby, PHP and Go when they have records or test units; with `--json`, an object for `--eco`, else an array.
+  reports Python, Node, Ruby, PHP, Go and Dart when they have records or test units; with `--json`, an object for `--eco`, else an array.
 
 ## `mcp`
 

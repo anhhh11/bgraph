@@ -1,0 +1,445 @@
+// Package dartdyn is bgraph's Dart and Flutter dynamic layer (docs/dynamic-layer.md §13):
+// per-test-file recording via Dart VM coverage (`dart test --coverage`) and Flutter LCOV coverage
+// (`flutter test --coverage`), with fail-closed runtime-I/O auditing, a Dart function/method body guard,
+// a line-shift guard, and real `dart analyze` compile validation.
+package dartdyn
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/qxbao/bgraph/internal/dynamic"
+	"github.com/qxbao/bgraph/internal/eco/dart"
+	"github.com/qxbao/bgraph/internal/tree"
+)
+
+// Eco is the ecosystem name of the records this package produces.
+const Eco = dart.Name
+
+// CollectorID identifies the Dart/Flutter collector and record format. Bump it whenever what the collector observes or
+// writes changes (never bump dynamic.Fingerprint's global prefix for one ecosystem).
+const CollectorID = "dart-vm-cov-1"
+
+// Runner names matching internal/eco/dart.
+const (
+	RunnerDart    = dart.RunnerDart
+	RunnerFlutter = dart.RunnerFlutter
+)
+
+// ResolveDart resolves the Dart executable: cfg when set (relative to root if it has a path separator, else looked up on PATH),
+// otherwise "dart" on PATH.
+func ResolveDart(root, cfg string) (string, error) {
+	return resolveExe(root, cfg, "dart")
+}
+
+// ResolveFlutter resolves the Flutter executable: cfg when set (relative to root if it has a path separator, else looked up on
+// PATH), otherwise "flutter" on PATH.
+func ResolveFlutter(root, cfg string) (string, error) {
+	return resolveExe(root, cfg, "flutter")
+}
+
+func resolveExe(root, cfg, def string) (string, error) {
+	if cfg == "" {
+		p, err := exec.LookPath(def)
+		if err != nil {
+			return "", fmt.Errorf("%s not found on PATH: %w", def, err)
+		}
+		return p, nil
+	}
+	if strings.ContainsAny(cfg, `/\`) {
+		p := cfg
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(root, filepath.FromSlash(p))
+		}
+		p = filepath.Clean(p)
+		st, err := os.Stat(p)
+		if err != nil {
+			return "", fmt.Errorf("%s executable %s: %w", def, cfg, err)
+		}
+		if st.IsDir() {
+			return "", fmt.Errorf("%s executable %s is a directory", def, cfg)
+		}
+		return p, nil
+	}
+	p, err := exec.LookPath(cfg)
+	if err != nil {
+		return "", fmt.Errorf("%s executable %q not found on PATH: %w", def, cfg, err)
+	}
+	return p, nil
+}
+
+// Probe is the cached toolchain version description of a dart or flutter executable.
+type Probe struct {
+	Exe     string
+	Version string // normalized version line(s)
+	OS      string
+	Arch    string
+}
+
+type probeKey struct {
+	exe   string
+	mtime int64
+	size  int64
+}
+
+// ProbeCache caches Dart and Flutter executable probes keyed by executable path, modification time and size.
+type ProbeCache struct {
+	mu   sync.Mutex
+	seen map[probeKey]Probe
+}
+
+// GetDart probes the Dart executable exe (cached by path + mtime + size).
+func (c *ProbeCache) GetDart(ctx context.Context, exe string) (Probe, error) {
+	return c.get(ctx, exe, false)
+}
+
+// GetFlutter probes the Flutter executable exe (cached by path + mtime + size).
+func (c *ProbeCache) GetFlutter(ctx context.Context, exe string) (Probe, error) {
+	return c.get(ctx, exe, true)
+}
+
+func (c *ProbeCache) get(ctx context.Context, exe string, flutter bool) (Probe, error) {
+	st, err := os.Stat(exe)
+	if err != nil {
+		return Probe{}, err
+	}
+	k := probeKey{exe: exe, mtime: st.ModTime().UnixNano(), size: st.Size()}
+	c.mu.Lock()
+	if p, ok := c.seen[k]; ok {
+		c.mu.Unlock()
+		return p, nil
+	}
+	c.mu.Unlock()
+
+	p, err := runProbe(ctx, exe, flutter)
+	if err != nil {
+		return Probe{}, err
+	}
+	c.mu.Lock()
+	if c.seen == nil {
+		c.seen = map[probeKey]Probe{}
+	}
+	c.seen[k] = p
+	c.mu.Unlock()
+	return p, nil
+}
+
+func runProbe(ctx context.Context, exe string, flutter bool) (Probe, error) {
+	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	args := []string{"--version"}
+	if flutter {
+		args = append(args, "--suppress-analytics")
+	}
+	cmd := exec.CommandContext(pctx, exe, args...)
+	if tmp, err := os.MkdirTemp("", "bgraph-dartprobe-"); err == nil {
+		defer os.RemoveAll(tmp)
+		cmd.Dir = tmp
+	}
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Run(); err != nil {
+		return Probe{}, fmt.Errorf("probe %s %s: %w (%s)", exe, strings.Join(args, " "), err, strings.TrimSpace(out.String()))
+	}
+	ver := parseVersionOutput(out.String(), flutter)
+	if ver == "" {
+		return Probe{}, fmt.Errorf("probe %s: empty version output", exe)
+	}
+	return Probe{Exe: exe, Version: ver, OS: runtime.GOOS, Arch: runtime.GOARCH}, nil
+}
+
+func parseVersionOutput(raw string, flutter bool) string {
+	var lines []string
+	for _, l := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		if !flutter {
+			if strings.Contains(l, "Dart SDK version:") {
+				return l
+			}
+			lines = append(lines, l)
+			continue
+		}
+		if strings.HasPrefix(l, "Flutter ") || strings.HasPrefix(l, "Framework ") ||
+			strings.HasPrefix(l, "Engine ") || strings.HasPrefix(l, "Tools ") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) == 0 {
+		for _, l := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+			if l = strings.TrimSpace(l); l != "" {
+				return l
+			}
+		}
+		return ""
+	}
+	if !flutter {
+		return lines[0]
+	}
+	return strings.Join(lines, " | ")
+}
+
+// PackageEntry is one package resolved in .dart_tool/package_config.json.
+type PackageEntry struct {
+	Name            string `json:"name"`
+	RootURI         string `json:"rootUri"`
+	PackageURI      string `json:"packageUri"`
+	LanguageVersion string `json:"languageVersion"`
+
+	rootDir string // cleaned OS path of rootUri
+	libDir  string // cleaned OS path of rootUri + packageUri
+}
+
+// PackageConfig is the parsed .dart_tool/package_config.json of a package or pub workspace.
+type PackageConfig struct {
+	Path          string
+	ConfigVersion int            `json:"configVersion"`
+	Packages      []PackageEntry `json:"packages"`
+	byName        map[string]*PackageEntry
+}
+
+// LoadPackageConfig finds and reads .dart_tool/package_config.json for pkgDir, walking ancestors up to root (pub workspaces).
+func LoadPackageConfig(root, pkgDir string) (*PackageConfig, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	if ev, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = ev
+	}
+	rel := path.Clean(pkgDir)
+	for {
+		dir := absRoot
+		if rel != "" && rel != "." {
+			dir = filepath.Join(absRoot, filepath.FromSlash(rel))
+		}
+		cand := filepath.Join(dir, ".dart_tool", "package_config.json")
+		if b, err := os.ReadFile(cand); err == nil {
+			return parsePackageConfig(cand, b)
+		}
+		if rel == "" || rel == "." {
+			break
+		}
+		next := path.Dir(rel)
+		if next == rel {
+			break
+		}
+		rel = next
+	}
+	return nil, errors.New("no .dart_tool/package_config.json found (run `dart pub get` or `flutter pub get`)")
+}
+
+func parsePackageConfig(file string, b []byte) (*PackageConfig, error) {
+	var pc PackageConfig
+	if err := json.Unmarshal(b, &pc); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	if pc.ConfigVersion < 2 || len(pc.Packages) == 0 {
+		return nil, fmt.Errorf("%s: unsupported or empty package_config.json (configVersion=%d)", file, pc.ConfigVersion)
+	}
+	pc.Path = file
+	baseDir := filepath.Dir(file) // .../.dart_tool
+	pc.byName = make(map[string]*PackageEntry, len(pc.Packages))
+	for i := range pc.Packages {
+		e := &pc.Packages[i]
+		rootDir, err := resolveConfigURI(baseDir, e.RootURI)
+		if err != nil {
+			return nil, fmt.Errorf("%s: package %q rootUri %q: %w", file, e.Name, e.RootURI, err)
+		}
+		e.rootDir = rootDir
+		pkgURI := e.PackageURI
+		if pkgURI == "" {
+			pkgURI = "."
+		}
+		libDir, err := resolveConfigURI(rootDir, pkgURI)
+		if err != nil {
+			return nil, fmt.Errorf("%s: package %q packageUri %q: %w", file, e.Name, e.PackageURI, err)
+		}
+		e.libDir = libDir
+		pc.byName[e.Name] = e
+	}
+	return &pc, nil
+}
+
+// resolveConfigURI resolves a package_config.json URI (file:// or relative to baseDir) into a cleaned OS file path.
+func resolveConfigURI(baseDir, raw string) (string, error) {
+	if strings.HasPrefix(raw, "file://") {
+		return fileURIToPath(raw)
+	}
+	u, err := url.PathUnescape(raw)
+	if err != nil {
+		return "", err
+	}
+	p := filepath.Join(baseDir, filepath.FromSlash(u))
+	return filepath.Clean(p), nil
+}
+
+// fileURIToPath converts a file:// URI (Unix or Windows file:///C:/...) into a cleaned OS path.
+func fileURIToPath(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme != "file" {
+		return "", fmt.Errorf("not a file URI: %q", raw)
+	}
+	p := u.Path
+	// Windows file:///C:/path has a leading slash before the drive letter.
+	if len(p) >= 3 && p[0] == '/' && ((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z')) && p[2] == ':' {
+		p = p[1:]
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		p = "//" + u.Host + p
+	}
+	return filepath.Clean(filepath.FromSlash(p)), nil
+}
+
+// ResolvePackageURI resolves a `package:<name>/<subpath>` URI to a cleaned OS path using pc.
+func (pc *PackageConfig) ResolvePackageURI(uri string) (string, bool) {
+	if pc == nil {
+		return "", false
+	}
+	rest, ok := strings.CutPrefix(uri, "package:")
+	if !ok {
+		return "", false
+	}
+	name, sub, ok := strings.Cut(rest, "/")
+	if !ok || name == "" || sub == "" {
+		return "", false
+	}
+	e := pc.byName[name]
+	if e == nil {
+		return "", false
+	}
+	u, err := url.PathUnescape(sub)
+	if err != nil {
+		return "", false
+	}
+	return filepath.Clean(filepath.Join(e.libDir, filepath.FromSlash(u))), true
+}
+
+// FingerprintLines returns deterministic lines describing every installed package in pc.
+func (pc *PackageConfig) FingerprintLines(root string) []string {
+	if pc == nil {
+		return nil
+	}
+	absRoot, _ := filepath.Abs(root)
+	if ev, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = ev
+	}
+	lines := make([]string, 0, len(pc.Packages))
+	for _, e := range pc.Packages {
+		loc := normalizePkgRoot(absRoot, e.rootDir)
+		lines = append(lines, fmt.Sprintf("pkg:%s=%s@%s", e.Name, loc, e.LanguageVersion))
+	}
+	slices.Sort(lines)
+	return lines
+}
+
+func normalizePkgRoot(absRoot, dir string) string {
+	cand := dir
+	if ev, err := filepath.EvalSymlinks(dir); err == nil {
+		cand = ev
+	}
+	if absRoot != "" {
+		if rel, err := filepath.Rel(absRoot, cand); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "repo:" + filepath.ToSlash(rel)
+		}
+	}
+	// External packages (e.g. pub cache): include the parent/versioned dir so version changes always change the fingerprint.
+	s := filepath.ToSlash(cand)
+	parts := strings.Split(strings.Trim(s, "/"), "/")
+	if len(parts) >= 2 {
+		return "ext:" + parts[len(parts)-2] + "/" + parts[len(parts)-1]
+	}
+	return "ext:" + s
+}
+
+// EnvParts builds the interpreter/package lines and runner-config file digests for package pkgDir.
+func EnvParts(dartProbe Probe, flutterProbe *Probe, root, pkgDir string, pc *PackageConfig, t tree.Tree) ([]string, map[string]string) {
+	interp := []string{
+		"os=" + dartProbe.OS,
+		"arch=" + dartProbe.Arch,
+		"dart=" + dartProbe.Version,
+	}
+	if flutterProbe != nil && flutterProbe.Version != "" {
+		interp = append(interp, "flutter="+flutterProbe.Version)
+	}
+	if opts := os.Getenv("DART_VM_OPTIONS"); opts != "" {
+		interp = append(interp, "env:DART_VM_OPTIONS="+opts)
+	}
+	interp = append(interp, pc.FingerprintLines(root)...)
+
+	files := map[string]string{}
+	if t != nil {
+		add := func(p string) {
+			if t.Has(p) {
+				files[p] = t.Key(p)
+			}
+		}
+		// Package-local and ancestor runner/build configs (dart_test.yaml, build*.yaml, l10n.yaml, melos.yaml, pubspec_overrides.yaml).
+		dir := path.Clean(pkgDir)
+		if dir == "" {
+			dir = "."
+		}
+		for {
+			for _, name := range []string{"dart_test.yaml", "l10n.yaml", "melos.yaml", "pubspec_overrides.yaml", "build.yaml"} {
+				p := name
+				if dir != "." {
+					p = dir + "/" + name
+				}
+				add(p)
+			}
+			if dir == "." {
+				break
+			}
+			next := path.Dir(dir)
+			if next == dir {
+				break
+			}
+			dir = next
+		}
+		// Include any build.<name>.yaml at pkgDir.
+		prefix := ""
+		if pkgDir != "" && pkgDir != "." {
+			prefix = path.Clean(pkgDir) + "/"
+		}
+		for _, f := range t.Files() {
+			if strings.HasPrefix(f, prefix) {
+				rest := strings.TrimPrefix(f, prefix)
+				if !strings.Contains(rest, "/") && strings.HasPrefix(rest, "build.") && strings.HasSuffix(rest, ".yaml") && strings.Count(rest, ".") == 2 {
+					files[f] = t.Key(f)
+				}
+			}
+		}
+	}
+	return interp, files
+}
+
+// Fingerprint computes the environment fingerprint for Dart/Flutter package pkgDir at tree t (docs/dynamic-layer.md §13.5).
+func Fingerprint(dartProbe Probe, flutterProbe *Probe, root, pkgDir string, t tree.Tree) (string, *PackageConfig, error) {
+	if dartProbe.Version == "" {
+		return "", nil, errors.New("dart toolchain version unavailable")
+	}
+	pc, err := LoadPackageConfig(root, pkgDir)
+	if err != nil {
+		return "", nil, err
+	}
+	interp, files := EnvParts(dartProbe, flutterProbe, root, pkgDir, pc, t)
+	return dynamic.Fingerprint(CollectorID, interp, files), pc, nil
+}
