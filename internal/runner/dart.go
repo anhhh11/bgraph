@@ -22,7 +22,6 @@ func dartCommands(tests []model.SelectedTest, opt Options) []Command {
 		whole              bool
 		files, integration []string
 		rArgs, rEnv        []string
-		flArgs, flEnv      []string
 	}
 	groups := map[pkgKey]*group{}
 	var keys []pkgKey
@@ -37,7 +36,6 @@ func dartCommands(tests []model.SelectedTest, opt Options) []Command {
 		}
 		if t.Runner == dart.RunnerFlutter {
 			g.runner = dart.RunnerFlutter
-			g.flArgs, g.flEnv = t.RunnerArgs, t.RunnerEnv
 		}
 		if t.Whole || dart.IsWholeUnitID(t.Unit) {
 			g.whole = true
@@ -85,16 +83,10 @@ func dartCommands(tests []model.SelectedTest, opt Options) []Command {
 			cmds = append(cmds, c)
 		}
 		if len(g.integration) > 0 {
-			flArgs, flEnv := g.flArgs, g.flEnv
-			if len(flArgs) == 0 && len(flEnv) == 0 {
-				flArgs, flEnv = g.rArgs, g.rEnv
-			}
-			flPre, flPost := splitAtToken(flArgs, "--")
-			fenv := mergeEnv(flEnv)
-			argv := append(append(append([]string{dart.RunnerFlutter, "test"}, flPre...), dedupe(g.integration)...), flPost...)
-			c := Command{Runner: dart.RunnerFlutter, Project: k.dir, Argv: argv, Env: fenv, Note: integrationNote}
+			argv := append(append(append([]string{dart.RunnerFlutter, "test"}, preDash...), dedupe(g.integration)...), postDash...)
+			c := Command{Runner: dart.RunnerFlutter, Project: k.dir, Argv: argv, Env: slices.Clone(env), Note: integrationNote}
 			if len(strings.Join(argv, " ")) > maxArgs(opt) {
-				c.Argv = append(append(append([]string{dart.RunnerFlutter, "test"}, flPre...), "integration_test"), flPost...)
+				c.Argv = append(append(append([]string{dart.RunnerFlutter, "test"}, preDash...), "integration_test"), postDash...)
 				c.Note = "the file list exceeds the command-line limit: running every integration test; " + integrationNote
 			}
 			cmds = append(cmds, c)

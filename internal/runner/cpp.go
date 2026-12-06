@@ -28,7 +28,8 @@ func cppCommands(tests []model.SelectedTest, opt Options) ([]Command, error) {
 	if strings.ContainsAny(opt.BuildDir+opt.BuildConfig, "\x00\r\n") || strings.HasPrefix(opt.BuildConfig, "-") {
 		return nil, fmt.Errorf("invalid C/C++ build directory or configuration")
 	}
-	type key struct{ project, runner string }
+	type projRunner struct{ project, runner string }
+	type key struct{ project, runner, setup string }
 	type group struct {
 		names []string
 		whole bool
@@ -36,9 +37,12 @@ func cppCommands(tests []model.SelectedTest, opt Options) ([]Command, error) {
 		rEnv  []string
 	}
 	groups := map[key]*group{}
+	targets := map[projRunner]bool{}
 	var keys []key
 	for _, t := range tests {
-		k := key{cleanProject(t.Project), t.Runner}
+		pr := projRunner{cleanProject(t.Project), t.Runner}
+		targets[pr] = true
+		k := key{pr.project, pr.runner, setupKey(t)}
 		g := groups[k]
 		if g == nil {
 			g = &group{rArgs: t.RunnerArgs, rEnv: t.RunnerEnv}
@@ -54,22 +58,27 @@ func cppCommands(tests []model.SelectedTest, opt Options) ([]Command, error) {
 		}
 	}
 	slices.SortFunc(keys, func(a, b key) int {
-		if a.project == b.project {
+		if a.project != b.project {
+			return strings.Compare(a.project, b.project)
+		}
+		if a.runner != b.runner {
 			return strings.Compare(a.runner, b.runner)
 		}
-		return strings.Compare(a.project, b.project)
+		return strings.Compare(a.setup, b.setup)
 	})
-	if filepath.IsAbs(opt.BuildDir) && len(keys) > 1 {
-		return nil, fmt.Errorf("the absolute C/C++ build directory %s cannot serve the %d selected C/C++ projects: use a directory relative to each project", opt.BuildDir, len(keys))
+	if filepath.IsAbs(opt.BuildDir) && len(targets) > 1 {
+		return nil, fmt.Errorf("the absolute C/C++ build directory %s cannot serve the %d selected C/C++ projects: use a directory relative to each project", opt.BuildDir, len(targets))
 	}
 	var commands []Command
-	dirs := map[string]key{}
+	dirs := map[string]projRunner{}
+	built := map[string]bool{}
 	for _, k := range keys {
 		g := groups[k]
+		pr := projRunner{k.project, k.runner}
 		buildDir := opt.BuildDir
 		if buildDir == "" {
 			buildDir = "build"
-			if groups[key{k.project, cpp.CTestRunner}] != nil && groups[key{k.project, cpp.MesonRunner}] != nil {
+			if targets[projRunner{k.project, cpp.CTestRunner}] && targets[projRunner{k.project, cpp.MesonRunner}] {
 				if k.runner == cpp.CTestRunner {
 					buildDir = "build-cmake"
 				} else {
@@ -85,10 +94,10 @@ func cppCommands(tests []model.SelectedTest, opt Options) ([]Command, error) {
 		if caseInsensitiveFS {
 			dir = strings.ToLower(dir)
 		}
-		if old, exists := dirs[dir]; exists {
+		if old, exists := dirs[dir]; exists && old != pr {
 			return nil, fmt.Errorf("C/C++ test commands for %s (%s) and %s (%s) share a build directory", old.project, old.runner, k.project, k.runner)
 		}
-		dirs[dir] = k
+		dirs[dir] = pr
 		if strings.HasPrefix(buildDir, "-") {
 			buildDir = "./" + buildDir
 		}
@@ -132,7 +141,8 @@ func cppCommands(tests []model.SelectedTest, opt Options) ([]Command, error) {
 				cmd.Note = "the native test filter exceeds the argument limit: running the whole project"
 			}
 		}
-		if build != nil {
+		if build != nil && !built[dir] {
+			built[dir] = true
 			commands = append(commands, Command{Runner: CMakeBuildRunner, Project: k.project, Argv: build,
 				Note: "builds the tests of the next ctest command: stop if it fails"})
 		}

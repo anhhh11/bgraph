@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -119,14 +120,20 @@ func rubyCommands(tests []model.SelectedTest, opt Options) ([]Command, []string)
 		if all || len(args) == 0 {
 			wholeEnv := mergeEnv(rEnv)
 			if k.runner == "minitest" && len(rArgs) > 0 {
-				// Whole minitest falls back to `rake test`; pass Ruby interpreter flags via RUBYOPT.
-				prev := ""
-				for _, kv := range wholeEnv {
-					if v, ok := strings.CutPrefix(kv, "RUBYOPT="); ok {
-						prev = v
+				// Whole minitest falls back to `rake test`; pass RUBYOPT-compatible Ruby interpreter flags cleanly.
+				ropts, dropped := minitestRubyOpt(rArgs)
+				if len(ropts) > 0 {
+					prev := ""
+					for _, kv := range wholeEnv {
+						if v, ok := strings.CutPrefix(kv, "RUBYOPT="); ok {
+							prev = v
+						}
 					}
+					wholeEnv = mergeEnv(wholeEnv, "RUBYOPT="+strings.TrimSpace(prev+" "+strings.Join(ropts, " ")))
 				}
-				wholeEnv = mergeEnv(wholeEnv, "RUBYOPT="+strings.TrimSpace(prev+" "+strings.Join(rArgs, " ")))
+				if len(dropped) > 0 {
+					notes = append(notes, fmt.Sprintf("%s/minitest: runner_args %v cannot be represented in RUBYOPT for whole-project rake test and were omitted", k.project, dropped))
+				}
 			}
 			cmds = append(cmds, Command{Runner: k.runner, Project: k.project, Argv: append([]string(nil), whole...), Env: wholeEnv,
 				Note: "the test file set is computed (or a file lies outside the project): running the whole project"})
@@ -138,4 +145,68 @@ func rubyCommands(tests []model.SelectedTest, opt Options) ([]Command, []string)
 		notes = append(notes, n...)
 	}
 	return cmds, notes
+}
+
+// minitestRubyOpt converts minitest runner_args (Ruby interpreter flags) into whitespace-free switches valid in CRuby's
+// RUBYOPT environment variable, returning any unrepresentable entries in dropped.
+func minitestRubyOpt(args []string) (kept, dropped []string) {
+	hasSpace := func(s string) bool { return strings.ContainsAny(s, " \t\r\n\v\f") }
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "" || hasSpace(a) {
+			dropped = append(dropped, a)
+			continue
+		}
+		if a == "-I" || a == "-r" || a == "-E" {
+			if i+1 < len(args) && args[i+1] != "" && !hasSpace(args[i+1]) {
+				kept = append(kept, a+args[i+1])
+				i++
+			} else if i+1 < len(args) {
+				dropped = append(dropped, a+" "+args[i+1])
+				i++
+			} else {
+				dropped = append(dropped, a)
+			}
+			continue
+		}
+		if a == "--encoding" || a == "--external-encoding" || a == "--internal-encoding" || a == "--enable" || a == "--disable" {
+			if i+1 < len(args) && args[i+1] != "" && !hasSpace(args[i+1]) {
+				kept = append(kept, a+"="+args[i+1])
+				i++
+			} else if i+1 < len(args) {
+				dropped = append(dropped, a+" "+args[i+1])
+				i++
+			} else {
+				dropped = append(dropped, a)
+			}
+			continue
+		}
+		if a == "-v" {
+			// CRuby rejects -v in RUBYOPT ("invalid switch in RUBYOPT: -v"), while --verbose is permitted.
+			kept = append(kept, "--verbose")
+			continue
+		}
+		if a == "-e" && i+1 < len(args) {
+			dropped = append(dropped, a+" "+args[i+1])
+			i++
+			continue
+		}
+		if a == "-d" || a == "-w" || a == "-W" || a == "-U" || a == "--verbose" || a == "--debug" ||
+			a == "--yjit" || a == "--jit" || a == "--mjit" || a == "--rjit" ||
+			(strings.HasPrefix(a, "-I") && len(a) > 2) ||
+			(strings.HasPrefix(a, "-r") && len(a) > 2) ||
+			(strings.HasPrefix(a, "-E") && len(a) > 2) ||
+			(strings.HasPrefix(a, "-W") && len(a) > 2) ||
+			(strings.HasPrefix(a, "-K") && len(a) > 2) ||
+			strings.HasPrefix(a, "--encoding=") || strings.HasPrefix(a, "--external-encoding=") || strings.HasPrefix(a, "--internal-encoding=") ||
+			strings.HasPrefix(a, "--enable=") || strings.HasPrefix(a, "--disable=") ||
+			strings.HasPrefix(a, "--enable-") || strings.HasPrefix(a, "--disable-") ||
+			strings.HasPrefix(a, "--warnings=") ||
+			strings.HasPrefix(a, "--yjit-") || strings.HasPrefix(a, "--jit-") || strings.HasPrefix(a, "--mjit-") || strings.HasPrefix(a, "--rjit-") {
+			kept = append(kept, a)
+			continue
+		}
+		dropped = append(dropped, a)
+	}
+	return kept, dropped
 }

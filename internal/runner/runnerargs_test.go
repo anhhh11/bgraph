@@ -304,4 +304,85 @@ func TestRunnerArgsAndEnvPlacementAcrossEcosystems(t *testing.T) {
 			t.Errorf("dart: %+v", xp.Commands[4])
 		}
 	})
+
+	t.Run("review_edge_cases", func(t *testing.T) {
+		// 1. dotnet ClassFilter 0-class build step strips test-only switches and `--` RunSettings while keeping MSBuild flags.
+		dnSel := model.Selection{
+			Scope: model.TierGraph,
+			Tests: []model.SelectedTest{{
+				Unit: "dotnet:App.Tests/App.Tests.csproj", Project: "App.Tests", Package: "App.Tests/App.Tests.csproj", Runner: "dotnet",
+				ClassFilter: true, Classes: nil,
+				RunnerArgs: []string{
+					"-c", "Release", "-r", "linux-x64", "-p:TreatWarningsAsErrors=true", "--no-restore",
+					"--logger", "trx", "-l:console;verbosity=detailed", "--results-directory", "TestResults",
+					"--no-build", "--blame-hang", "--blame-hang-timeout", "5m", "--filter=Category=Fast",
+					"--collect:XPlat Code Coverage", "-s", "test.runsettings", "-d", "diag.log",
+					"-a", "adapters", "-e", "FOO=1", "-t", "--report-trx", "--", "RunConfiguration.MaxCpuCount=1",
+				},
+				RunnerEnv: []string{"DOTNET_NOLOGO=1"},
+			}},
+		}
+		dp, err := Commands(dnSel, Options{})
+		if err != nil || len(dp.Commands) != 1 {
+			t.Fatalf("dotnet 0-class build: %+v, %v", dp, err)
+		}
+		wantDotnetBuild := []string{"dotnet", "build", "App.Tests/App.Tests.csproj", "-c", "Release", "-r", "linux-x64", "-p:TreatWarningsAsErrors=true", "--no-restore"}
+		if !reflect.DeepEqual(dp.Commands[0].Argv, wantDotnetBuild) || !reflect.DeepEqual(dp.Commands[0].Env, []string{"DOTNET_NOLOGO=1"}) {
+			t.Errorf("dotnet 0-class build got %+v, want argv %v", dp.Commands[0], wantDotnetBuild)
+		}
+
+		// 2. Whole-project minitest fallback (`rake test`) moves RUBYOPT-compatible Ruby flags to RUBYOPT and notes omitted flags.
+		mtSel := model.Selection{
+			Scope: model.TierGraph,
+			Tests: []model.SelectedTest{{
+				Unit: "app/test/foo_test.rb", Project: "app", Runner: "minitest", Config: "Gemfile|lib,test",
+				Whole:      true,
+				RunnerArgs: []string{"-W0", "-I", "extra/lib", "-v", "--enable", "frozen-string-literal", "-p", "-Imy lib"},
+				RunnerEnv:  []string{"RUBYOPT=-rsetup"},
+			}},
+		}
+		mp, err := Commands(mtSel, Options{})
+		if err != nil || len(mp.Commands) != 1 {
+			t.Fatalf("minitest whole: %+v, %v", mp, err)
+		}
+		if want := []string{"bundle", "exec", "rake", "test"}; !reflect.DeepEqual(mp.Commands[0].Argv, want) {
+			t.Errorf("minitest whole argv = %v, want %v", mp.Commands[0].Argv, want)
+		}
+		wantRubyOpt := []string{"RUBYOPT=-rsetup -W0 -Iextra/lib --verbose --enable=frozen-string-literal"}
+		if !reflect.DeepEqual(mp.Commands[0].Env, wantRubyOpt) {
+			t.Errorf("minitest whole env = %v, want %v", mp.Commands[0].Env, wantRubyOpt)
+		}
+		foundNote := false
+		for _, n := range mp.Notes {
+			if strings.Contains(n, "app/minitest: runner_args [-p -Imy lib] cannot be represented in RUBYOPT") {
+				foundNote = true
+			}
+		}
+		if !foundNote {
+			t.Errorf("expected note for omitted minitest RUBYOPT args, got %v", mp.Notes)
+		}
+
+		// 3. C/C++ units in the same project with distinct setup groups share one build directory without colliding and emit one cmake --build.
+		cppSel := model.Selection{
+			Scope: model.TierGraph,
+			Tests: []model.SelectedTest{
+				{Unit: "cpp:cmake:native::test:fast", Project: "native", Runner: "ctest", RunnerArgs: []string{"-j8"}},
+				{Unit: "cpp:cmake:native::test:serial", Project: "native", Runner: "ctest", RunnerArgs: []string{"-j1"}, RunnerEnv: []string{"OMP_NUM_THREADS=1"}},
+			},
+		}
+		cp, err := Commands(cppSel, Options{})
+		if err != nil || len(cp.Commands) != 3 {
+			t.Fatalf("cpp distinct setup groups: got %d cmds: %+v (%v)", len(cp.Commands), cp.Commands, err)
+		}
+		if want := []string{"cmake", "--build", "build"}; !reflect.DeepEqual(cp.Commands[0].Argv, want) {
+			t.Errorf("cpp build step: %+v", cp.Commands[0])
+		}
+		if want := []string{"ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error", "-j1", "-R", "^(serial)$"}; !reflect.DeepEqual(cp.Commands[1].Argv, want) ||
+			!reflect.DeepEqual(cp.Commands[1].Env, []string{"OMP_NUM_THREADS=1"}) {
+			t.Errorf("cpp serial ctest step: %+v", cp.Commands[1])
+		}
+		if want := []string{"ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error", "-j8", "-R", "^(fast)$"}; !reflect.DeepEqual(cp.Commands[2].Argv, want) {
+			t.Errorf("cpp fast ctest step: %+v", cp.Commands[2])
+		}
+	})
 }
