@@ -215,6 +215,10 @@ func Narrow(sel model.Selection, p Params) model.Selection {
 			continue
 		}
 		dir := unitDir(t)
+		if hasNonNarrowableSources(p.Base, dir) || hasNonNarrowableSources(p.Head, dir) {
+			keep("module contains Scala or Groovy sources")
+			continue
+		}
 		if why := sameTestRoots(cl, p.Base, dir); why != "" {
 			keep("class list not usable: " + why)
 			continue
@@ -322,4 +326,24 @@ func sameTestRoots(cl dynamic.Record, base tree.Tree, dir string) string {
 		}
 	}
 	return ""
+}
+
+// hasNonNarrowableSources reports whether module dir contains any .scala or .groovy source under src/:
+// ScalaTest / Spock suites and compiled Scala/Groovy classes are not mapped by the Java/Kotlin class layer,
+// so any selected module with Scala or Groovy sources stays whole rather than risking a partial class filter.
+func hasNonNarrowableSources(t tree.Tree, dir string) bool {
+	if t == nil {
+		return false
+	}
+	prefix := dirPrefix(dir) + "src/"
+	for _, f := range t.Files() {
+		if !strings.HasPrefix(f, prefix) {
+			continue
+		}
+		ext := path.Ext(f)
+		if ext == ".scala" || ext == ".groovy" {
+			return true
+		}
+	}
+	return false
 }

@@ -1,0 +1,39 @@
+An sbt `.dependsOn(core)` creates an edge api -> core, while `.aggregate(...)` does not couple sibling subprojects.
+-- base/project/build.properties --
+sbt.version=1.10.2
+-- base/build.sbt --
+ThisBuild / scalaVersion := "3.3.3"
+
+lazy val root = (project in file("."))
+  .aggregate(core, api, worker)
+
+lazy val core = (project in file("core"))
+
+lazy val api = project
+  .in(file("api"))
+  .dependsOn(core % "compile->compile;test->test")
+
+lazy val worker = (project in file("worker"))
+-- base/core/src/main/scala/com/acme/core/Core.scala --
+package com.acme.core
+case class Core(v: Int)
+-- base/api/src/main/scala/com/acme/api/Api.scala --
+package com.acme.api
+import com.acme.core.Core
+class Api(c: Core)
+-- base/api/src/test/scala/com/acme/api/ApiSpec.scala --
+package com.acme.api
+class ApiSpec
+-- base/worker/src/main/scala/com/acme/worker/Worker.scala --
+package com.acme.worker
+object Worker
+-- head/core/src/main/scala/com/acme/core/Core.scala --
+package com.acme.core
+case class Core(v: Int, name: String)
+-- want --
+scope graph
+notfull
+select sbt::core
+select sbt::api
+noselect sbt::worker
+noselect sbt::root

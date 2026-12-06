@@ -41,7 +41,7 @@ func pathWithDot(rel string) string {
 
 type jvmKey struct{ root, wrapper, kind string }
 
-// jvmCommands turns selected Maven modules and Gradle projects into build-tool commands, grouped by the build they belong to.
+// jvmCommands turns selected Maven, Gradle, sbt and Mill units into build-tool commands, grouped by the build they belong to.
 func jvmCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) {
 	groups := map[jvmKey][]model.SelectedTest{}
 	var keys []jvmKey
@@ -70,9 +70,14 @@ func jvmCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) 
 	for _, k := range keys {
 		var c []Command
 		var ns []string
-		if k.kind == jvm.RunnerMaven {
+		switch k.kind {
+		case jvm.RunnerMaven:
 			c, ns = mavenCommands(k, groups[k], opt)
-		} else {
+		case jvm.RunnerSbt:
+			c, ns = sbtCommands(k, groups[k], opt)
+		case jvm.RunnerMill:
+			c, ns = millCommands(k, groups[k], opt)
+		default:
 			c, ns = gradleCommands(k, groups[k], opt)
 		}
 		cmds = append(cmds, c...)

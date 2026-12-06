@@ -1,0 +1,38 @@
+Mill `def moduleDeps = Seq(core)` connects dependent ScalaModule targets while sparing independent modules.
+-- base/build.mill --
+import mill._, scalalib._
+
+object core extends ScalaModule {
+  object test extends ScalaTests
+}
+
+object app extends ScalaModule {
+  def moduleDeps = Seq(core)
+  object test extends ScalaTests
+}
+
+object cli extends ScalaModule {
+  object test extends ScalaTests
+}
+-- base/core/src/Core.scala --
+package core
+case class Core(v: Int)
+-- base/app/src/App.scala --
+package app
+import core.Core
+class App(c: Core)
+-- base/app/test/src/AppSpec.scala --
+package app
+class AppSpec
+-- base/cli/src/Cli.scala --
+package cli
+object Cli
+-- head/core/src/Core.scala --
+package core
+case class Core(v: Int, tag: String)
+-- want --
+scope graph
+notfull
+select mill::core
+select mill::app
+noselect mill::cli

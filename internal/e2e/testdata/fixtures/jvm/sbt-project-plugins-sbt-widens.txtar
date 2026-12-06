@@ -1,0 +1,25 @@
+Changing project/plugins.sbt widens to every project of the sbt build while sparing other ecosystems.
+-- base/project/build.properties --
+sbt.version=1.10.2
+-- base/project/plugins.sbt --
+addSbtPlugin("org.scalameta" % "sbt-scalafmt" % "2.5.0")
+-- base/build.sbt --
+lazy val core = (project in file("core"))
+lazy val api = (project in file("api"))
+-- base/core/src/main/scala/Core.scala --
+object Core
+-- base/api/src/main/scala/Api.scala --
+object Api
+-- base/web/package.json --
+{"name":"web","devDependencies":{"vitest":"^2.0.0"}}
+-- base/web/src/a.test.ts --
+console.log(1)
+-- head/project/plugins.sbt --
+addSbtPlugin("org.scalameta" % "sbt-scalafmt" % "2.5.2")
+-- want --
+scope module
+notfull
+widen manifest_changed
+select sbt::core
+select sbt::api
+noselect web/src/a.test.ts

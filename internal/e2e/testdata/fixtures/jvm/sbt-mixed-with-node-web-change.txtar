@@ -1,0 +1,22 @@
+A Node change in a foreign frontend directory under a root sbt build does not select sbt units.
+-- base/build.sbt --
+lazy val root = (project in file(".")).aggregate(core)
+lazy val core = (project in file("core"))
+-- base/core/src/main/scala/Core.scala --
+package acme
+class Core
+-- base/web/package.json --
+{"name":"web","devDependencies":{"vitest":"^2.0.0"}}
+-- base/web/src/a.ts --
+export const a = 1
+-- base/web/src/a.test.ts --
+import { a } from './a'
+console.log(a)
+-- head/web/src/a.ts --
+export const a = 2
+-- want --
+scope graph
+notfull
+select web/src/a.test.ts
+noselect sbt::core
+noselect sbt::root
