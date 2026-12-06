@@ -54,6 +54,7 @@ An uncertain selection is not an error: it is reported as a widening and the exi
 | `--ruby EXE` | Ruby executable (overrides `[dynamic_layer] ruby`) |
 | `--php EXE` | PHP executable (overrides `[dynamic_layer] php`) |
 | `--go EXE` | go command (overrides `[dynamic_layer] go`) |
+| `--cargo EXE` | cargo command (overrides `[dynamic_layer] cargo`) |
 | `--trust-native-env` | as `[dynamic_layer] trust_native_env = true` |
 
 Without `--dynamic`, `bgraph.toml` decides.
@@ -67,7 +68,7 @@ bgraph affected [--root DIR] [--base REF] [--head REF] [--json] [--failed ID,...
 | Flag | Meaning |
 |---|---|
 | `--json` | print the [selection as JSON](#json-output) |
-| `--failed ID,...` | test unit IDs that failed in the previous run; they are always selected if they still exist. A sub-unit ID `<unit>#<sub>` as listed under `narrowed` (PHP: `<dir>::php#<test file>`, Go: `go:<dir>#<TestName>`) selects its unit, and the dynamic layer keeps that sub-unit (a test class for JVM and .NET, a test file for PHP, a top-level test function for Go; a Python, Node or Ruby test file for any `<file>#<test>`) |
+| `--failed ID,...` | test unit IDs that failed in the previous run; they are always selected if they still exist. A sub-unit ID `<unit>#<sub>` as listed under `narrowed` (PHP: `<dir>::php#<test file>`, Go: `go:<dir>#<TestName>`, Rust: `<pkgdir>::<kind>[:<name>]#<test_name>`) selects its unit, and the dynamic layer keeps that sub-unit (a test class for JVM and .NET, a test file for PHP, a test function for Go and Rust; a Python, Node or Ruby test file for any `<file>#<test>`) |
 
 Text output lists the scope, the base, the number of changed files, each widening (reason, path, tier, scope, detail
 and suggestion), warnings, the selected tests with their first reason, and the units removed by the dynamic layer.
@@ -239,9 +240,9 @@ default branch, see [`ci/record-github-actions.yml`](ci/record-github-actions.ym
 ## `record`
 
 ```text
-bgraph record [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--units GLOB] [--jobs N] [--timeout D] [--allow-dirty]
+bgraph record [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust] [--units GLOB] [--jobs N] [--timeout D] [--allow-dirty]
               [--resume] [--out FILE] [--build-args ARGS] [--keep-logs] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE]
-              [--trust-native-env] [--json] [--quiet]
+              [--cargo EXE] [--trust-native-env] [--json] [--quiet]
 ```
 
 Runs test units with a dependency collector and stores the records of the [dynamic layer](dynamic-layer.md).
@@ -249,13 +250,13 @@ Runs test units with a dependency collector and stores the records of the [dynam
 | Flag | Default | Meaning |
 |---|---|---|
 | `--eco` | `[dynamic_layer] ecosystems`, else every ecosystem with test units | record one ecosystem |
-| `--units GLOB` | all | only units matching the glob (PHP: the project unit `<dir>::php` or its test files `<dir>::php#<file>`; Go: the package `go:<dir>` or its functions `go:<dir>#<Name>`) |
-| `--jobs N` | Python, Ruby, PHP and Go: half the CPUs; Node: a quarter; JVM and .NET: min(4, CPUs/2) parallel test JVMs or test hosts | parallelism |
+| `--units GLOB` | all | only units matching the glob (PHP: the project unit `<dir>::php` or its test files `<dir>::php#<file>`; Go: the package `go:<dir>` or its functions `go:<dir>#<Name>`; Rust: the target `<pkgdir>::<kind>[:<name>]` or its functions `<unit>#<name>`) |
+| `--jobs N` | Python, Ruby, PHP, Go and Rust: half the CPUs; Node: a quarter; JVM and .NET: min(4, CPUs/2) parallel test JVMs or test hosts | parallelism |
 | `--timeout D` | `10m` | per unit (per build for JVM, per test host for .NET); a unit that times out gets an incomplete record |
 | `--allow-dirty` | off | record a working tree that differs from `HEAD` |
-| `--resume` | off | Go: do not run again the test functions whose stored record (state directory, or `--out FILE`) is still current: same environment and collector, passed, every dependency unchanged and the same `.go` files in each package directory of its build. Incomplete records count: running them again gives the same verdict. Packages are still built and listed |
+| `--resume` | off | Go, Rust: do not run again the test functions whose stored record (state directory, or `--out FILE`) is still current: same environment and collector, passed, every dependency unchanged and the same source files in each compiled directory. Incomplete records count: running them again gives the same verdict. Packages/targets are still built and listed |
 | `--out FILE` | the state directory | write the records to a JSONL file instead (import elsewhere with `bgraph dynamic import`) |
-| `--build-args ARGS` | – | JVM: extra Maven/Gradle arguments; .NET: extra `dotnet restore/build/test` arguments (e.g. `-c Release`); space-separated |
+| `--build-args ARGS` | – | JVM: extra Maven/Gradle arguments; .NET: extra `dotnet restore/build/test` arguments (e.g. `-c Release`); Go: extra `go list`/`go test -c` flags; Rust: extra `cargo test --no-run` flags (e.g. `--features ...`); space-separated |
 | `--keep-logs` | off | JVM: keep the collector logs |
 | `--json` | off | print the summary as JSON |
 | `--quiet` | off | no per-unit progress |
@@ -273,13 +274,18 @@ Go (`--eco go`) builds one coverage-instrumented test binary per package and run
 from the package directory, with `GOCOVERDIR` set; `GOFLAGS` applies to the build (set build tags there: records made
 with `--build-args` are not used at selection time), see [dynamic layer §12.4](dynamic-layer.md#124-collector).
 
+Rust (`--eco rust`) builds one LLVM coverage-instrumented test binary (`-C instrument-coverage`) per narrowable Cargo
+target (`lib`, `bin`, `test`) into a temporary `--target-dir` and runs each test function alone with `LLVM_PROFILE_FILE`,
+merging profiles with `llvm-profdata` and exporting line coverage with `llvm-cov` (`rustup component add llvm-tools-preview`),
+see [dynamic layer §13.4](dynamic-layer.md#134-collector).
+
 The summary lists the commit, units, recorded, complete (and passed), incomplete, failed, the store, elapsed time, the native
 toolchain addons accepted (Node), the functions reused by `--resume` and the incomplete reasons. Exit code `0` even when some
 units failed or are incomplete.
 
 Interrupted (Ctrl+C, or a cancelled context through the library's `Index.Record`), the recording stores the records it made
-before exiting with code `1`: those of the ecosystems that finished and, for Go, of the test functions that finished (and
-their packages' function lists), not of the ones the interruption killed. `--resume` then runs only what is left.
+before exiting with code `1`: those of the ecosystems that finished and, for Go and Rust, of the test functions that finished
+(and their packages'/targets' function lists), not of the ones the interruption killed. `--resume` then runs only what is left.
 
 In GitHub Actions, the `qxbao/bgraph` action runs it with `mode: record` (the `records` input is the `--out` file; `args`
 go to `bgraph record`), and its other modes import a `records` file before running. See
@@ -290,13 +296,13 @@ cache, restore the newest records on pull requests.
 
 ```text
 bgraph dynamic import [--root DIR] FILE
-bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--json]
+bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--trust-native-env] [--json]
 ```
 
 - `import` merges a records file (from `record --out`) into the store, for example records made by CI on the main branch.
 - `status` reports, per ecosystem, the store, the number of records and recorded units, records of the current
   environment, records usable at `HEAD` (and why the others are not) and the incomplete reasons. Without `--eco` it
-  reports Python, Node, Ruby, PHP and Go when they have records or test units; with `--json`, an object for `--eco`, else an array.
+  reports Python, Node, Ruby, PHP, Go and Rust when they have records or test units; with `--json`, an object for `--eco`, else an array.
 
 ## `mcp`
 

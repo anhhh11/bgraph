@@ -14,6 +14,7 @@ what it may remove, when it refuses, what a record is, and what each collector o
 | Ruby | selected test files (precise ones too), per changed method | Ruby's `Coverage` in methods mode, preloaded through `RUBYOPT` in every Ruby process of one test file | implemented ([10](#10-ruby-per-method-narrowing)) |
 | PHP | test files inside a selected Composer / PHPUnit project, per changed file or changed function | Xdebug line coverage, a `file://` stream wrapper proxy and a function monitor, prepended through `PHP_INI_SCAN_DIR` in every PHP process of one test file | implemented ([11](#11-php-per-test-file-narrowing)) |
 | Go | top-level test functions inside a selected package, per changed function | Go coverage (`-cover`, atomic counters) of the repository's packages, one fresh process per test function, process starts counted | implemented ([12](#12-go-per-test-function-narrowing)) |
+| Rust | test functions inside a selected Cargo target (`lib`, `bin`, `test`), per changed function | LLVM source-based coverage (`-C instrument-coverage`, `llvm-profdata`, `llvm-cov`), one fresh process per test function | implemented ([13](#13-rust-per-test-function-narrowing)) |
 
 Section numbers are stable: code comments refer to them.
 
@@ -34,6 +35,7 @@ Section numbers are stable: code comments refer to them.
 - [10. Ruby: per-method narrowing](#10-ruby-per-method-narrowing)
 - [11. PHP: per-test-file narrowing](#11-php-per-test-file-narrowing)
 - [12. Go: per-test-function narrowing](#12-go-per-test-function-narrowing)
+- [13. Rust: per-test-function narrowing](#13-rust-per-test-function-narrowing)
 
 ## Goal and non-goal
 
@@ -44,20 +46,21 @@ net: a unit the static graph reaches through ordinary edges is never removed.
 Selected = S_precise ∪ { t ∈ S_widened \ S_precise : not (record(t) usable AND Dep(t) ∩ Changed = ∅) }
 ```
 
-(The JVM and .NET class layers, the Ruby method layer, the PHP test-file layer and the Go test-function layer are the
-exceptions: they narrow precise units, see [9.1](#91-what-is-narrowed), [10.1](#101-what-is-narrowed), [11.1](#111-what-is-narrowed)
-and [12.1](#121-what-is-narrowed).)
+(The JVM and .NET class layers, the Ruby method layer, the PHP test-file layer, the Go test-function layer and the Rust
+test-function layer are the exceptions: they narrow precise units, see [9.1](#91-what-is-narrowed),
+[10.1](#101-what-is-narrowed), [11.1](#111-what-is-narrowed), [12.1](#121-what-is-narrowed) and
+[13.1](#131-what-is-narrowed).)
 
 Enabling it:
 
 ```toml
 [dynamic_layer]
-ecosystems = ["python"]          # "python", "node", "jvm", "dotnet", "ruby", "php", "go"
+ecosystems = ["python"]          # "python", "node", "jvm", "dotnet", "ruby", "php", "go", "rust"
 ```
 
 `--dynamic` turns the layer on for every supported ecosystem for one run; `--dynamic=false` turns it off even when
 `bgraph.toml` enables it. Library callers use `Change.Dynamic` (`DynamicOn` / `DynamicOff` / default) and
-`Options.Python`, `Options.Node`, `Options.Ruby`, `Options.PHP`, `Options.Go`, `Options.TrustNativeEnv`. See [Configuration](configuration.md#dynamic_layer).
+`Options.Python`, `Options.Node`, `Options.Ruby`, `Options.PHP`, `Options.Go`, `Options.Cargo`, `Options.TrustNativeEnv`. See [Configuration](configuration.md#dynamic_layer).
 
 The layer has passed mutation and replay checks (see [7](#7-evaluation) and [Evaluation](evaluation.md#dynamic-layer))
 but not a release gate: enable it per ecosystem after evaluating it on your repository, for example with
@@ -1581,3 +1584,143 @@ On hcl, 45 removed functions of one commit had no verdict: that commit does not 
 the narrowed packages reports. Two prometheus/common parents could not be checked out on a case-insensitive file system.
 The layer narrows strongly where the guard accepts, but the guard accepts too few commits for the default-on gate
 (≥ 15 % fewer tests over all replayed commits); it stays off by default.
+
+## 13. Rust: per-test-function narrowing
+
+The static Rust unit is the Cargo target ([Rust](ecosystems/rust.md)). Inside a crate or workspace, changing one concrete
+function body selects the whole target and every downstream target that links it. The Rust dynamic layer (**off by default**,
+enabled via `[dynamic_layer] ecosystems = ["rust"]` or `--dynamic`) narrows selected `lib`, `bin` and integration `test`
+targets to the individual test functions whose LLVM source-based coverage (`-C instrument-coverage`) executed a changed
+function.
+
+**Compilation is never narrowed.** A narrowed target still runs `cargo test`: with `-- --exact <name>...` for the kept
+functions, or `--no-run` when none is kept, so type, borrow-checker and trait errors still fail wherever they would have.
+
+### 13.1 What is narrowed
+
+A sub-unit is a test function as `<test-binary> --list --format=terse` prints it (`<name>: test`), with ID
+`<unit ID>#<name>` (for example `crates/core::lib#math::tests::adds`, `crates/app::test:api#roundtrip`). Only Cargo
+targets of kind `lib`, `bin` and `test` are narrowed; `doc`, `bench` and `example` targets stay whole (doc-tests compile
+ephemeral crates from comments and benchmarks commonly use custom harnesses).
+
+A selected narrowable target with a usable test-list record (13.3) runs only its kept functions. A test function is removed
+if and only if:
+
+- its target is not previously failed or `always_run`, not a `[[rule]]` target, has no changed test-only `.rs` file in its
+  package, and was not reached through an edge the records cannot judge (below);
+- its package's Rust files do not appear to read the package's own `.rs` sources as data;
+- it has a usable function record (complete, passed, current environment and collector, every dependency's blob unchanged at
+  the base, the same `.rs` file sets in every compiled directory);
+- for every changed file, its record does not keep it (13.2, rule 4).
+
+The target stays in `tests` with `class_filter` and the kept names in `classes`; removed functions are listed in `narrowed`
+as `<unit ID>#<name>`. A `full` selection is never narrowed.
+
+A target is kept whole when:
+
+- a test-only `.rs` file (`RoleTest`, such as `tests/*.rs`) in its package changed;
+- the static selection reached it through any edge other than `"cargo target"`, `"links the library"` or `"dependency ..."`:
+  `include!`/`include_str!`/`include_bytes!`, `build.rs`, `"cargo builds the binaries for it"` (`CARGO_BIN_EXE_*`),
+  `automod::dir!`, unknown module trees, unowned package/test files, directory patterns or edges of other ecosystems;
+- any `.rs` file in its package references `syn`, `proc_macro` or `proc_macro2`, carries a `*.rs` glob or string literal
+  naming a `.rs` file of the package (excluding `#[path = "..."]`), combines filesystem APIs with `"."`, `"./"`, `"src"` or
+  `"src/"`, or fails to lex.
+
+### 13.2 Guards
+
+Per selection; any refusal keeps the static selection unchanged with a `dynamic_skipped` warning and a note on every
+narrowable Rust unit.
+
+1. The selection is not `full` and has no widening (`Cargo.toml`, `Cargo.lock`, `.cargo/config(.toml)`, `rust-toolchain(.toml)`,
+   unresolved `include!` outside the repository and global inputs all widen and refuse).
+2. Every changed file has status `M` with an unchanged regular-file mode, is not a symbolic link nor read through one, is
+   not a global input, not claimed by an ecosystem, and not named by `[[config]]`, `[[dynamic]]` or `[[rule]]`.
+3. Each changed file is one of:
+   - **Rust source**: a `.rs` file with `RoleSource` at base and head, not `build.rs` and not under `target/`, `vendor/` or
+     a hidden directory, passing the body guard (4);
+   - **Rust test file**: a `.rs` file with `RoleTest` at base and head; its package's targets stay whole;
+   - **documentation**: an unreferenced documentation or harmless file; a test whose record depends on it is kept.
+
+   Anything else refuses: fixtures, data files, C/assembly sources, manifests, lockfiles, additions, deletions and renames.
+4. **Body guard** (lexical Rust skeleton comparison at base and head; any lex or delimiter-balance error refuses). Refuses
+   `#![feature(...)]` and proc-macro definitions (`#[proc_macro*]`) anywhere in the file. Doc comments (`///`, `//!`, `/**`,
+   `/*!`, which desugar to `#[doc = "..."]` read by proc-macros) and all attributes remain in the skeleton so editing any of
+   them refuses. Only bodies of concrete, non-`const`, non-`extern`, non-generic `fn` items (no type/const generic parameters,
+   no `impl Trait` parameters or return types, no `where` clauses) at top level, inside plain `mod { ... }` blocks or inside
+   concrete `impl` blocks — carrying only safe built-in attributes (`allow`, `warn`, `deny`, `forbid`, `expect`, `must_use`,
+   `deprecated`, `cold`, `inline`, `doc`) and free of nested `const`, `static`, `impl`, `trait`, `mod`, `extern`,
+   `macro_rules!`, `include*!`, `env!`, `option_env!`, `compile_error!` or inner/outer attributes — may change. Edits inside
+   `#[cfg(test)]` modules, `trait` default methods, `const fn`, generics, macros, signatures or declarations change the
+   skeleton and refuse.
+
+   Per test function, for a changed Rust source file `c`, the function is kept when:
+   1. its binary compiled `c` without coverage data in `line_cov`;
+   2. a changed function's base span contains a line it executed;
+   3. a changed function's span contains no instrumentable line in its table;
+   4. **line shift**: some diff hunk alters the file's line count (or the diff is approximate) and the function executed a
+      line at or below the first moved line (`line!()`, `#[track_caller]`, panic locations).
+
+### 13.3 Records
+
+Collector ID `rust-llvm-cov-1`. Two record kinds, in `<state dir>/dynamic/rust.jsonl`:
+
+- **Target list** (`<pkgdir>::<kind>[:<name>]`): `classes` = the test names from `--list --format=terse`; `deps` = compiled
+  repository files, every tracked `.rs` file under the package directory, ancestor manifests/lockfiles/Cargo configs and
+  non-plain static edge targets. Usable only when every dependency is unchanged and no new `.rs` file was added under the
+  package directory at the base.
+- **Function** (`<unit>#<name>`): `deps` = compiled repository files (from Cargo JSON artifacts and `.d` dep-info files),
+  sibling `.rs` files in compiled directories (`dirs`), package data files and manifests/lockfiles/Cargo configs (files not
+  compiled into this target binary are also listed in `reads`); `line_cov` = executed and instrumentable-not-executed line
+  ranges per compiled `.rs` file.
+
+### 13.4 Collector
+
+`bgraph record --eco rust [--units GLOB] [--jobs N] [--timeout D] [--cargo EXE] [--resume]` builds one coverage-instrumented
+test binary per narrowable target into a temporary `--target-dir` (leaving the repository's `target/` untouched) with
+`-C instrument-coverage` merged into `CARGO_ENCODED_RUSTFLAGS`:
+
+```text
+cargo test --no-run --message-format=json-render-diagnostics --target-dir <tmp>/target -p <pkg> <target-flag>
+```
+
+lists tests via `<binary> --list --format=terse` (refusing custom harnesses and benchmark items), then runs each kept test
+function alone in an isolated process tree with `LLVM_PROFILE_FILE=<tmp>/bgraph-%p-%m.profraw`, `CARGO_MANIFEST_DIR`,
+`CARGO_PKG_NAME` and `<binary> --exact --test-threads=1 <name>`. Profiles are merged with `llvm-profdata merge -sparse` and
+exported with `llvm-cov export --format=text --summary-only=false`. Recording requires `llvm-profdata` and `llvm-cov`
+(`rustup component add llvm-tools-preview`); selection time with imported records needs only `cargo` and `rustc`.
+
+**Process spawns.** Because Rust's precompiled `libstd` is not instrumented with coverage counters, `RecordOf` inspects every
+executed line of every covered repository `.rs` file for process-spawning calls (`Command::new`, `Command::cargo_bin`,
+`CARGO_BIN_EXE_`, `duct::cmd`, `libc::exec*`/`fork`/`posix_spawn`/`system`). A test function that executes such a line gets
+an incomplete record and is always kept, while sibling test functions that do not execute it stay complete.
+
+A record is also **incomplete** when: the test timed out, was ignored (`#[ignore]`), did not run, exited without writing a
+`.profraw` file, failed `llvm-profdata` or `llvm-cov`, depended on an out-of-repo `path` crate, compiled an untracked file,
+covered an unmapped/uncompiled file, or failed the canary (target root missing from deps or zero executed lines recorded).
+
+### 13.5 Environment fingerprint
+
+`sha256` of: the collector ID (`rust-llvm-cov-1`); `cargo --version` and `rustc --version --verbose` (`host`, `release`,
+`commit-hash`, `LLVM version`; sysroot path is excluded so CI and developer checkouts share fingerprints) of the configured
+`cargo` (`[dynamic_layer] cargo`, `--cargo`, `Options.Cargo`, default `cargo` on PATH); build-affecting environment variables
+(`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_*`, `CARGO_PROFILE_*`, `CARGO_CFG_*`, `CARGO_UNSTABLE_*`,
+`CARGO_TARGET_*_{RUSTFLAGS,LINKER,RUNNER}`, `RUSTUP_TOOLCHAIN`, `RUSTC`, `RUSTC_*WRAPPER`, `CARGO_INCREMENTAL`, `CC`, `CXX`,
+`CFLAGS`, `CXXFLAGS`, `LDFLAGS`, `PKG_CONFIG*`, `TARGET`); and extra recording build arguments. `[runner_args]` /
+`[runner_env]` for `cargo` are mixed in via [5.1](#51-runner-arguments).
+
+### 13.6 Running a narrowed selection
+
+`bgraph command` emits one dedicated `cargo test` command per narrowed target:
+`cargo test -p <pkg> <target-flag> -- --exact <name1> <name2> ...`, or `cargo test -p <pkg> <target-flag> --no-run` when no
+test function is kept (compilation still runs). If the exact filter exceeds the command-line limit, the target runs whole with
+a note.
+
+### 13.7 Residual risks (accepted)
+
+- Process starts invoked exclusively inside third-party dependencies (without a visible process-spawn call on an executed
+  repository line) or tests talking to external daemons over sockets.
+- Runtime data reads through computed paths outside the package directory that neither the static graph nor `ReadsOwnSources`
+  sees.
+- Source positions obtained without executing a line below the shift (the line-shift rule checks executed lines).
+- Isolated per-function recording does not observe cross-test global state shared within a multi-test process run (as in
+  every dynamic layer).

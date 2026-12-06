@@ -129,3 +129,25 @@ func TestCLIVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIRustDynamicStatus(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	gitEnvFor(t)
+	root := t.TempDir()
+	git(t, root, "init", "-q", "-b", "main")
+	git(t, root, "config", "core.autocrlf", "false")
+	write(t, root, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+	write(t, root, "src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n")
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-q", "-m", "init")
+
+	var out, errb bytes.Buffer
+	if code := run([]string{"dynamic", "status", "--root", root, "--eco", "rust", "--cargo", "no-such-cargo-bgraph", "--json"}, &out, &errb); code != 0 {
+		t.Fatalf("dynamic status --eco rust: exit %d stderr=%s", code, errb.String())
+	}
+	if !strings.Contains(out.String(), `"eco": "rust"`) || !strings.Contains(out.String(), `"env_error"`) {
+		t.Fatalf("unexpected dynamic status JSON: %s", out.String())
+	}
+}

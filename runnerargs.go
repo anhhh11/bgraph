@@ -143,6 +143,7 @@ var neutralFlags = map[string][]string{
 	"gradle": {"-q", "--quiet", "--info", "--debug", "--console=", "--no-daemon", "--daemon", "--parallel", "--offline", "--stacktrace",
 		"-s", "--warning-mode=", "--max-workers="},
 	"dotnet": {"--nologo", "-v=", "--verbosity=", "--logger=", "-l=", "--no-restore", "--no-build", "--blame", "--results-directory="},
+	"cargo":  {"-q", "--quiet", "-v", "-vv", "--verbose", "--color=", "--jobs=", "-j=", "--offline", "--frozen", "--locked", "--no-fail-fast", "--timings", "--timings="},
 }
 
 // neutral reports whether argument a of runner run is a neutral flag, and whether it takes the next argument as its value.
@@ -231,6 +232,59 @@ func splitGoArgs(args []string) (build, test []string, why string) {
 			continue
 		}
 		return nil, nil, "go test argument " + a + " cannot be reproduced by the recording"
+	}
+	return build, test, ""
+}
+
+// Cargo flags passed to `cargo test --no-run` and libtest flags passed after `--`. A trailing "=" marks a flag that takes a value.
+var (
+	cargoBuildFlags = []string{"--features=", "-F=", "--all-features", "--no-default-features", "--release", "--profile=", "--target=", "--config="}
+	cargoTestFlags  = []string{"--nocapture", "--show-output", "--include-ignored"}
+)
+
+// splitCargoArgs splits relevant cargo test arguments into Cargo build arguments (before "--") and libtest arguments (after "--").
+// why is set when an argument is unsupported or filters test functions itself (--exact, --skip, --ignored, positional filters).
+func splitCargoArgs(args []string) (build, test []string, why string) {
+	match := func(set []string, a string) (bool, bool) {
+		name, _, hasValue := strings.Cut(a, "=")
+		for _, f := range set {
+			if strings.HasSuffix(f, "=") {
+				if name == strings.TrimSuffix(f, "=") {
+					return true, !hasValue
+				}
+			} else if a == f {
+				return true, false
+			}
+		}
+		return false, false
+	}
+	afterDash := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" && !afterDash {
+			afterDash = true
+			continue
+		}
+		if !afterDash {
+			if ok, next := match(cargoBuildFlags, a); ok {
+				build = append(build, a)
+				if next && i+1 < len(args) {
+					i++
+					build = append(build, args[i])
+				}
+				continue
+			}
+			return nil, nil, "cargo test argument " + a + " cannot be reproduced by the recording"
+		}
+		if ok, next := match(cargoTestFlags, a); ok {
+			test = append(test, a)
+			if next && i+1 < len(args) {
+				i++
+				test = append(test, args[i])
+			}
+			continue
+		}
+		return nil, nil, "cargo test binary argument " + a + " cannot be reproduced by the recording"
 	}
 	return build, test, ""
 }

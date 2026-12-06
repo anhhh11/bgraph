@@ -63,19 +63,21 @@ sys_path_only = true
 reason = "r"
 
 [dynamic_layer]
-ecosystems = ["python", "python", "node", "ruby", "php", "go"]
+ecosystems = ["python", "python", "node", "ruby", "php", "go", "rust"]
 python = ".venv/Scripts/python.exe"
 node = "tools/node.exe"
 ruby = "C:/Ruby34/bin/ruby.exe"
 php = "/usr/bin/php8.3"
 go = "tools/go/bin/go"
+cargo = "tools/cargo/bin/cargo"
 trust_native_env = true
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := f.Dynamic; len(d.Ecosystems) != 5 || d.Ecosystems[0] != "python" || d.Ecosystems[1] != "node" || d.Ecosystems[2] != "ruby" ||
+	if d := f.Dynamic; len(d.Ecosystems) != 6 || d.Ecosystems[0] != "python" || d.Ecosystems[1] != "node" || d.Ecosystems[2] != "ruby" ||
 		d.Ecosystems[3] != "php" || d.PHP != "/usr/bin/php8.3" || d.Ecosystems[4] != "go" || d.Go != "tools/go/bin/go" ||
+		d.Ecosystems[5] != "rust" || d.Cargo != "tools/cargo/bin/cargo" ||
 		d.Python != ".venv/Scripts/python.exe" || d.Node != "tools/node.exe" || d.Ruby != "C:/Ruby34/bin/ruby.exe" || !d.TrustNativeEnv ||
 		len(f.Dynamics) != 1 {
 		t.Fatalf("%+v", f)
@@ -85,13 +87,14 @@ trust_native_env = true
 		t.Fatalf("default: %v %+v", err, f.Dynamic)
 	}
 	for src, want := range map[string]string{
-		"[dynamic_layer]\necosystems = [\"rust\"]": "rust",
-		"[dynamic_layer]\nnode = \"node \"":        "node",
-		"[dynamic_layer]\nbogus = 1":               "bogus",
-		"[dynamic_layer]\nruby = \"ruby \"":        "ruby",
-		"[dynamic_layer]\nphp = \"php \"":          "php",
-		"[dynamic_layer]\ngo = \"go \"":            "dynamic_layer.go",
-		"[dynamic_layer]\npython = \" python\"":    "python",
+		"[dynamic_layer]\necosystems = [\"swift\"]": "swift",
+		"[dynamic_layer]\nnode = \"node \"":         "node",
+		"[dynamic_layer]\nbogus = 1":                "bogus",
+		"[dynamic_layer]\nruby = \"ruby \"":         "ruby",
+		"[dynamic_layer]\nphp = \"php \"":           "php",
+		"[dynamic_layer]\ngo = \"go \"":             "dynamic_layer.go",
+		"[dynamic_layer]\ncargo = \"cargo \"":       "dynamic_layer.cargo",
+		"[dynamic_layer]\npython = \" python\"":     "python",
 	} {
 		if _, err := Parse("x", []byte(src)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: %v", src, err)

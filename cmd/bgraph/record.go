@@ -25,15 +25,16 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	rubyExe := fs.String("ruby", "", "ruby executable (overrides bgraph.toml [dynamic_layer] ruby; default ruby on PATH)")
 	phpExe := fs.String("php", "", "php executable, with Xdebug 3 (overrides bgraph.toml [dynamic_layer] php; default php on PATH)")
 	goExe := fs.String("go", "", "go command (overrides bgraph.toml [dynamic_layer] go; default go on PATH)")
-	ecoName := fs.String("eco", "", "record only this ecosystem: python, node, jvm, dotnet, ruby, php or go (default: [dynamic_layer] ecosystems, else every one with test units)")
-	buildArgs := fs.String("build-args", "", "jvm: extra Maven/Gradle arguments of the recording build; dotnet: extra dotnet build/test arguments (e.g. -c Release); go: extra go list / go test -c build flags (records made with them are used only when GOFLAGS carries the same flags); space-separated")
+	cargoExe := fs.String("cargo", "", "cargo command (overrides bgraph.toml [dynamic_layer] cargo; default cargo on PATH)")
+	ecoName := fs.String("eco", "", "record only this ecosystem: python, node, jvm, dotnet, ruby, php, go or rust (default: [dynamic_layer] ecosystems, else every one with test units)")
+	buildArgs := fs.String("build-args", "", "jvm: extra Maven/Gradle arguments of the recording build; dotnet: extra dotnet build/test arguments (e.g. -c Release); go: extra go list / go test -c build flags; rust: extra cargo test --no-run build flags (e.g. --features ...); space-separated")
 	keepLogs := fs.Bool("keep-logs", false, "jvm: keep the collector logs (debugging)")
 	trust := fs.Bool("trust-native-env", false, "as bgraph.toml [dynamic_layer] trust_native_env = true")
 	units := fs.String("units", "", "only the test units (files) matching this glob")
 	jobs := fs.Int("jobs", 0, "units run in parallel (default: half the CPUs for Python, a quarter for Node; jvm and dotnet: parallel test JVMs or test hosts, default min(4, CPUs/2))")
 	timeout := fs.Duration("timeout", 10*time.Minute, "per-unit timeout (a unit that times out gets an incomplete record)")
 	allowDirty := fs.Bool("allow-dirty", false, "record a working tree that differs from HEAD")
-	resume := fs.Bool("resume", false, "go: do not run again the test functions whose stored record is still current (same environment, passed, dependencies unchanged); an interrupted recording stores what finished, so --resume continues it")
+	resume := fs.Bool("resume", false, "go, rust: do not run again the test functions whose stored record is still current (same environment, passed, dependencies unchanged); an interrupted recording stores what finished, so --resume continues it")
 	out := fs.String("out", "", "write the records to this JSONL file instead of the state directory (import elsewhere with `bgraph dynamic import`)")
 	quiet := fs.Bool("quiet", false, "no per-unit progress")
 	asJSON := fs.Bool("json", false, "print the summary in JSON")
@@ -50,7 +51,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	// Ctrl+C cancels the recording: the records of the units that finished are stored (Index.Record) before exiting.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, Cargo: *cargoExe, TrustNativeEnv: *trust})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
@@ -121,14 +122,14 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 // runDynamic implements `bgraph dynamic import FILE` and `bgraph dynamic status`.
 func runDynamic(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: bgraph dynamic import [--root DIR] FILE | bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--json]")
+		fmt.Fprintln(stderr, "usage: bgraph dynamic import [--root DIR] FILE | bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--trust-native-env] [--json]")
 		return 2
 	}
 	sub, rest := args[0], args[1:]
 	fs := flag.NewFlagSet("bgraph dynamic "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
-	var python, nodeExe, rubyExe, phpExe, goExe, ecoName *string
+	var python, nodeExe, rubyExe, phpExe, goExe, cargoExe, ecoName *string
 	var asJSON, trust *bool
 	switch sub {
 	case "import":
@@ -138,7 +139,8 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 		rubyExe = fs.String("ruby", "", "ruby executable (overrides bgraph.toml [dynamic_layer] ruby)")
 		phpExe = fs.String("php", "", "php executable (overrides bgraph.toml [dynamic_layer] php)")
 		goExe = fs.String("go", "", "go command (overrides bgraph.toml [dynamic_layer] go)")
-		ecoName = fs.String("eco", "", "only this ecosystem (python, node, jvm, dotnet, ruby, php or go); default: every one with records or test units; JSON: an object with --eco, else an array")
+		cargoExe = fs.String("cargo", "", "cargo command (overrides bgraph.toml [dynamic_layer] cargo)")
+		ecoName = fs.String("eco", "", "only this ecosystem (python, node, jvm, dotnet, ruby, php, go or rust); default: every one with records or test units; JSON: an object with --eco, else an array")
 		trust = fs.Bool("trust-native-env", false, "as bgraph.toml [dynamic_layer] trust_native_env = true")
 		asJSON = fs.Bool("json", false, "in JSON")
 	default:
@@ -157,7 +159,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 	}
 	opt := bgraph.Options{}
 	if python != nil {
-		opt.Python, opt.Node, opt.Ruby, opt.PHP, opt.Go, opt.TrustNativeEnv = *python, *nodeExe, *rubyExe, *phpExe, *goExe, *trust
+		opt.Python, opt.Node, opt.Ruby, opt.PHP, opt.Go, opt.Cargo, opt.TrustNativeEnv = *python, *nodeExe, *rubyExe, *phpExe, *goExe, *cargoExe, *trust
 	}
 	ctx := context.Background()
 	ix, err := bgraph.Open(ctx, *root, opt)
@@ -180,7 +182,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 	}
 	ecos := []string{*ecoName}
 	if *ecoName == "" {
-		ecos = []string{"python", "node", "ruby", "php", "go"}
+		ecos = []string{"python", "node", "ruby", "php", "go", "rust"}
 	}
 	var sts []bgraph.DynamicStatus
 	for _, e := range ecos {

@@ -207,7 +207,7 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 		plan.Notes = append(plan.Notes, notes...)
 	}
 	if len(cargoTests) > 0 {
-		cmds, notes := cargoCommands(cargoTests)
+		cmds, notes := cargoCommands(cargoTests, opt)
 		plan.Commands = append(plan.Commands, cmds...)
 		plan.Notes = append(plan.Notes, notes...)
 	}

@@ -15,7 +15,7 @@ as text.
 | Runners | `cargo test` |
 | Manifests/configs read | `Cargo.toml` (packages, workspaces, target tables, dependencies, `[patch]`, `[replace]`), `build.rs`; `.cargo/config(.toml)` is classified on change but not parsed |
 | Lockfiles (and level) | `Cargo.lock` v3/v4, level L1 by default (L2 behaves as L1); see [lockfiles](../lockfiles.md) |
-| Dynamic layer | none |
+| Dynamic layer | optional, off by default ([dynamic layer §13](../dynamic-layer.md#13-rust-per-test-function-narrowing)) |
 
 ## Supported layouts
 
@@ -169,6 +169,7 @@ $ bgraph command --base origin/main
 - A unit without a package name is addressed with `--manifest-path <pkgdir>/Cargo.toml` instead of `-p`.
 - A unit ID that cannot be parsed runs the whole package: `--all-targets` plus the `--doc` command.
 - Cargo commands are not split into batches.
+- When the optional [Rust dynamic layer](../dynamic-layer.md#13-rust-per-test-function-narrowing) (`[dynamic_layer] ecosystems = ["rust"]`, off by default) narrows a `lib`, `bin` or `test` target, `bgraph command` emits a dedicated command with `-- --exact <name>...` for the kept test functions, or `--no-run` when none is kept (so compilation still runs). If the filter exceeds the command-line limit, the target runs whole with a note.
 - Running a subset with `-p` can unify features differently from a full workspace run; `bgraph command` prints that note
   whenever the plan contains Cargo commands.
 
