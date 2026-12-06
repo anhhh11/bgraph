@@ -199,3 +199,189 @@ func TestStrayScalaOrGroovyWithoutBuildIsNotClaimed(t *testing.T) {
 		t.Fatalf("stray Scala/Groovy files without JVM build should produce empty JVM analysis, got %+v", a)
 	}
 }
+
+func TestSbtParenChainSlashPathSubprojectScopeAndProjectDir(t *testing.T) {
+	files := map[string]string{
+		"project/build.properties": "sbt.version=1.10.2\n",
+		"build.sbt": `
+lazy val core = (project in file("modules") / "core")
+lazy val api = (project.in(file("modules/api"))).dependsOn(core)
+`,
+		"modules/core/src/main/scala/Core.scala": "package com.acme.core\nclass Core\n",
+		"modules/api/build.sbt":                  "scalacOptions += \"-Wunused\"\n",
+		"modules/api/project/helper.txt":         "owned by subproject api, not meta-build\n",
+		"modules/api/src/main/scala/Api.scala":   "package com.acme.api\nclass Api\n",
+	}
+	a := analyze(t, files)
+	if len(a.Unresolved) != 0 {
+		t.Fatalf("unexpected Unresolved: %+v", a.Unresolved)
+	}
+
+	byID := map[string]model.TestUnit{}
+	for _, u := range a.Tests {
+		byID[u.ID] = u
+	}
+	if byID["sbt::core"].Project != "modules/core" {
+		t.Errorf("sbt::core dir = %q, want modules/core", byID["sbt::core"].Project)
+	}
+	if byID["sbt::api"].Project != "modules/api" {
+		t.Errorf("sbt::api dir = %q, want modules/api", byID["sbt::api"].Project)
+	}
+
+	hasEdge := func(from, to string, kind model.EdgeKind) bool {
+		return slices.ContainsFunc(a.Edges, func(e model.Edge) bool {
+			return e.From == from && e.To == to && e.Kind == kind
+		})
+	}
+	if !hasEdge(Node("sbt::api"), Node("sbt::core"), model.EdgeProjectRef) {
+		t.Errorf("missing (project.in(...)).dependsOn(core) edge in %+v", a.Edges)
+	}
+	if !hasEdge(Node("sbt::api"), "modules/api/project/helper.txt", model.EdgeImplicit) {
+		t.Errorf("subproject file modules/api/project/helper.txt must be owned by sbt::api")
+	}
+
+	// Subproject build.sbt: local setting is graph-only; ThisBuild / Global / inThisBuild widens to build scope.
+	e := New(nil)
+	baseT := tree.NewMapTree(files)
+
+	localHead := map[string]string{}
+	for k, v := range files {
+		localHead[k] = v
+	}
+	localHead["modules/api/build.sbt"] = "scalacOptions += \"-Xlint\"\n"
+	if ws, claimed := e.ClassifyChange("modules/api/build.sbt", baseT, tree.NewMapTree(localHead), a); !claimed || len(ws) != 0 {
+		t.Errorf("local subproject build.sbt edit should be graph-handled: claimed=%v ws=%+v", claimed, ws)
+	}
+
+	globalHead := map[string]string{}
+	for k, v := range files {
+		globalHead[k] = v
+	}
+	globalHead["modules/api/build.sbt"] = "ThisBuild / scalacOptions += \"-Xfatal-warnings\"\n"
+	if ws, claimed := e.ClassifyChange("modules/api/build.sbt", baseT, tree.NewMapTree(globalHead), a); !claimed || len(ws) != 1 {
+		t.Errorf("subproject build.sbt touching ThisBuild must widen: claimed=%v ws=%+v", claimed, ws)
+	}
+	// Removing a ThisBuild setting (present in base, removed in head) must also widen.
+	if ws, claimed := e.ClassifyChange("modules/api/build.sbt", tree.NewMapTree(globalHead), baseT, a); !claimed || len(ws) != 1 {
+		t.Errorf("removing ThisBuild from subproject build.sbt must widen: claimed=%v ws=%+v", claimed, ws)
+	}
+}
+
+func TestSbtHelperFactoryAndDynamicSlashFailClosedWithWholeRoot(t *testing.T) {
+	cases := map[string]string{
+		"helper_def_factory": `
+def mk(n: String) = (project in file(n))
+lazy val core = project
+lazy val api = mk("api").dependsOn(core)
+`,
+		"dynamic_slash_segment": `
+val sub = "api"
+lazy val core = project
+lazy val api = project in file("modules") / sub
+`,
+	}
+	for name, buildSbt := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := analyze(t, map[string]string{
+				"build.sbt":                   buildSbt,
+				"core/src/main/scala/C.scala": "package c\nclass C\n",
+				"api/src/main/scala/A.scala":  "package a\nclass A\n",
+			})
+			if len(a.Unresolved) == 0 || a.Unresolved[0].Class != model.UnresolvedDynamic {
+				t.Fatalf("expected UnresolvedDynamic for %s, got %+v", name, a.Unresolved)
+			}
+			hasWholeRoot := slices.ContainsFunc(a.Tests, func(u model.TestUnit) bool {
+				return u.Project == "." && u.Whole
+			})
+			if !hasWholeRoot {
+				t.Fatalf("expected Whole=true root sbt unit for %s, got %+v", name, a.Tests)
+			}
+		})
+	}
+}
+
+func TestMillTypedModuleDepsTestDepsCustomTraitsAndFailClosed(t *testing.T) {
+	a := analyze(t, map[string]string{
+		"build.mill": `
+import mill._, scalalib._
+
+trait CommonModule extends ScalaModule {
+  def moduleDeps: Seq[JavaModule] = Seq(shared)
+}
+
+object shared extends ScalaModule {}
+object core extends ScalaModule {}
+object testkit extends ScalaModule {}
+object util extends ScalaModule {
+  object test extends ScalaTests {}
+}
+
+object app extends CommonModule {
+  override def moduleDeps: Seq[JavaModule] = super.moduleDeps ++ Seq(core)
+  object test extends ScalaTests {
+    def moduleDeps = super.moduleDeps ++ Seq(testkit, util.test)
+  }
+}
+`,
+		"shared/src/S.scala":   "package s\nclass S\n",
+		"core/src/C.scala":     "package c\nclass C\n",
+		"testkit/src/TK.scala": "package tk\nclass TK\n",
+		"util/src/U.scala":     "package u\nclass U\n",
+		"app/src/A.scala":      "package a\nclass A\n",
+	})
+	if len(a.Unresolved) != 0 {
+		t.Fatalf("unexpected Unresolved on static Mill build: %+v", a.Unresolved)
+	}
+	for _, wantDep := range []string{"mill::shared", "mill::core", "mill::testkit", "mill::util"} {
+		ok := slices.ContainsFunc(a.Edges, func(e model.Edge) bool {
+			return e.From == Node("mill::app") && e.To == Node(wantDep) && e.Kind == model.EdgeProjectRef
+		})
+		if !ok {
+			t.Errorf("missing Mill edge mill::app -> %s in %+v", wantDep, a.Edges)
+		}
+	}
+
+	failClosedCases := map[string]string{
+		"non_literal_moduleDeps_ident": `
+import mill._, scalalib._
+val commonDeps = Seq(core)
+object core extends ScalaModule {}
+object app extends ScalaModule { def moduleDeps = commonDeps }
+`,
+		"non_literal_super_plus_ident": `
+import mill._, scalalib._
+object core extends ScalaModule {}
+object app extends ScalaModule { def moduleDeps = super.moduleDeps ++ extraDeps }
+`,
+		"scala3_braceless_object": `
+import mill._, scalalib._
+object core extends ScalaModule {}
+object app extends ScalaModule:
+  def moduleDeps = Seq(core)
+`,
+		"root_module": `
+import mill._, scalalib._
+object build extends RootModule with ScalaModule {}
+`,
+		"unrecognized_base_trait": `
+import mill._, scalalib._
+object core extends ScalaModule {}
+object app extends CustomExternalPluginTrait {}
+`,
+	}
+	for name, script := range failClosedCases {
+		t.Run(name, func(t *testing.T) {
+			oa := analyze(t, map[string]string{
+				"build.mill":       script,
+				"core/src/C.scala": "package c\nclass C\n",
+				"app/src/A.scala":  "package a\nclass A\n",
+			})
+			if len(oa.Unresolved) == 0 || oa.Unresolved[0].Class != model.UnresolvedDynamic {
+				t.Fatalf("expected UnresolvedDynamic for %s, got %+v", name, oa.Unresolved)
+			}
+			if len(oa.Tests) != 1 || oa.Tests[0].ID != "mill::" || !oa.Tests[0].Whole {
+				t.Fatalf("expected Whole=true mill:: fallback for %s, got %+v", name, oa.Tests)
+			}
+		})
+	}
+}

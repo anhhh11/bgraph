@@ -112,7 +112,7 @@ func LexScala(src []byte) (toks []Token, pathLits []string, ok bool) {
 			toks = append(toks, Token{Kind: TokIdent, Text: s[i+1 : j], Quoted: true, Line: startLine})
 			i = j + 1
 		case c == '"':
-			next, tok, okStr := lexScalaString(s, i, &line, false)
+			next, tok, okStr := lexScalaString(s, i, &line, false, false)
 			if !okStr {
 				return toks, pathLits, false
 			}
@@ -141,7 +141,7 @@ func LexScala(src []byte) (toks []Token, pathLits []string, ok bool) {
 				ident := s[i:j]
 				// Scala string interpolator: s"...", f"...", raw"...", custom"""..."""
 				if j < n && s[j] == '"' {
-					next, tok, okStr := lexScalaString(s, j, &line, true)
+					next, tok, okStr := lexScalaString(s, j, &line, true, ident == "raw")
 					if !okStr {
 						return toks, pathLits, false
 					}
@@ -185,11 +185,9 @@ func LexScala(src []byte) (toks []Token, pathLits []string, ok bool) {
 	return toks, dedupeKeepOrder(pathLits), true
 }
 
-func lexScalaString(s string, i int, line *int, interpolated bool) (next int, tok Token, ok bool) {
+func lexScalaString(s string, i int, line *int, interpolated, isRaw bool) (next int, tok Token, ok bool) {
 	n := len(s)
 	startLine := *line
-	// Check rawPrefix from immediately preceding identifier ("raw" before `"`).
-	isRaw := interpolated && i >= 3 && s[i-3:i] == "raw"
 	if i+2 < n && s[i+1] == '"' && s[i+2] == '"' {
 		i += 3
 		start := i
@@ -288,6 +286,21 @@ func skipScalaInterpBlock(s string, i int, line *int) (int, bool) {
 		case '\n':
 			*line++
 			i++
+		case '`':
+			j := i + 1
+			for j < n && s[j] != '`' && s[j] != '\n' {
+				j++
+			}
+			if j >= n || s[j] != '`' || j == i+1 {
+				return n, false
+			}
+			i = j + 1
+		case '\'':
+			if end, okChar := scanScalaCharLiteral(s, i); okChar {
+				i = end
+				continue
+			}
+			i++
 		case '/':
 			if i+1 < n && s[i+1] == '/' {
 				i += 2
@@ -322,13 +335,35 @@ func skipScalaInterpBlock(s string, i int, line *int) (int, bool) {
 			}
 			i++
 		case '"':
-			next, _, ok := lexScalaString(s, i, line, true)
+			next, _, ok := lexScalaString(s, i, line, false, false)
 			if !ok {
 				return n, false
 			}
 			i = next
 		default:
-			i++
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			if isIdentStart(r) {
+				j := i + sz
+				for j < n {
+					r2, sz2 := utf8.DecodeRuneInString(s[j:])
+					if !isIdentPart(r2) {
+						break
+					}
+					j += sz2
+				}
+				ident := s[i:j]
+				if j < n && s[j] == '"' {
+					next, _, ok := lexScalaString(s, j, line, true, ident == "raw")
+					if !ok {
+						return n, false
+					}
+					i = next
+					continue
+				}
+				i = j
+				continue
+			}
+			i += sz
 		}
 	}
 	return i, depth == 0

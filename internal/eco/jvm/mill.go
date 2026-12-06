@@ -167,11 +167,15 @@ func (m *millModel) parseMillBuild(mb *millBuild) {
 			}
 		}
 	}
-	parseMillObjects(mb, toks, 0, len(toks), "")
+	traits := scanMillTraits(mb, toks)
+	parseMillObjects(mb, traits, toks, 0, len(toks), "")
 	sort.Slice(mb.order, func(i, j int) bool { return mb.order[i].path < mb.order[j].path })
 	for _, mod := range mb.order {
+		if mod.unplaced {
+			mb.dynamic = append(mb.dynamic, "non-literal moduleDeps on "+mod.path)
+		}
 		for _, d := range mod.deps {
-			if mb.mods[d] == nil {
+			if mb.resolveDep(mod.path, d) == nil {
 				mod.unplaced = true
 				mb.dynamic = append(mb.dynamic, "unresolved Mill moduleDeps "+d)
 			}
@@ -180,7 +184,168 @@ func (m *millModel) parseMillBuild(mb *millBuild) {
 	mb.dynamic = slices.Compact(mb.dynamic)
 }
 
-func parseMillObjects(mb *millBuild, toks []jvmscan.Token, start, end int, prefix string) {
+type millTraitInfo struct {
+	parents      []string
+	isModule     bool
+	isTest       bool
+	deps         []string
+	unplaced     bool
+	hasSubObject bool
+}
+
+func scanMillTraits(mb *millBuild, toks []jvmscan.Token) map[string]*millTraitInfo {
+	traits := map[string]*millTraitInfo{}
+	depth := 0
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		if isSbtPunct(t, "{") {
+			depth++
+			continue
+		}
+		if isSbtPunct(t, "}") {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth != 0 || !isSbtIdent(t, "trait") || i+1 >= len(toks) || toks[i+1].Kind != jvmscan.TokIdent {
+			continue
+		}
+		name := toks[i+1].Text
+		braceOpen, headerEnd := scanMillHeaderEnd(toks, i+2, len(toks))
+		header := toks[i+2 : headerEnd]
+		if headerMentionsRootModule(header) {
+			mb.dynamic = append(mb.dynamic, "RootModule on trait "+name+" in "+mb.rootFile)
+		}
+		if braceOpen < 0 {
+			if headerHasColon(header) {
+				mb.dynamic = append(mb.dynamic, "braceless trait "+name+" in "+mb.rootFile)
+			} else if headerContainsExtends(header) {
+				traits[name] = &millTraitInfo{
+					parents:  headerBaseTraits(header),
+					isModule: headerMentionsModule(header),
+					isTest:   headerMentionsTests(header),
+				}
+			}
+			if headerEnd > i+1 {
+				i = headerEnd - 1
+			}
+			continue
+		}
+		braceClose := matchBrace(toks, braceOpen, len(toks))
+		if braceClose < 0 {
+			mb.dynamic = append(mb.dynamic, "unclosed trait "+name)
+			return traits
+		}
+		body := toks[braceOpen+1 : braceClose]
+		deps, unplaced := parseMillModuleDeps(body)
+		traits[name] = &millTraitInfo{
+			parents:      headerBaseTraits(header),
+			isModule:     headerMentionsModule(header),
+			isTest:       headerMentionsTests(header),
+			deps:         deps,
+			unplaced:     unplaced,
+			hasSubObject: traitBodyHasSubModule(body),
+		}
+		i = braceClose
+	}
+
+	// Propagate module/test kind and inherited moduleDeps across trait hierarchies.
+	for iter := 0; iter < len(traits)+1; iter++ {
+		changed := false
+		for _, tr := range traits {
+			for _, p := range tr.parents {
+				pt := traits[p]
+				if pt == nil {
+					continue
+				}
+				if pt.isModule && !tr.isModule {
+					tr.isModule = true
+					changed = true
+				}
+				if pt.isTest && !tr.isTest {
+					tr.isTest = true
+					changed = true
+				}
+				if pt.unplaced && !tr.unplaced {
+					tr.unplaced = true
+					changed = true
+				}
+				if pt.hasSubObject && !tr.hasSubObject {
+					tr.hasSubObject = true
+					changed = true
+				}
+				for _, d := range pt.deps {
+					if !slices.Contains(tr.deps, d) {
+						tr.deps = append(tr.deps, d)
+						changed = true
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return traits
+}
+
+func traitBodyHasSubModule(body []jvmscan.Token) bool {
+	depth := 0
+	for i := 0; i < len(body); i++ {
+		if isSbtPunct(body[i], "{") {
+			depth++
+			continue
+		}
+		if isSbtPunct(body[i], "}") {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth == 0 && isSbtIdent(body[i], "object") && i+1 < len(body) && body[i+1].Kind == jvmscan.TokIdent {
+			name := body[i+1].Text
+			if name != "test" && name != "it" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func scanMillHeaderEnd(toks []jvmscan.Token, from, end int) (braceOpen, headerEnd int) {
+	pDepth := 0
+	for j := from; j < end; j++ {
+		if isSbtPunct(toks[j], "(") || isSbtPunct(toks[j], "[") {
+			pDepth++
+		} else if isSbtPunct(toks[j], ")") || isSbtPunct(toks[j], "]") {
+			if pDepth > 0 {
+				pDepth--
+			}
+		} else if pDepth == 0 && isSbtPunct(toks[j], "{") {
+			return j, j
+		} else if pDepth == 0 && isMillMemberBoundary(toks[j]) {
+			return -1, j
+		}
+	}
+	return -1, end
+}
+
+func isMillMemberBoundary(t jvmscan.Token) bool {
+	if isSbtPunct(t, ";") || isSbtPunct(t, "@") {
+		return true
+	}
+	if t.Kind != jvmscan.TokIdent || t.Quoted {
+		return false
+	}
+	switch t.Text {
+	case "object", "trait", "class", "def", "val", "var", "lazy", "override", "private", "protected", "final", "type", "import":
+		return true
+	}
+	return false
+}
+
+func parseMillObjects(mb *millBuild, traits map[string]*millTraitInfo, toks []jvmscan.Token, start, end int, prefix string) {
 	depth := 0
 	for i := start; i < end; i++ {
 		t := toks[i]
@@ -198,61 +363,172 @@ func parseMillObjects(mb *millBuild, toks []jvmscan.Token, start, end int, prefi
 			continue
 		}
 		objName := toks[i+1].Text
-		// Find opening `{` of this object header.
-		braceOpen := -1
-		var header []jvmscan.Token
-		pDepth := 0
-		for j := i + 2; j < end; j++ {
-			if isSbtPunct(toks[j], "(") || isSbtPunct(toks[j], "[") {
-				pDepth++
-			} else if isSbtPunct(toks[j], ")") || isSbtPunct(toks[j], "]") {
-				if pDepth > 0 {
-					pDepth--
-				}
-			} else if pDepth == 0 && isSbtPunct(toks[j], "{") {
-				braceOpen = j
-				header = toks[i+2 : j]
-				break
-			} else if pDepth == 0 && (isSbtIdent(toks[j], "object") || isSbtIdent(toks[j], "trait") || isSbtIdent(toks[j], "class") || isSbtIdent(toks[j], "def")) {
-				break
-			}
+		braceOpen, headerEnd := scanMillHeaderEnd(toks, i+2, end)
+		header := toks[i+2 : headerEnd]
+		if headerMentionsRootModule(header) {
+			mb.dynamic = append(mb.dynamic, "RootModule on "+objName+" in "+mb.rootFile)
 		}
+		var body []jvmscan.Token
+		nextIdx := i + 1
 		if braceOpen < 0 {
-			continue
+			if headerEnd > nextIdx {
+				nextIdx = headerEnd - 1
+			}
+			if headerHasColon(header) {
+				mb.dynamic = append(mb.dynamic, "braceless object "+objName+" in "+mb.rootFile)
+				i = nextIdx
+				continue
+			}
+		} else {
+			braceClose := matchBrace(toks, braceOpen, end)
+			if braceClose < 0 {
+				mb.dynamic = append(mb.dynamic, "unclosed object "+objName)
+				return
+			}
+			body = toks[braceOpen+1 : braceClose]
+			nextIdx = braceClose
 		}
-		braceClose := matchBrace(toks, braceOpen, end)
-		if braceClose < 0 {
-			mb.dynamic = append(mb.dynamic, "unclosed object "+objName)
-			return
-		}
-		isTestObj := objName == "test" || objName == "it" || headerMentionsTests(header)
-		if isTestObj && prefix != "" {
-			if parent := mb.mods[prefix]; parent != nil {
+
+		tMod, tTest, tDeps, tUnplaced, tSubObj := classifyMillHeader(header, traits)
+		isTestObj := objName == "test" || objName == "it" || tTest
+		if isTestObj {
+			if prefix == "" {
+				mb.dynamic = append(mb.dynamic, "top-level test object "+objName+" in "+mb.rootFile)
+			} else if parent := mb.mods[prefix]; parent != nil {
 				parent.hasTests = true
+				bDeps, bUnplaced := parseMillModuleDeps(body)
+				parent.deps = append(parent.deps, tDeps...)
+				parent.deps = append(parent.deps, bDeps...)
+				if tUnplaced || bUnplaced {
+					parent.unplaced = true
+				}
+			} else {
+				mb.dynamic = append(mb.dynamic, "orphan test object "+prefix+"."+objName+" in "+mb.rootFile)
 			}
 		} else {
 			modPath := objName
 			if prefix != "" {
 				modPath = prefix + "." + objName
 			}
-			if headerMentionsModule(header) {
+			if tMod {
+				if tSubObj {
+					mb.dynamic = append(mb.dynamic, "trait with nested object on "+modPath+" in "+mb.rootFile)
+				}
 				modDir := path.Join(mb.dir, strings.ReplaceAll(modPath, ".", "/"))
-				mod := &millMod{path: modPath, dir: modDir}
-				deps, unplaced := parseMillModuleDeps(toks[braceOpen+1 : braceClose])
-				mod.deps = deps
-				mod.unplaced = unplaced
+				deps, unplaced := parseMillModuleDeps(body)
+				mod := &millMod{
+					path:     modPath,
+					dir:      modDir,
+					deps:     append(slices.Clone(tDeps), deps...),
+					unplaced: tUnplaced || unplaced,
+				}
 				mb.mods[modPath] = mod
 				mb.order = append(mb.order, mod)
+			} else if headerContainsExtends(header) {
+				mb.dynamic = append(mb.dynamic, "unrecognized base trait on object "+modPath+" in "+mb.rootFile)
 			}
-			parseMillObjects(mb, toks, braceOpen+1, braceClose, modPath)
+			if braceOpen >= 0 {
+				parseMillObjects(mb, traits, toks, braceOpen+1, nextIdx, modPath)
+			}
 		}
-		i = braceClose
+		i = nextIdx
 	}
+}
+
+func classifyMillHeader(header []jvmscan.Token, traits map[string]*millTraitInfo) (isMod, isTest bool, deps []string, unplaced, hasSubObj bool) {
+	isMod = headerMentionsModule(header)
+	isTest = headerMentionsTests(header)
+	for _, b := range headerBaseTraits(header) {
+		if tr := traits[b]; tr != nil {
+			if tr.isModule {
+				isMod = true
+			}
+			if tr.isTest {
+				isTest = true
+			}
+			if tr.unplaced {
+				unplaced = true
+			}
+			if tr.hasSubObject {
+				hasSubObj = true
+			}
+			deps = append(deps, tr.deps...)
+		}
+	}
+	return
+}
+
+func headerContainsExtends(header []jvmscan.Token) bool {
+	return slices.ContainsFunc(header, func(t jvmscan.Token) bool { return isSbtIdent(t, "extends") })
+}
+
+func headerHasColon(header []jvmscan.Token) bool {
+	pDepth := 0
+	for _, t := range header {
+		if isSbtPunct(t, "(") || isSbtPunct(t, "[") {
+			pDepth++
+		} else if isSbtPunct(t, ")") || isSbtPunct(t, "]") {
+			if pDepth > 0 {
+				pDepth--
+			}
+		} else if pDepth == 0 && isSbtPunct(t, ":") {
+			return true
+		}
+	}
+	return false
+}
+
+func headerMentionsRootModule(header []jvmscan.Token) bool {
+	for _, t := range header {
+		if t.Kind == jvmscan.TokIdent && strings.HasSuffix(t.Text, "RootModule") {
+			return true
+		}
+	}
+	return false
+}
+
+func headerBaseTraits(header []jvmscan.Token) []string {
+	var out []string
+	pDepth := 0
+	afterExt := false
+	for i := 0; i < len(header); i++ {
+		t := header[i]
+		if isSbtPunct(t, "(") || isSbtPunct(t, "[") {
+			pDepth++
+			continue
+		}
+		if isSbtPunct(t, ")") || isSbtPunct(t, "]") {
+			if pDepth > 0 {
+				pDepth--
+			}
+			continue
+		}
+		if pDepth != 0 {
+			continue
+		}
+		if isSbtIdent(t, "extends") {
+			afterExt = true
+			continue
+		}
+		if !afterExt || isSbtIdent(t, "with") || isSbtPunct(t, ",") {
+			continue
+		}
+		if t.Kind == jvmscan.TokIdent {
+			last := t.Text
+			for i+2 < len(header) && isSbtPunct(header[i+1], ".") && header[i+2].Kind == jvmscan.TokIdent {
+				i += 2
+				last = header[i].Text
+			}
+			out = append(out, last)
+		}
+	}
+	return out
 }
 
 func headerMentionsModule(header []jvmscan.Token) bool {
 	for _, t := range header {
-		if t.Kind == jvmscan.TokIdent && (strings.HasSuffix(t.Text, "Module") || t.Text == "Module") && !strings.Contains(t.Text, "Test") {
+		if t.Kind == jvmscan.TokIdent && (strings.HasSuffix(t.Text, "Module") || t.Text == "Module") &&
+			!strings.Contains(t.Text, "Test") && !strings.HasSuffix(t.Text, "RootModule") {
 			return true
 		}
 	}
@@ -266,6 +542,10 @@ func headerMentionsTests(header []jvmscan.Token) bool {
 		}
 	}
 	return false
+}
+
+func isMillModuleDepsName(t jvmscan.Token) bool {
+	return isSbtIdent(t, "moduleDeps") || isSbtIdent(t, "compileModuleDeps") || isSbtIdent(t, "runModuleDeps")
 }
 
 func parseMillModuleDeps(body []jvmscan.Token) (deps []string, unplaced bool) {
@@ -282,20 +562,46 @@ func parseMillModuleDeps(body []jvmscan.Token) (deps []string, unplaced bool) {
 			}
 			continue
 		}
-		if depth != 0 || !isSbtIdent(t, "moduleDeps") {
+		if depth != 0 || !isMillModuleDepsName(t) {
 			continue
 		}
-		// Scan `def moduleDeps = Seq(core, common.util)` (or `super.moduleDeps ++ Seq(...)`)
+		if i > 0 && isSbtPunct(body[i-1], ".") {
+			continue
+		}
+		// Scan `def moduleDeps [: Seq[JavaModule]] = Seq(core, common.util)` (or `super.moduleDeps ++ Seq(...)`).
 		j := i + 1
-		if j < len(body) && isSbtPunct(body[j], "=") {
+		if j+1 < len(body) && isSbtPunct(body[j], "(") && isSbtPunct(body[j+1], ")") {
+			j += 2
+		}
+		if j < len(body) && isSbtPunct(body[j], ":") {
 			j++
-		} else {
+			tDepth := 0
+			for j < len(body) {
+				if isSbtPunct(body[j], "[") || isSbtPunct(body[j], "(") {
+					tDepth++
+				} else if isSbtPunct(body[j], "]") || isSbtPunct(body[j], ")") {
+					if tDepth > 0 {
+						tDepth--
+					}
+				} else if tDepth == 0 && (isSbtPunct(body[j], "=") || isMillMemberBoundary(body[j])) {
+					break
+				}
+				j++
+			}
+		}
+		if j >= len(body) || !isSbtPunct(body[j], "=") {
+			if i > 0 && (isSbtIdent(body[i-1], "def") || isSbtIdent(body[i-1], "val")) {
+				unplaced = true
+			}
 			continue
 		}
+		j++ // consume `=`
+		sawExpr := false
 		for j < len(body) {
-			if isSbtIdent(body[j], "def") || isSbtIdent(body[j], "val") || isSbtIdent(body[j], "object") {
+			if isMillMemberBoundary(body[j]) {
 				break
 			}
+			// `Seq(...)` / `List(...)` / `Vector(...)`
 			if (isSbtIdent(body[j], "Seq") || isSbtIdent(body[j], "List") || isSbtIdent(body[j], "Vector")) &&
 				j+1 < len(body) && isSbtPunct(body[j+1], "(") {
 				endP := matchParen(body, j+1)
@@ -307,18 +613,106 @@ func parseMillModuleDeps(body []jvmscan.Token) (deps []string, unplaced bool) {
 				if !okItems {
 					unplaced = true
 				}
+				sawExpr = true
 				j = endP + 1
 				continue
 			}
-			if isSbtIdent(body[j], "super") || isSbtPunct(body[j], ".") || isSbtIdent(body[j], "moduleDeps") ||
-				(body[j].Kind == jvmscan.TokPunct && body[j].Text == "+") {
+			// `Seq.empty[...]` / `List.empty` / `Vector.empty` / `Nil`
+			if isSbtIdent(body[j], "Nil") {
+				sawExpr = true
 				j++
 				continue
 			}
-			break
+			if (isSbtIdent(body[j], "Seq") || isSbtIdent(body[j], "List") || isSbtIdent(body[j], "Vector")) &&
+				j+2 < len(body) && isSbtPunct(body[j+1], ".") && isSbtIdent(body[j+2], "empty") {
+				j += 3
+				if j < len(body) && isSbtPunct(body[j], "[") {
+					bDepth := 1
+					j++
+					for j < len(body) && bDepth > 0 {
+						if isSbtPunct(body[j], "[") {
+							bDepth++
+						} else if isSbtPunct(body[j], "]") {
+							bDepth--
+						}
+						j++
+					}
+				}
+				sawExpr = true
+				continue
+			}
+			// `super.moduleDeps` (or `super[Trait].moduleDeps`)
+			if isSbtIdent(body[j], "super") {
+				k := j + 1
+				if k < len(body) && isSbtPunct(body[k], "[") {
+					bDepth := 1
+					k++
+					for k < len(body) && bDepth > 0 {
+						if isSbtPunct(body[k], "[") {
+							bDepth++
+						} else if isSbtPunct(body[k], "]") {
+							bDepth--
+						}
+						k++
+					}
+				}
+				if k+1 < len(body) && isSbtPunct(body[k], ".") && isMillModuleDepsName(body[k+1]) {
+					sawExpr = true
+					j = k + 2
+					continue
+				}
+			}
+			// `++` sequence concatenation
+			if j+1 < len(body) && isSbtPunct(body[j], "+") && isSbtPunct(body[j+1], "+") {
+				j += 2
+				continue
+			}
+			// Any other RHS token (variable ref, block, method call, conditional) cannot be resolved statically -> fail closed!
+			unplaced = true
+			if isSbtPunct(body[j], "{") {
+				endB := matchBrace(body, j, len(body))
+				if endB < 0 {
+					return deps, true
+				}
+				j = endB + 1
+				continue
+			}
+			if isSbtPunct(body[j], "(") {
+				endP := matchParen(body, j)
+				if endP < 0 {
+					return deps, true
+				}
+				j = endP + 1
+				continue
+			}
+			j++
 		}
+		if !sawExpr {
+			unplaced = true
+		}
+		i = j - 1
 	}
 	return deps, unplaced
+}
+
+func (mb *millBuild) resolveDep(fromModPath, raw string) *millMod {
+	candidates := []string{raw}
+	if dot := strings.LastIndexByte(fromModPath, '.'); dot > 0 {
+		candidates = append(candidates, fromModPath[:dot]+"."+raw)
+	}
+	for _, c := range candidates {
+		if mod := mb.mods[c]; mod != nil {
+			return mod
+		}
+		for _, suf := range []string{".test", ".it"} {
+			if trimmed, ok := strings.CutSuffix(c, suf); ok {
+				if mod := mb.mods[trimmed]; mod != nil {
+					return mod
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func parseDottedRefList(inner []jvmscan.Token) ([]string, bool) {
@@ -416,7 +810,7 @@ func (m *millModel) analyze(b *builder) []*unit {
 				u := byMod[mod]
 				allDeps := mod.unplaced
 				for _, d := range mod.deps {
-					target := mb.mods[d]
+					target := mb.resolveDep(mod.path, d)
 					if target == nil {
 						allDeps = true
 						continue

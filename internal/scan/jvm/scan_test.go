@@ -228,3 +228,45 @@ func TestGroovyCommentInsertionInvariance(t *testing.T) {
 		}
 	}
 }
+
+func TestScalaInterpCustomRawAndDotTypeEdgeCases(t *testing.T) {
+	src := `package com.acme.edge
+
+val customRaw = myraw"escaped \" quote inside custom interpolator"
+val nestedPlainDollar = s"${fmt("open ${ literal")}"
+val charBrace = s"${str.indexOf('}')}"
+val backtickBrace = s"${` + "`a}b`" + `}"
+val singletonRef: Companion.type = Companion
+
+object Companion {
+  val ok = "../shared/fixture.json"
+}
+`
+	res := ScanScala([]byte(src))
+	if res.Uncertain {
+		t.Fatalf("unexpected Uncertain: %s", res.UncertainReason)
+	}
+	wantTypes := []string{"com.acme.edge.Companion"}
+	if !slices.Equal(res.JVM.Types, wantTypes) {
+		t.Errorf("Types = %v, want %v", res.JVM.Types, wantTypes)
+	}
+	if !slices.Equal(res.JVM.Strings, []string{"../shared/fixture.json"}) {
+		t.Errorf("Strings = %v, want [../shared/fixture.json]", res.JVM.Strings)
+	}
+}
+
+func TestGroovyDotClassLiteralDoesNotEmitType(t *testing.T) {
+	src := `package com.acme.groovy
+def clazz = String.class
+def iface = Runnable.interface
+class RealHandler {}
+`
+	res := ScanGroovy([]byte(src))
+	if res.Uncertain {
+		t.Fatalf("unexpected Uncertain: %s", res.UncertainReason)
+	}
+	wantTypes := []string{"com.acme.groovy.RealHandler"}
+	if !slices.Equal(res.JVM.Types, wantTypes) {
+		t.Errorf("Types = %v, want %v", res.JVM.Types, wantTypes)
+	}
+}

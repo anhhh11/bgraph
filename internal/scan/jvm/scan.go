@@ -163,10 +163,14 @@ func ScanScala(src []byte) model.ScanResult {
 			if parenDepth > 0 || depth != curPkgDepth() {
 				continue
 			}
-			// Ignore `case class` / `case object` duplicate only? `case` precedes `class`/`object`, so matching on
-			// `class`/`object` itself hits both plain and `case` once. Skip `object` when preceded by `package` (handled above).
-			if i > 0 && rawToks[i-1].Kind == TokIdent && rawToks[i-1].Text == "package" {
-				continue
+			if p := prevNonNL(rawToks, i); p >= 0 {
+				// Ignore singleton types (`Foo.type`) and `package object` (handled in `case "package":`).
+				if rawToks[p].Kind == TokPunct && rawToks[p].Text == "." {
+					continue
+				}
+				if rawToks[p].Kind == TokIdent && !rawToks[p].Quoted && rawToks[p].Text == "package" {
+					continue
+				}
 			}
 			j := skipNL(rawToks, i+1)
 			if j < len(rawToks) && rawToks[j].Kind == TokIdent {
@@ -459,6 +463,9 @@ func ScanGroovy(src []byte) model.ScanResult {
 			if depth != 0 || parenDepth != 0 {
 				continue
 			}
+			if p := prevNonNL(rawToks, i); p >= 0 && rawToks[p].Kind == TokPunct && rawToks[p].Text == "." {
+				continue // Ignore `Foo.class` class literals in Groovy scripts.
+			}
 			j := skipNL(rawToks, i+1)
 			if j >= len(rawToks) || rawToks[j].Kind != TokIdent {
 				continue
@@ -503,6 +510,15 @@ func skipNL(toks []Token, i int) int {
 		i++
 	}
 	return i
+}
+
+func prevNonNL(toks []Token, i int) int {
+	for j := i - 1; j >= 0; j-- {
+		if toks[j].Kind != TokNL {
+			return j
+		}
+	}
+	return -1
 }
 
 func joinDotted(a, b string) string {

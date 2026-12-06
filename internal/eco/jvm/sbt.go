@@ -289,26 +289,35 @@ func (m *sbtModel) parseBuild(sb *sbtBuild) {
 		}
 	}
 
+	ensureRoot := func() {
+		if byDir[sb.dir] != nil {
+			return
+		}
+		rootProj := &sbtProj{
+			id:         ":",
+			valName:    "root",
+			dir:        sb.dir,
+			script:     path.Join(sb.dir, "build.sbt"),
+			dependsOn:  topDeps,
+			aggregates: topAggs,
+			unplaced:   topUnplaced,
+		}
+		if !m.t.Has(rootProj.script) {
+			rootProj.script = ""
+		}
+		sb.projects[":"] = rootProj
+		byDir[sb.dir] = rootProj
+		sb.order = append([]*sbtProj{rootProj}, sb.order...)
+	}
+
 	// Ensure a root project exists when no subprojects were declared, when top-level dependsOn/aggregate was used,
-	// or when the root directory has its own src/ sources.
+	// when a subproject references LocalRootProject, when the build is opaque/dynamic, or when the root directory has src/.
+	refsRoot := slices.ContainsFunc(sb.order, func(p *sbtProj) bool {
+		return slices.Contains(p.dependsOn, "root:") || slices.Contains(p.aggregates, "root:")
+	})
 	if byDir[sb.dir] == nil {
-		hasRootSrc := m.dirHasSrc(sb.dir)
-		if len(sb.order) == 0 || len(topDeps) > 0 || len(topAggs) > 0 || topUnplaced || hasRootSrc {
-			rootProj := &sbtProj{
-				id:         ":",
-				valName:    "root",
-				dir:        sb.dir,
-				script:     path.Join(sb.dir, "build.sbt"),
-				dependsOn:  topDeps,
-				aggregates: topAggs,
-				unplaced:   topUnplaced,
-			}
-			if !m.t.Has(rootProj.script) {
-				rootProj.script = ""
-			}
-			sb.projects[":"] = rootProj
-			byDir[sb.dir] = rootProj
-			sb.order = append([]*sbtProj{rootProj}, sb.order...)
+		if len(sb.order) == 0 || len(topDeps) > 0 || len(topAggs) > 0 || topUnplaced || refsRoot || len(sb.dynamic) > 0 || m.dirHasSrc(sb.dir) {
+			ensureRoot()
 		}
 	} else if rp := byDir[sb.dir]; rp != nil {
 		rp.dependsOn = append(rp.dependsOn, topDeps...)
@@ -318,13 +327,6 @@ func (m *sbtModel) parseBuild(sb *sbtBuild) {
 			rp.script = path.Join(sb.dir, "build.sbt")
 		}
 	}
-
-	sort.Slice(sb.order, func(i, j int) bool {
-		if sb.order[i].dir != sb.order[j].dir {
-			return sb.order[i].dir < sb.order[j].dir
-		}
-		return sb.order[i].id < sb.order[j].id
-	})
 
 	// Validate dependsOn and aggregate targets once so sb.dynamic is immutable during analyze().
 	for _, pr := range sb.order {
@@ -340,6 +342,16 @@ func (m *sbtModel) parseBuild(sb *sbtBuild) {
 			}
 		}
 	}
+	if len(sb.dynamic) > 0 {
+		ensureRoot()
+	}
+
+	sort.Slice(sb.order, func(i, j int) bool {
+		if sb.order[i].dir != sb.order[j].dir {
+			return sb.order[i].dir < sb.order[j].dir
+		}
+		return sb.order[i].id < sb.order[j].id
+	})
 	sb.dynamic = slices.Compact(sb.dynamic)
 }
 
@@ -425,10 +437,14 @@ func parseSbtTokens(sb *sbtBuild, file string, rawToks []jvmscan.Token, topDeps,
 			}
 			valName := toks[i+1].Text
 			j := i + 2
+			hasProjectType := false
 			// Optional `: Project` type ascription before `=`
 			if j < len(toks) && isSbtPunct(toks[j], ":") {
 				j++
 				for j < len(toks) && !isSbtPunct(toks[j], "=") {
+					if isSbtIdent(toks[j], "Project") {
+						hasProjectType = true
+					}
 					j++
 				}
 			}
@@ -449,12 +465,23 @@ func parseSbtTokens(sb *sbtBuild, file string, rawToks []jvmscan.Token, topDeps,
 				sb.order = append(sb.order, pr)
 				i = rhsEnd - 1
 				continue
+			} else if hasProjectType || rhsLooksLikeProjectExpr(rhs) {
+				sb.dynamic = append(sb.dynamic, "opaque project definition on val "+valName+" ("+file+")")
+				sb.dynamicSrc = file
+				i = rhsEnd - 1
+				continue
 			}
 		}
 
-		// Detect `Project(...)` constructed outside a top-level val (e.g. inside a def or collection map).
+		// Detect `Project(...)` or `project in ...` / `project.in(...)` constructed outside a top-level val
+		// (e.g. inside a helper `def` or `.map(...)` factory).
 		if !t.Quoted && t.Text == "Project" && i+1 < len(toks) && isSbtPunct(toks[i+1], "(") {
 			sb.dynamic = append(sb.dynamic, "dynamic Project(...) call in "+file)
+			sb.dynamicSrc = file
+			continue
+		}
+		if isSbtProjectMacroRef(toks, i) {
+			sb.dynamic = append(sb.dynamic, "dynamic project factory in "+file)
 			sb.dynamicSrc = file
 			continue
 		}
@@ -483,12 +510,47 @@ func parseSbtTokens(sb *sbtBuild, file string, rawToks []jvmscan.Token, topDeps,
 	}
 }
 
+func isSbtProjectMacroRef(toks []jvmscan.Token, i int) bool {
+	if !isSbtIdent(toks[i], "project") {
+		return false
+	}
+	if i > 0 && (isSbtPunct(toks[i-1], ".") || isSbtIdent(toks[i-1], "import")) {
+		return false
+	}
+	if i+1 < len(toks) && isSbtIdent(toks[i+1], "in") {
+		return true
+	}
+	if i+2 < len(toks) && isSbtPunct(toks[i+1], ".") && toks[i+2].Kind == jvmscan.TokIdent && !toks[i+2].Quoted {
+		switch toks[i+2].Text {
+		case "in", "withId", "dependsOn", "aggregate", "enablePlugins", "disablePlugins", "configs", "settings":
+			return true
+		}
+	}
+	return false
+}
+
+func rhsLooksLikeProjectExpr(rhs []jvmscan.Token) bool {
+	for i := 0; i < len(rhs); i++ {
+		if isSbtProjectMacroRef(rhs, i) {
+			return true
+		}
+		if isSbtPunct(rhs[i], ".") && i+2 < len(rhs) && rhs[i+1].Kind == jvmscan.TokIdent && !rhs[i+1].Quoted && isSbtPunct(rhs[i+2], "(") {
+			switch rhs[i+1].Text {
+			case "dependsOn", "aggregate", "enablePlugins", "disablePlugins", "withId":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func parseSubprojectSbtTokens(sb *sbtBuild, pr *sbtProj, file string, rawToks []jvmscan.Token) {
 	toks := compactSbtTokens(rawToks)
 	for i := 0; i < len(toks); i++ {
 		t := toks[i]
 		if isSbtIdent(t, "crossProject") || isSbtIdent(t, "projectMatrix") ||
-			(isSbtIdent(t, "Project") && i+1 < len(toks) && isSbtPunct(toks[i+1], "(")) {
+			(isSbtIdent(t, "Project") && i+1 < len(toks) && isSbtPunct(toks[i+1], "(")) ||
+			isSbtProjectMacroRef(toks, i) {
 			sb.dynamic = append(sb.dynamic, "subproject script "+file+" declares projects")
 			sb.dynamicSrc = file
 		}
@@ -541,7 +603,8 @@ func scanSbtRHS(toks []jvmscan.Token, start int) int {
 			if i+2 < len(toks) && isSbtPunct(toks[i+1], ":") && isSbtPunct(toks[i+2], "=") {
 				return i
 			}
-			if i+1 < len(toks) && isSbtPunct(toks[i+1], "/") && !(i > start && isSbtPunct(toks[i-1], ".")) {
+			if i+1 < len(toks) && isSbtPunct(toks[i+1], "/") &&
+				!(i > start && (isSbtPunct(toks[i-1], ".") || isSbtPunct(toks[i-1], "/") || isSbtIdent(toks[i-1], "in"))) {
 				return i
 			}
 		}
@@ -553,54 +616,40 @@ func parseSbtProjectRHS(buildDir, valName string, rhs []jvmscan.Token) (pr *sbtP
 	if len(rhs) == 0 {
 		return nil, false, ""
 	}
-	// Strip outer parentheses around `(project in file("..."))`
+	// Unwrap outer parentheses around `(project in file("..."))` or `(project.in(file("..."))).dependsOn(...)`.
 	core := rhs
 	id := valName
 	relDir := valName
 	foundHead := false
+	hadOuterParen := false
+	for len(core) > 0 && isSbtPunct(core[0], "(") {
+		endParen := matchParen(core, 0)
+		if endParen <= 0 {
+			break
+		}
+		hadOuterParen = true
+		core = append(slices.Clone(core[1:endParen]), core[endParen+1:]...)
+	}
+	if len(core) == 0 {
+		return nil, false, ""
+	}
 
 	if isSbtIdent(core[0], "crossProject") || isSbtIdent(core[0], "projectMatrix") {
 		return nil, false, core[0].Text + " on val " + valName
 	}
 
-	// Head form 1: `(project in file("dir"))` or `(project)`
-	if isSbtPunct(core[0], "(") {
-		endParen := matchParen(core, 0)
-		if endParen > 0 {
-			inner := core[1:endParen]
-			if len(inner) > 0 && isSbtIdent(inner[0], "project") {
-				foundHead = true
-				if len(inner) > 1 {
-					if isSbtIdent(inner[1], "in") {
-						d, okD := parseSbtFileExpr(inner[2:])
-						if !okD {
-							return nil, false, "non-literal directory in (project in ...) for " + valName
-						}
-						relDir = d
-					} else if isSbtPunct(inner[1], ".") {
-						// `(project.in(file("dir")))` inside parens: keep inner chain tokens too
-						core = append(slices.Clone(inner), core[endParen+1:]...)
-					} else {
-						return nil, false, "unsupported project expression for " + valName
-					}
-				}
-				if foundHead && len(core) > endParen {
-					core = core[endParen+1:]
-				}
-			}
-		}
-	}
-
-	// Head form 2: `project` / `project.in(file("..."))` / `project in file("...")`
-	if !foundHead && isSbtIdent(core[0], "project") {
-		// Make sure it is not `project.foo` where `project` is a normal variable unless followed by end, `.`, or `in`.
+	// Head form 1: `project` / `project.in(file("..."))` / `project in file("...")` (also after outer-paren unwrapping)
+	if isSbtIdent(core[0], "project") {
+		// Make sure it is not `project + x` unless valid sbt modifier syntax follows.
 		if len(core) == 1 || isSbtPunct(core[1], ".") || isSbtIdent(core[1], "in") {
 			foundHead = true
 			core = core[1:]
+		} else if hadOuterParen {
+			return nil, false, "unsupported project expression for " + valName
 		}
 	}
 
-	// Head form 3: `Project("id", file("dir"))` or `Project(id = "id", base = file("dir"))`
+	// Head form 2: `Project("id", file("dir"))` or `Project(id = "id", base = file("dir"))`
 	if !foundHead && isSbtIdent(core[0], "Project") && len(core) > 1 && isSbtPunct(core[1], "(") {
 		endParen := matchParen(core, 1)
 		if endParen < 0 {
@@ -759,28 +808,72 @@ func parseSbtFileExpr(toks []jvmscan.Token) (string, bool) {
 }
 
 func consumeSbtFileExpr(toks []jvmscan.Token, i int) (string, int, bool) {
-	if i < len(toks) && isSbtIdent(toks[i], "new") {
-		i++
+	var dir string
+	var next int
+	if i < len(toks) && isSbtPunct(toks[i], "(") {
+		endOuter := matchParen(toks, i)
+		if endOuter < 0 {
+			return "", len(toks), false
+		}
+		d, ok := parseSbtFileExpr(toks[i+1 : endOuter])
+		if !ok {
+			return "", endOuter + 1, false
+		}
+		dir = d
+		next = endOuter + 1
+	} else {
+		if i < len(toks) && isSbtIdent(toks[i], "new") {
+			i++
+		}
+		// Allow `java.io.File("...")` or `file("...")` or `File("...")`
+		for i+2 < len(toks) && toks[i].Kind == jvmscan.TokIdent && isSbtPunct(toks[i+1], ".") {
+			i += 2
+		}
+		if i+1 >= len(toks) || toks[i].Kind != jvmscan.TokIdent || !isSbtPunct(toks[i+1], "(") {
+			return "", i, false
+		}
+		if toks[i].Text != "file" && toks[i].Text != "File" {
+			return "", i, false
+		}
+		endP := matchParen(toks, i+1)
+		if endP < 0 {
+			return "", i, false
+		}
+		inner := toks[i+2 : endP]
+		if len(inner) != 1 || inner[0].Kind != jvmscan.TokStr || inner[0].Dyn {
+			return "", endP + 1, false
+		}
+		dir = inner[0].Text
+		next = endP + 1
 	}
-	// Allow `java.io.File("...")` or `file("...")` or `File("...")`
-	for i+2 < len(toks) && toks[i].Kind == jvmscan.TokIdent && isSbtPunct(toks[i+1], ".") {
-		i += 2
+
+	// Support sbt RichFile `/` path chaining: `file("modules") / "api" / "v1"`.
+	for next < len(toks) && isSbtPunct(toks[next], "/") {
+		segIdx := next + 1
+		if segIdx >= len(toks) {
+			return "", segIdx, false
+		}
+		var seg string
+		if isSbtPunct(toks[segIdx], "(") {
+			endSeg := matchParen(toks, segIdx)
+			if endSeg != segIdx+2 || toks[segIdx+1].Kind != jvmscan.TokStr || toks[segIdx+1].Dyn || toks[segIdx+1].Text == "" {
+				return "", next + 1, false
+			}
+			seg = toks[segIdx+1].Text
+			next = endSeg + 1
+		} else if toks[segIdx].Kind == jvmscan.TokStr && !toks[segIdx].Dyn && toks[segIdx].Text != "" {
+			seg = toks[segIdx].Text
+			next = segIdx + 1
+		} else {
+			return "", segIdx + 1, false
+		}
+		if dir == "." || dir == "" {
+			dir = seg
+		} else {
+			dir = path.Join(dir, seg)
+		}
 	}
-	if i+1 >= len(toks) || toks[i].Kind != jvmscan.TokIdent || !isSbtPunct(toks[i+1], "(") {
-		return "", i, false
-	}
-	if toks[i].Text != "file" && toks[i].Text != "File" {
-		return "", i, false
-	}
-	endP := matchParen(toks, i+1)
-	if endP < 0 {
-		return "", i, false
-	}
-	inner := toks[i+2 : endP]
-	if len(inner) == 1 && inner[0].Kind == jvmscan.TokStr && !inner[0].Dyn {
-		return inner[0].Text, endP + 1, true
-	}
-	return "", endP + 1, false
+	return dir, next, true
 }
 
 // parseSbtDepArgs parses `(core, api % "test->test", LocalProject("util"), LocalRootProject)` starting at `(`.
@@ -877,6 +970,7 @@ func (m *sbtModel) resolveRef(sb *sbtBuild, ref string) *sbtProj {
 func (m *sbtModel) analyze(b *builder) []*unit {
 	var units []*unit
 	for _, sb := range m.builds {
+		b.sbtRoots[sb.dir] = true
 		cfg := LaunchConfig(sb.rootFile, "")
 		byProj := map[*sbtProj]*unit{}
 		isOpaque := len(sb.dynamic) > 0
@@ -898,7 +992,7 @@ func (m *sbtModel) analyze(b *builder) []*unit {
 				node:   Node(id),
 				pkg:    pkg,
 				config: cfg,
-				whole:  isOpaque && pr.id == ":",
+				whole:  isOpaque && pr.dir == sb.dir,
 			}
 			if pr.dir != sb.dir {
 				// sbt runs non-forked tests from the build root and forked tests from baseDirectory (subproject or root): resolve against both.
@@ -1087,6 +1181,9 @@ func (e *Eco) classifySbt(p string, base, head tree.Tree) ([]model.Widening, boo
 		if path.Dir(p) == sb.dir {
 			return []model.Widening{jvmBuildWiden(model.ReasonManifestChanged, p, sb.scope(), "root sbt definition ("+bname+") changed")}, true
 		}
+		if sbtTouchesGlobalScope(base, p) || sbtTouchesGlobalScope(head, p) {
+			return []model.Widening{jvmBuildWiden(model.ReasonManifestChanged, p, sb.scope(), "sbt subproject script ("+bname+") configures ThisBuild/Global")}, true
+		}
 		// Subproject local build.sbt: if neither side had dynamic constructs, its owning subproject + dependents cover it via the graph.
 		for _, m := range models {
 			if b2 := m.byDir[sb.dir]; b2 != nil && len(b2.dynamic) > 0 {
@@ -1097,4 +1194,27 @@ func (e *Eco) classifySbt(p string, base, head tree.Tree) ([]model.Widening, boo
 	}
 
 	return nil, false
+}
+
+func sbtTouchesGlobalScope(t tree.Tree, p string) bool {
+	if t == nil || !t.Has(p) {
+		return false
+	}
+	raw, err := t.Read(p)
+	if err != nil {
+		return true
+	}
+	toks, _, ok := jvmscan.LexScala(raw)
+	if !ok {
+		return true
+	}
+	for _, tok := range toks {
+		if tok.Kind == jvmscan.TokIdent && !tok.Quoted {
+			switch tok.Text {
+			case "ThisBuild", "Global", "inThisBuild":
+				return true
+			}
+		}
+	}
+	return false
 }

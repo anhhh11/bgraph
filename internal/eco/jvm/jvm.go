@@ -93,7 +93,7 @@ const (
 )
 
 // AnalyzerVersion: bump whenever the analysis rules change to invalidate stored analysis snapshots.
-const AnalyzerVersion = "jvm-7"
+const AnalyzerVersion = "jvm-8"
 
 // Eco is the JVM ecosystem.
 type Eco struct {
@@ -193,15 +193,16 @@ type edgeKey struct {
 }
 
 type builder struct {
-	t    tree.Tree
-	a    *eco.Analysis
-	seen map[edgeKey]bool
+	t        tree.Tree
+	a        *eco.Analysis
+	seen     map[edgeKey]bool
+	sbtRoots map[string]bool
 	// lits returns the path literals of a test source file (nil: test sources are not scanned).
 	lits func(p string) []string
 }
 
 func newBuilder(t tree.Tree, a *eco.Analysis) *builder {
-	return &builder{t: t, a: a, seen: map[edgeKey]bool{}}
+	return &builder{t: t, a: a, seen: map[edgeKey]bool{}, sbtRoots: map[string]bool{}}
 }
 
 func (b *builder) edge(from, to string, kind model.EdgeKind, spec string) {
@@ -389,10 +390,7 @@ func (b *builder) own(units []*unit) (map[string][]*unit, map[string]func(string
 				continue
 			}
 			// In sbt, <buildRoot>/project/** is the meta-build (claimed by ClassifyChange, with project/target skipped).
-			if kind == RunnerSbt && strings.HasPrefix(rel, "project/") {
-				if strings.HasPrefix(rel, "project/target/") || strings.Contains("/"+rel, "/target/") {
-					continue
-				}
+			if kind == RunnerSbt && b.sbtRoots[ud] && strings.HasPrefix(rel, "project/") {
 				continue
 			}
 			base := path.Base(f)
