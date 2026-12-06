@@ -51,8 +51,10 @@ func Scan(p string, src []byte) model.ScanResult {
 		r.Go.Embeds, r.Go.Strings = tokens(src, true)
 		return r
 	}
-	// Other files: embeds, and the relative-path literals ("../../bin/x", "./cmd/x") a helper may run a built program by.
-	rel := bytes.Contains(src, []byte(`"./`)) || bytes.Contains(src, []byte(`"../`)) || bytes.Contains(src, []byte(`".."`))
+	// Other files: embeds, and the relative-path literals ("../../bin/x", "./cmd/x", `./cmd/x`) a helper may run a built program by.
+	rel := bytes.Contains(src, []byte(`"./`)) || bytes.Contains(src, []byte(`"../`)) || bytes.Contains(src, []byte(`".."`)) ||
+		bytes.Contains(src, []byte("`./")) || bytes.Contains(src, []byte("`../")) || bytes.Contains(src, []byte("`..`")) ||
+		(bytes.Contains(src, []byte("Join")) && (bytes.Contains(src, []byte(`"."`)) || bytes.Contains(src, []byte("`.`"))))
 	if !rel && !bytes.Contains(src, []byte("go:embed")) {
 		return r
 	}
