@@ -1,0 +1,44 @@
+Protocol implementation (`defprotocol` / `defimpl`): editing defimpl selects callers of the protocol and struct.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: []]
+end
+-- base/lib/printable.ex --
+defprotocol Demo.Printable do
+  def format(v)
+end
+-- base/lib/user.ex --
+defmodule Demo.User do
+  defstruct [:name]
+end
+-- base/lib/printable_user.ex --
+defimpl Demo.Printable, for: Demo.User do
+  def format(u), do: u.name
+end
+-- base/lib/other.ex --
+defmodule Demo.Other do
+  def ping, do: :pong
+end
+-- base/test/printable_test.exs --
+defmodule Demo.PrintableTest do
+  use ExUnit.Case
+  test "format" do
+    assert Demo.Printable.format(%Demo.User{name: "a"}) == "a"
+  end
+end
+-- base/test/other_test.exs --
+defmodule Demo.OtherTest do
+  use ExUnit.Case
+  test "ping" do
+    assert Demo.Other.ping() == :pong
+  end
+end
+-- head/lib/printable_user.ex --
+defimpl Demo.Printable, for: Demo.User do
+  def format(u), do: "user:" <> u.name
+end
+-- want --
+scope graph
+select test/printable_test.exs
+noselect test/other_test.exs

@@ -1,0 +1,45 @@
+config/config.exs change widens every umbrella app (Eco=elixir) and not a sibling Node project.
+-- base/mix.exs --
+defmodule Umbrella.MixProject do
+  use Mix.Project
+  def project, do: [apps_path: "apps", version: "0.1.0"]
+end
+-- base/config/config.exs --
+import Config
+config :core, mode: :a
+-- base/apps/core/mix.exs --
+defmodule Core.MixProject do
+  use Mix.Project
+  def project, do: [app: :core, version: "0.1.0", deps: []]
+end
+-- base/apps/core/test/core_test.exs --
+defmodule CoreTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- base/apps/web/mix.exs --
+defmodule Web.MixProject do
+  use Mix.Project
+  def project, do: [app: :web, version: "0.1.0", deps: []]
+end
+-- base/apps/web/test/web_test.exs --
+defmodule WebTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- base/assets/package.json --
+{"name": "assets", "devDependencies": {"vitest": "^2.0.0"}}
+-- base/assets/src/ui.js --
+export const ui = 1;
+-- base/assets/src/ui.test.js --
+import { ui } from './ui.js';
+test('ui', () => expect(ui).toBe(1));
+-- head/config/config.exs --
+import Config
+config :core, mode: :b
+-- want --
+scope module
+widen test_config_changed
+select apps/core/test/core_test.exs
+select apps/web/test/web_test.exs
+noselect assets/src/ui.test.js

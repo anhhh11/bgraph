@@ -150,6 +150,14 @@ const (
 	ImportDartString  ImportKind = "dart_string"  // a string literal that may name a file or directory
 	ImportDartLoad    ImportKind = "dart_load"    // Isolate.spawnUri / loadUri: code loaded at run time
 	ImportDartProcess ImportKind = "dart_process" // Process.run / runSync / start, TestProcess.start
+	// Elixir (internal/scan/elixir documents Spec, Suffix and Dynamic for each kind).
+	ImportElixirAlias    ImportKind = "ex_alias"    // alias Foo.Bar / alias Foo.{A, B}
+	ImportElixirImport   ImportKind = "ex_import"   // import Foo.Bar
+	ImportElixirRequire  ImportKind = "ex_require"  // require Foo.Bar
+	ImportElixirUse      ImportKind = "ex_use"      // use Foo.Bar (macro expansion)
+	ImportElixirRef      ImportKind = "ex_ref"      // qualified module call/struct/@behaviour/@impl/defdelegate
+	ImportElixirResource ImportKind = "ex_resource" // @external_resource / Code.require_file / Code.eval_file
+	ImportElixirDynamic  ImportKind = "ex_dynamic"  // dynamic Module.concat / apply(var, ...) / Code.eval_string
 )
 
 // ImportRef is a reference found in the source text.
@@ -175,6 +183,21 @@ type ScanResult struct {
 	Go *GoScan `json:"go,omitempty"`
 	// Dart is the optional namespace information extracted from a Dart file.
 	Dart *DartScan `json:"dart,omitempty"`
+	// Elixir is set by the Elixir scanner (.ex/.exs files).
+	Elixir *ElixirScan `json:"elixir,omitempty"`
+}
+
+// ElixirScan holds module definitions, protocol implementations, and compile-time signals from an Elixir file.
+type ElixirScan struct {
+	Modules       []string     `json:"modules,omitempty"`
+	Impls         []ElixirImpl `json:"impls,omitempty"`
+	HasCompileEnv bool         `json:"has_compile_env,omitempty"`
+}
+
+// ElixirImpl records one `defimpl Protocol, for: Target` declaration.
+type ElixirImpl struct {
+	Protocol string `json:"protocol"`
+	For      string `json:"for,omitempty"`
 }
 
 // DartScan describes the syntactic subset used for narrowing through re-exports.

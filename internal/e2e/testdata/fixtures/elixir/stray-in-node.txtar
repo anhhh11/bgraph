@@ -1,0 +1,17 @@
+A stray .exs script in a pure Node repository (no mix.exs) is ignored by Elixir and handled by general rules (not full).
+-- base/package.json --
+{"name": "web", "devDependencies": {"vitest": "^2.0.0"}}
+-- base/src/app.js --
+export const v = 1;
+-- base/src/app.test.js --
+import { v } from './app.js';
+test('v', () => expect(v).toBe(1));
+-- base/scripts/tool.exs --
+IO.puts("v1")
+-- head/scripts/tool.exs --
+IO.puts("v2")
+-- want --
+notfull
+scope module
+widen unknown_file
+select src/app.test.js

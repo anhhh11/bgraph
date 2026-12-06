@@ -16,6 +16,7 @@
 //   - swift: `swift test` skips unselected test modules in each package; see swift.go.
 //   - ctest, meson: test names in a configured build directory; see cpp.go.
 //   - dart, flutter: test files, one `dart test` / `flutter test` per package (integration tests separately); see dart.go.
+//   - mix: Elixir ExUnit test files, one `mix test <files...>` per Mix project (batched under MaxArgChars); see elixir.go.
 //   - node --test: globs (Node >= 21); a name with glob characters → fall back to a whole-project `node --test`.
 package runner
 
@@ -30,6 +31,7 @@ import (
 
 	"github.com/qxbao/bgraph/internal/eco/cpp"
 	"github.com/qxbao/bgraph/internal/eco/dart"
+	"github.com/qxbao/bgraph/internal/eco/elixir"
 	"github.com/qxbao/bgraph/internal/eco/php"
 	"github.com/qxbao/bgraph/internal/eco/ruby"
 	"github.com/qxbao/bgraph/internal/eco/swift"
@@ -103,7 +105,7 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 	groups := map[key][]string{}
 	var keys []key
 	var cargoTests, pyTests, dotnetTests, jvmTests, goTests, rbTests, phpTests, swiftTests, dartTests []model.SelectedTest
-	var cppTests []model.SelectedTest
+	var cppTests, elixirTests []model.SelectedTest
 	for _, t := range sel.Tests {
 		if t.Runner == "cargo" {
 			cargoTests = append(cargoTests, t) // units are virtual targets, not files: dedicated adapter
@@ -135,6 +137,10 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 		}
 		if t.Runner == dart.RunnerDart || t.Runner == dart.RunnerFlutter {
 			dartTests = append(dartTests, t) // one command per package, integration tests apart (dart.go)
+			continue
+		}
+		if t.Runner == elixir.RunnerMix {
+			elixirTests = append(elixirTests, t) // one `mix test` per Mix project (elixir.go)
 			continue
 		}
 		if t.Runner == "rspec" || t.Runner == "rails" || t.Runner == "minitest" || t.Runner == "rake" || t.Runner == ruby.RunnerCucumber {
@@ -251,6 +257,11 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 	}
 	if len(dartTests) > 0 {
 		plan.Commands = append(plan.Commands, dartCommands(dartTests, opt)...)
+	}
+	if len(elixirTests) > 0 {
+		cmds, notes := elixirCommands(elixirTests, opt)
+		plan.Commands = append(plan.Commands, cmds...)
+		plan.Notes = append(plan.Notes, notes...)
 	}
 	return plan, nil
 }

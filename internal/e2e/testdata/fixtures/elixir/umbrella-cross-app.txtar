@@ -1,0 +1,61 @@
+Umbrella cross-app dependency: editing apps/core/lib/core/calc.ex selects core and web tests, not unrelated admin tests.
+-- base/mix.exs --
+defmodule Umbrella.MixProject do
+  use Mix.Project
+  def project, do: [apps_path: "apps", version: "0.1.0"]
+end
+-- base/apps/core/mix.exs --
+defmodule Core.MixProject do
+  use Mix.Project
+  def project, do: [app: :core, version: "0.1.0", deps: []]
+end
+-- base/apps/core/lib/core/calc.ex --
+defmodule Core.Calc do
+  def inc(x), do: x + 1
+end
+-- base/apps/core/test/calc_test.exs --
+defmodule Core.CalcTest do
+  use ExUnit.Case
+  test "inc", do: assert Core.Calc.inc(1) == 2
+end
+-- base/apps/web/mix.exs --
+defmodule Web.MixProject do
+  use Mix.Project
+  def project, do: [app: :web, version: "0.1.0", deps: deps()]
+  defp deps do
+    [{:core, in_umbrella: true}]
+  end
+end
+-- base/apps/web/lib/web/controller.ex --
+defmodule Web.Controller do
+  alias Core.Calc
+  def handle(x), do: Calc.inc(x)
+end
+-- base/apps/web/test/controller_test.exs --
+defmodule Web.ControllerTest do
+  use ExUnit.Case
+  test "handle", do: assert Web.Controller.handle(1) == 2
+end
+-- base/apps/admin/mix.exs --
+defmodule Admin.MixProject do
+  use Mix.Project
+  def project, do: [app: :admin, version: "0.1.0", deps: []]
+end
+-- base/apps/admin/lib/admin/dash.ex --
+defmodule Admin.Dash do
+  def ok, do: :ok
+end
+-- base/apps/admin/test/dash_test.exs --
+defmodule Admin.DashTest do
+  use ExUnit.Case
+  test "ok", do: assert Admin.Dash.ok() == :ok
+end
+-- head/apps/core/lib/core/calc.ex --
+defmodule Core.Calc do
+  def inc(x), do: x + 2
+end
+-- want --
+scope graph
+select apps/core/test/calc_test.exs
+select apps/web/test/controller_test.exs
+noselect apps/admin/test/dash_test.exs

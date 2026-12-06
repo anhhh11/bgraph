@@ -1,0 +1,48 @@
+Local path dependency between independent Mix projects links modules across projects without affecting unrelated siblings.
+-- base/packages/shared/mix.exs --
+defmodule Shared.MixProject do
+  use Mix.Project
+  def project, do: [app: :shared, version: "0.1.0", deps: []]
+end
+-- base/packages/shared/lib/shared.ex --
+defmodule Shared.Util do
+  def double(x), do: x * 2
+end
+-- base/packages/shared/test/shared_test.exs --
+defmodule Shared.UtilTest do
+  use ExUnit.Case
+  test "double", do: assert Shared.Util.double(2) == 4
+end
+-- base/services/api/mix.exs --
+defmodule Api.MixProject do
+  use Mix.Project
+  def project, do: [app: :api, version: "0.1.0", deps: [{:shared, path: "../../packages/shared"}]]
+end
+-- base/services/api/lib/api.ex --
+defmodule Api.Handler do
+  def run(x), do: Shared.Util.double(x)
+end
+-- base/services/api/test/api_test.exs --
+defmodule Api.HandlerTest do
+  use ExUnit.Case
+  test "run", do: assert Api.Handler.run(3) == 6
+end
+-- base/services/worker/mix.exs --
+defmodule Worker.MixProject do
+  use Mix.Project
+  def project, do: [app: :worker, version: "0.1.0", deps: []]
+end
+-- base/services/worker/test/worker_test.exs --
+defmodule WorkerTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- head/packages/shared/lib/shared.ex --
+defmodule Shared.Util do
+  def double(x), do: x + x
+end
+-- want --
+scope graph
+select packages/shared/test/shared_test.exs
+select services/api/test/api_test.exs
+noselect services/worker/test/worker_test.exs
