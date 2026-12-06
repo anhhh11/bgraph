@@ -38,10 +38,13 @@ instructions, and because it then works without the server.
 `SKILL.md` that bgraph did not write is never overwritten or removed.
 
 **The hook** runs `bgraph agent hook` after every shell command (Claude Code's `Bash` and, on Windows, `PowerShell`
-tools; Codex's `Bash`). When the command ran a whole test suite (`go test ./...`, `npm test`, `pytest` or `cargo test`
-without a filter, `mvn test`, `./gradlew test`, `dotnet test`, `rspec`, `phpunit`, `make test` and similar), it adds
-one sentence to the agent's context pointing at `bgraph command`, at most once per session. It never blocks a command
-and never fails one. Both agents share the hook protocol, so one command serves both:
+tools; Codex's `Bash`). When the command ran a whole test suite across any of bgraph's 11 ecosystems (`go test ./...`,
+`npm test`, `pytest` or `cargo test` without a filter, `mvn test`, `./gradlew test`, `dotnet test`, `rspec`, `phpunit`
+or `composer test`, `swift test`, `ctest`, `meson test`, `dart test` or `flutter test`, `make test` and similar), it adds
+one sentence to the agent's context pointing at `bgraph command`, at most once per session. Targeted or filtered runs
+(`go test ./pkg`, `pytest -k ...`, `swift test --skip ...`, `ctest -R ...`, `meson test -C build foo`,
+`dart test test/a_test.dart`, `composer test -- --filter ...`) are left alone. It never blocks a command and never fails
+one. Both agents share the hook protocol, so one command serves both:
 
 - Claude Code: the hook goes to `settings.local.json`, which Claude Code keeps out of git, because it needs `bgraph` on
   `PATH` on every machine that runs it.
@@ -63,18 +66,31 @@ without being asked. bgraph's guidance is short, factual, opt-in, and removable.
 bgraph also has it easier than a general code graph: an agent already runs tests after an edit, so the guidance only
 replaces *which* tests, at a moment the agent has already chosen.
 
-## MCP tools
+## MCP server and tools
 
-`bgraph mcp` serves four read-only tools; see [CLI, mcp](cli.md#mcp) for the arguments. The server instructions tell
-the agent to call `test_commands` after editing code and run what it returns, to treat `scope: full` as "run the whole
-suite", and to read the `widening` section.
+```sh
+bgraph mcp [--root DIR] [--state-dir DIR] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
+```
 
-| Tool | When an agent uses it |
-|---|---|
-| `test_commands` | after a change: the shell lines that run the affected tests (never truncated) |
-| `affected_tests` | the selection itself: tests with reasons, widenings |
-| `dependents_of` | before changing a file: what depends on it |
-| `explain_selection` | why a test is, or is not, selected |
+`bgraph mcp` serves six read-only tools over stdio, keeping one `*bgraph.Index` open for the session so the scan cache,
+analysis memo and dynamic-layer interpreter probes stay warm. Durable cache warnings (`ix.Warnings()`) are surfaced in
+`notes` across tool responses. The server instructions tell the agent to call `test_commands` after editing code and run
+what it returns, to treat `scope: full` as "run the whole suite", and to read the `widening` section.
+
+| Tool | Arguments | When an agent uses it |
+|---|---|---|
+| `test_commands` | `base?`, `head?`, `previously_failed?`, `exclude?`, `list_dir?`, `full_threshold?`, `build_dir?`, `build_config?`, `limit?`, `dynamic?` | after a change: the shell lines that run the affected tests (never truncated) |
+| `affected_tests` | `base?`, `head?`, `previously_failed?`, `exclude?`, `limit?`, `dynamic?`, `compact?` | the selection itself: tests (with reasons unless `compact=true`), widenings, warnings, narrowed units |
+| `dependents_of` | `files`, `rev?`, `limit?`, `compact?` | before changing a file: what depends on it (with dependency chains unless `compact=true`) and unresolved imports in scope |
+| `explain_selection` | `target`, `base?`, `head?`, `previously_failed?`, `exclude?`, `limit?`, `dynamic?` | why a test unit is, or is not, selected, or where a changed file leads |
+| `unresolved_imports` | `rev?`, `class?`, `path_prefix?`, `limit?` | inspect unresolved or dynamic imports, widening scopes, `by_class` counts and ready-to-paste `bgraph.toml` `[[rule]]` / `[[config]]` / `[[dynamic]]` suggestions |
+| `repo_status` | `eco?` | check repository health: `HEAD`, `default_base`, `bgraph.toml` validity, graph stats, detected ecosystems/runners, cache warnings and dynamic record stores |
+
+**Token-saving `compact` mode.** On large repositories or high-fan-out files, per-item `reasons`, `files` and `chain`
+arrays dominate `affected_tests` and `dependents_of` payloads. Passing `"compact": true` omits those verbose arrays in
+JSON and condenses preview lists in `Text()`, typically cutting payload bytes by 65–80% while keeping every fail-closed
+field (`scope`, `widening`, `warnings`, `unresolved`, `truncated` and `*_total` counts) intact. When an agent needs the
+exact dependency chain for a specific test or file, it can follow up with `explain_selection`.
 
 ## Go API
 
@@ -82,8 +98,8 @@ Everything above is a library, for tools that drive agents themselves (an orches
 packages, so a host that runs its own MCP server does not depend on the MCP SDK:
 
 - [`github.com/qxbao/bgraph/agent`](https://pkg.go.dev/github.com/qxbao/bgraph/agent), no MCP dependency:
-  - `NewTools(ix)` returns the tools as typed calls (`Affected`, `TestCommands`, `Dependents`, `Explain`). Each result has
-    a `Text()` summary for the agent.
+  - `NewTools(ix)` returns the tools as typed calls (`Affected`, `TestCommands`, `Dependents`, `Explain`, `Unresolved`,
+    `RepoStatus`). Each result has a `Text()` summary for the agent.
   - `Specs()` returns each tool's name, description and JSON schemas. `Tools.Call(ctx, name, args)` decodes JSON
     arguments and dispatches, so any MCP server can serve the same tools.
   - `Instructions`, `Block()` and `Skill()` are the guidance texts. `UpsertBlock` and `RemoveBlock` manage the marked

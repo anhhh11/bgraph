@@ -146,7 +146,7 @@ func TestServer(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if !slices.Equal(names, []string{"affected_tests", "dependents_of", "explain_selection", "test_commands"}) {
+	if !slices.Equal(names, []string{"affected_tests", "dependents_of", "explain_selection", "repo_status", "test_commands", "unresolved_imports"}) {
 		t.Fatalf("tools = %v", names)
 	}
 
@@ -253,5 +253,54 @@ func TestServer(t *testing.T) {
 	}
 	if res, _, _ := call(t, cs, "dependents_of", map[string]any{"files": []string{}}); !res.IsError {
 		t.Error("empty files should be a tool error")
+	}
+
+	// compact mode on affected_tests and dependents_of validates cleanly against OutputSchema and omits reasons/files/chain.
+	res, obj, _ = call(t, cs, "affected_tests", map[string]any{"base": "HEAD", "compact": true})
+	if res.IsError || obj["compact"] != true || obj["tests_total"] != float64(6) {
+		t.Fatalf("compact affected_tests: err=%v obj=%v", res.IsError, obj)
+	}
+	firstCompactTest := list(t, obj, "tests")[0].(map[string]any)
+	if _, hasReasons := firstCompactTest["reasons"]; hasReasons {
+		t.Errorf("compact affected_tests kept reasons: %v", firstCompactTest)
+	}
+	if _, hasFiles := firstCompactTest["files"]; hasFiles {
+		t.Errorf("compact affected_tests kept files: %v", firstCompactTest)
+	}
+
+	res, obj, _ = call(t, cs, "dependents_of", map[string]any{"files": []string{"src/a.ts"}, "compact": true})
+	if res.IsError || obj["compact"] != true || obj["dependents_total"] != float64(6) {
+		t.Fatalf("compact dependents_of: err=%v obj=%v", res.IsError, obj)
+	}
+	firstCompactDep := list(t, obj, "dependents")[0].(map[string]any)
+	if _, hasChain := firstCompactDep["chain"]; hasChain {
+		t.Errorf("compact dependents_of kept chain: %v", firstCompactDep)
+	}
+
+	// unresolved_imports and repo_status over MCP protocol (validating OutputSchema including map and nested status fields).
+	if err := os.WriteFile(filepath.Join(root, "src", "dyn.ts"), []byte("export const load = (x: string) => import(x)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, obj, text = call(t, cs, "unresolved_imports", map[string]any{"class": "dynamic", "path_prefix": "src/"})
+	if res.IsError || obj["unresolved_total"] != float64(1) || !strings.Contains(text, "[[rule]]") {
+		t.Fatalf("unresolved_imports: err=%v obj=%v text=%q", res.IsError, obj, text)
+	}
+	uItem := list(t, obj, "unresolved")[0].(map[string]any)
+	if uItem["file"] != "src/dyn.ts" || uItem["suggest"] == "" {
+		t.Errorf("unresolved entry = %v", uItem)
+	}
+	if res, _, _ := call(t, cs, "unresolved_imports", map[string]any{"class": "invalid"}); !res.IsError {
+		t.Error("invalid unresolved class should be a tool error")
+	}
+
+	res, obj, text = call(t, cs, "repo_status", map[string]any{})
+	if res.IsError || !strings.Contains(text, "ecosystems:") {
+		t.Fatalf("repo_status: err=%v obj=%v text=%q", res.IsError, obj, text)
+	}
+	for _, k := range []string{"ecosystems", "dynamic", "warnings", "notes"} {
+		list(t, obj, k)
+	}
+	if res, _, _ := call(t, cs, "repo_status", map[string]any{"eco": "not-an-eco"}); !res.IsError {
+		t.Error("invalid eco in repo_status should be a tool error")
 	}
 }

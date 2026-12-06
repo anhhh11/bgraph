@@ -21,17 +21,25 @@ type ToolSpec struct {
 // Tool descriptions, as the agent reads them.
 const (
 	descAffected = "Select the tests affected by the change between base and head (default: merge-base with the default branch → working tree). " +
-		"Returns scope (none|graph|package|module|full), the tests with reasons, and the widening/warnings sections that explain why " +
-		"the scope was widened. scope=full means run everything. To get the commands that run the selection, use test_commands."
+		"Returns scope (none|graph|package|module|full), the tests (with reasons unless compact=true), and the widening/warnings sections that explain why " +
+		"the scope was widened. Pass compact=true to omit verbose per-test reasons/files arrays while keeping fail-closed scope, widening, warnings and counts. " +
+		"scope=full means run everything. To get the commands that run the selection, use test_commands."
 	descTestCommands = "After editing code: the commands that run only the tests affected by the change (default: merge-base with the " +
 		"default branch → working tree), one shell line each, to run from the repository root instead of the whole suite. " +
 		"scope=full returns no command and means run the whole test suite; scope=none means no test is affected. " +
 		"The widening section says why the scope was widened."
-	descDependents = "List the files that depend (transitively) on the given files, tests first, each with the dependency chain, plus the test units " +
-		"reached. Use it before changing a file to see what the change can break. `unresolved` lists imports that could not be resolved " +
+	descDependents = "List the files that depend (transitively) on the given files, tests first, each with the dependency chain (unless compact=true), " +
+		"plus the test units reached. Pass compact=true to omit chain/reasons arrays on large fan-out queries while keeping unresolved imports and counts. " +
+		"Use it before changing a file to see what the change can break. `unresolved` lists imports that could not be resolved " +
 		"and whose scope contains a queried file: they MAY also depend on it."
 	descExplain = "Explain why a test unit is selected, or where a changed file leads, for the change between base and head. " +
 		"Also returns the selection's scope and widening/warnings."
+	descUnresolved = "List imports in the repository (or at rev) that bgraph could not resolve statically, filterable by class " +
+		"(unknown|dynamic|ambiguous|uncertain_scan) and path_prefix, each with its widening scope and a ready-to-paste bgraph.toml " +
+		"[[rule]], [[config]] or [[dynamic]] suggestion."
+	descRepoStatus = "Report repository health and index status: git HEAD and default base, bgraph.toml presence and validation, " +
+		"working-tree graph statistics, detected ecosystems and test runners, durable scan-cache warnings, and dynamic-layer record " +
+		"store status."
 )
 
 // Specs returns the tool specs, in the order a server should list them.
@@ -68,6 +76,14 @@ func Specs() ([]ToolSpec, error) {
 		func() error {
 			in, out, err := schemas[ExplainInput, ExplainOutput]()
 			return add(ToolExplain, descExplain, in, out, err)
+		},
+		func() error {
+			in, out, err := schemas[UnresolvedInput, UnresolvedOutput]()
+			return add(ToolUnresolved, descUnresolved, in, out, err)
+		},
+		func() error {
+			in, out, err := schemas[RepoStatusInput, RepoStatusOutput]()
+			return add(ToolRepoStatus, descRepoStatus, in, out, err)
 		},
 	} {
 		if err := f(); err != nil {

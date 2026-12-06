@@ -318,27 +318,7 @@ func (d *dynamicFlag) Set(v string) error {
 }
 
 func suggestRule(u model.Unresolved) string {
-	// A runner-config key computed in code: describe it with [[config]] (see docs/bgraph.example.toml).
-	if strings.HasPrefix(u.Detail, model.ReasonConfigIsCode+":") {
-		if file, key, ok := strings.Cut(u.Spec, ": "); ok {
-			key, _, _ = strings.Cut(key, " ")
-			return fmt.Sprintf("[[config]]\nfile = %q\nreplaces = [%q]\n"+
-				"# alias = { ... } / alias_regex = { ... } / tests = [ ... ]: what the code computes\nreason = \"...\"", file, key)
-		}
-	}
-	// A dynamic import or sys.path edit that bgraph cannot evaluate: describe what it loads with [[dynamic]].
-	if u.Class == model.UnresolvedDynamic && u.ScopeTier != model.TierNone && strings.HasSuffix(u.File, ".py") {
-		lines := ""
-		if u.Line > 0 {
-			lines = fmt.Sprintf("lines = [%d]\n", u.Line)
-		}
-		return fmt.Sprintf("[[dynamic]]\nfile = %q\n%sloads = [\"<globs of the files this site can load>\"]  # or: none = true (loads nothing from the repo)\nreason = \"...\"", u.File, lines)
-	}
-	dir := u.ScopeDir
-	if dir == "" {
-		dir = "."
-	}
-	return fmt.Sprintf("[[rule]]\npaths = [%q]\naffects = [%q]  # or a test glob; \"none\" if surely harmless", u.File, dir)
+	return rules.Suggest(u)
 }
 
 func indent(s, pre string) string {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -75,8 +76,9 @@ func (h Hook) firstTime(session string) (bool, error) {
 	return true, f.Close()
 }
 
-// IsFullSuiteCommand reports whether a shell command runs a whole test suite: `go test ./...`, `npm test`, `pytest` or
-// `cargo test` without a filter, `mvn test`, `gradle test`, `dotnet test`, `rspec`, `phpunit`, `make test` and similar.
+// IsFullSuiteCommand reports whether a shell command runs a whole test suite across all 11 bgraph ecosystems: `go test ./...`,
+// `npm test`, `pytest` or `cargo test` without a filter, `mvn test`, `gradle test`, `dotnet test`, `rspec`, `phpunit`,
+// `composer test`, `swift test`, `ctest`, `meson test`, `dart test`, `flutter test`, `make test` and similar.
 // A command that names test files, packages or a filter is not a whole-suite run (nor is a `bgraph ...` segment).
 // It errs on the side of false: a missed nudge costs nothing.
 func IsFullSuiteCommand(cmd string) bool {
@@ -102,7 +104,7 @@ func fullSuiteSegment(f []string) bool {
 		case envAssign.MatchString(f[0]):
 			f = f[1:]
 			continue
-		case f[0] == "time" || f[0] == "env" || f[0] == "npx" || f[0] == "bunx" || f[0] == "command":
+		case f[0] == "time" || f[0] == "env" || f[0] == "npx" || f[0] == "bunx" || f[0] == "command" || f[0] == "xcrun" || f[0] == "fvm":
 			f = f[1:]
 			continue
 		case len(f) > 1 && (f[0] == "uv" || f[0] == "poetry" || f[0] == "pdm" || f[0] == "hatch" || f[0] == "pipenv") && f[1] == "run",
@@ -119,7 +121,10 @@ func fullSuiteSegment(f []string) bool {
 	if len(f) == 0 {
 		return false
 	}
-	name := strings.TrimSuffix(strings.TrimSuffix(filepath.Base(strings.ReplaceAll(f[0], `\`, "/")), ".bat"), ".cmd")
+	name := filepath.Base(strings.ReplaceAll(f[0], `\`, "/"))
+	for _, ext := range []string{".bat", ".cmd", ".exe"} {
+		name = strings.TrimSuffix(name, ext)
+	}
 	args := f[1:]
 	switch name {
 	case "go":
@@ -173,6 +178,71 @@ func fullSuiteSegment(f []string) bool {
 	case "jest", "mocha", "rspec", "phpunit", "pest":
 		return noPositional(args) && !hasFlag(args, "-t") && !hasFlag(args, "--testNamePattern") && !hasFlag(args, "--filter") &&
 			!hasFlag(args, "--grep") && !hasFlag(args, "-e")
+	case "composer":
+		if len(args) > 0 && (args[0] == "run" || args[0] == "run-script") {
+			args = args[1:]
+		}
+		if len(args) == 0 || args[0] != "test" {
+			return false
+		}
+		after := trimDashDash(args[1:])
+		return noPositional(after) && !hasFlag(after, "--filter") && !hasFlag(after, "--testsuite") &&
+			!hasFlag(after, "--group") && !hasFlag(after, "--exclude-group")
+	case "swift":
+		if len(args) == 0 || args[0] != "test" {
+			return false
+		}
+		rest := args[1:]
+		if hasFlag(rest, "--filter") || hasFlag(rest, "--skip") || hasFlag(rest, "-s") || hasFlag(rest, "--specifier") ||
+			hasFlag(rest, "-l") || hasFlag(rest, "--list-tests") {
+			return false
+		}
+		rest = dropValueFlags(rest, "-c", "--configuration", "--scratch-path", "--build-path", "--xunit-output", "--num-workers", "--arch", "--sdk")
+		return noPositional(rest)
+	case "ctest":
+		if hasFlag(args, "-R") || hasFlag(args, "--tests-regex") || hasFlag(args, "-E") || hasFlag(args, "--exclude-regex") ||
+			hasFlag(args, "-I") || hasFlag(args, "--tests-information") || hasFlag(args, "-L") || hasFlag(args, "--label-regex") ||
+			hasFlag(args, "-LE") || hasFlag(args, "--label-exclude") || hasFlag(args, "--rerun-failed") ||
+			hasFlag(args, "-N") || hasFlag(args, "--show-only") || hasFlag(args, "-S") || hasFlag(args, "--script") ||
+			hasFlag(args, "--version") || hasFlag(args, "-h") || hasFlag(args, "--help") {
+			return false
+		}
+		rest := dropValueFlags(args, "--test-dir", "-C", "--build-config", "-j", "--parallel", "--timeout", "--StopTime",
+			"--output-log", "-O", "--output-junit", "--repeat", "--max-width", "--no-tests")
+		// CTest never filters tests by positional arguments; at most one positional build directory may appear.
+		pos := 0
+		for _, a := range rest {
+			if !strings.HasPrefix(a, "-") {
+				pos++
+			}
+		}
+		return pos <= 1
+	case "meson":
+		if len(args) == 0 || args[0] != "test" {
+			return false
+		}
+		before, _ := cutDashDash(args[1:])
+		if hasFlag(before, "--suite") || hasFlag(before, "--no-suite") || hasFlag(before, "--list") {
+			return false
+		}
+		rest := dropValueFlags(before, "-C", "--wd", "-t", "--timeout-multiplier", "--repeat", "--num-processes", "--logbase", "--setup", "--test-args")
+		return noPositional(rest)
+	case "dart", "flutter":
+		if name == "dart" && len(args) > 1 && args[0] == "run" && args[1] == "test" {
+			args = args[1:]
+		}
+		if len(args) == 0 || args[0] != "test" {
+			return false
+		}
+		rest := args[1:]
+		if hasFlag(rest, "-n") || hasFlag(rest, "--name") || hasFlag(rest, "-N") || hasFlag(rest, "--plain-name") ||
+			hasFlag(rest, "-t") || hasFlag(rest, "--tags") || hasFlag(rest, "-x") || hasFlag(rest, "--exclude-tags") {
+			return false
+		}
+		rest = dropValueFlags(rest, "-j", "--concurrency", "-r", "--reporter", "--file-reporter", "-p", "--platform",
+			"-d", "--device-id", "--flavor", "--timeout", "--total-shards", "--shard-index", "--coverage-path",
+			"--dart-define", "--dart-define-from-file")
+		return noPositional(rest)
 	case "rake", "rails":
 		return len(args) == 1 && (args[0] == "test" || args[0] == "spec")
 	case "make", "just":
@@ -181,6 +251,30 @@ func fullSuiteSegment(f []string) bool {
 		return true
 	}
 	return false
+}
+
+// dropValueFlags removes known non-filter value-taking flags (`--flag val`, `--flag=val`, `-f val`, `-fval`) so
+// noPositional only sees real positional operands.
+func dropValueFlags(args []string, flags ...string) []string {
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if slices.Contains(flags, a) {
+			i++ // skip the following value token
+			continue
+		}
+		matchedInline := false
+		for _, fl := range flags {
+			if strings.HasPrefix(a, fl+"=") || (len(fl) == 2 && fl[0] == '-' && strings.HasPrefix(a, fl) && !strings.HasPrefix(a, "--")) {
+				matchedInline = true
+				break
+			}
+		}
+		if !matchedInline {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func isPython(s string) bool {
