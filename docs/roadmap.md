@@ -25,7 +25,7 @@ commit as the feature:
 |---|---|---|---|---|
 | Node (JS/TS) | test file | npm and pnpm (up to L2), yarn classic and Berry, bun.lock | widened test files | [node](ecosystems/node.md) |
 | Python | test file | uv.lock, poetry.lock | widened test files | [python](ecosystems/python.md) |
-| Rust | Cargo target | Cargo.lock | – | [rust](ecosystems/rust.md) |
+| Rust | Cargo target | Cargo.lock | test functions, per changed function | [rust](ecosystems/rust.md) |
 | JVM (Maven, Gradle) | module / project | – | test classes | [jvm](ecosystems/jvm.md) |
 | .NET (VSTest, Microsoft.Testing.Platform) | MSBuild project | – | test classes | [dotnet](ecosystems/dotnet.md) |
 | Go | package | go.sum (lines only added) | test functions, per changed function | [go](ecosystems/go.md) |
@@ -100,7 +100,7 @@ commit as the feature:
 | Go layer: judge declaration changes (constants, signatures, package variables) | planned | 3 | Declarations outside function bodies are the main refusal on connect-go; a type-checked diff of what changed could keep only the functions that use it | [dynamic layer §12](dynamic-layer.md#12-go-per-test-function-narrowing) |
 | Go layer: subtests | planned | 3 | Repositories whose tests are a few large functions with subtests (connect-go) narrow little; per-subtest records would need `-run` patterns with `/` | [dynamic layer §12](dynamic-layer.md#12-go-per-test-function-narrowing) |
 | Ruby (test files, per changed method, from `Coverage` per test file) | done (unreleased) | 1 | Static selection is about 1.0 on the evaluated repositories (test helpers load the whole library); the method layer removes test files that ran none of the changed methods. Off by default | [dynamic layer §10](dynamic-layer.md#10-ruby-per-method-narrowing) |
-| Rust | planned | 3 | Same question at the Cargo-target level | |
+| Rust (test functions inside a Cargo `lib`/`bin`/`test` target, per changed function, from LLVM source-based coverage per test function) | done (unreleased) | 3 | Per-test-function LLVM coverage (`-C instrument-coverage`, `llvm-profdata`, `llvm-cov`) with fail-closed concrete-function body guard, line-shift protection, process-spawn detection and `-- --exact` / `--no-run` runner commands. Off by default | [dynamic layer §13](dynamic-layer.md#13-rust-per-test-function-narrowing) |
 | Dart / Flutter (test files, from per-suite VM coverage) | planned | 2 | The Dart VM feasibility check deferred implementation. In 474 path-eligible historical pairs, widened units accounted for at most 1.3% of static Dart test selections. Coverage confirmed per-suite attribution and missed a source file a failing test read as text. Revisit with runtime dependency tracing and compiler validation. Flutter widget tests need a separate recording path | [Dart feasibility](evaluation.md#dart-dynamic-layer-feasibility) |
 | PHP (test files inside a Composer project, per changed function, from Xdebug coverage per test file) | done (unreleased) | 1 | Static selection is 1.0 (a unit is the whole Composer project); the layer runs a median of 0.07–0.10 of the test files on the replayed commits of monolog and dbal, with 0 misses. PHPUnit 10+ and Pest. Off by default | [dynamic layer §11](dynamic-layer.md#11-php-per-test-file-narrowing) |
 | PHP layer on Windows | planned | 2 | Implemented and evaluated on Linux only | [dynamic layer §11](dynamic-layer.md#11-php-per-test-file-narrowing) |

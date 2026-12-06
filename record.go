@@ -18,6 +18,7 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic/phpdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/pydyn"
 	"github.com/qxbao/bgraph/internal/dynamic/rbdyn"
+	"github.com/qxbao/bgraph/internal/dynamic/rustdyn"
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/eco/jvm"
 	"github.com/qxbao/bgraph/internal/eco/node"
@@ -34,7 +35,7 @@ type DynamicRecord = dynamic.Record
 
 // RecordOptions configures Index.Record.
 type RecordOptions struct {
-	// Eco: the ecosystem to record ("python", "node", "jvm", "dotnet", "ruby", "php" or "go"). Empty: the ecosystems of bgraph.toml [dynamic_layer] ecosystems when
+	// Eco: the ecosystem to record ("python", "node", "jvm", "dotnet", "ruby", "php", "go" or "rust"). Empty: the ecosystems of bgraph.toml [dynamic_layer] ecosystems when
 	// set, otherwise every ecosystem with a dynamic layer that has test units.
 	Eco        string
 	Units      string        // glob on unit IDs (test files); empty: every unit
@@ -51,9 +52,10 @@ type RecordOptions struct {
 	BuildArgs []string
 	// KeepLogs keeps the JVM collector logs (for debugging; they are removed by default).
 	KeepLogs bool
-	// Resume (Python, Node, Ruby, PHP, Go): do not run again the units whose stored record (in the state directory, or Out) is
-	// still current at the recorded tree: same environment and collector, passed, dependencies unchanged. Their records stay as
-	// they are. With a recording cancelled midway (whose finished records are stored), the next Resume run only runs what is left.
+	// Resume (Python, Node, Ruby, PHP, Go, Rust): do not run again the units or test functions whose stored record (in the state
+	// directory, or Out) is still current at the recorded tree: same environment and collector, passed, dependencies unchanged.
+	// Their records stay as they are. With a recording cancelled midway (whose finished records are stored), the next Resume run
+	// only runs what is left.
 	Resume bool
 	// Progress is called after each unit.
 	Progress func(done, total int, rec DynamicRecord, elapsed time.Duration, tail string)
@@ -510,7 +512,9 @@ func reasonKey(why string) string {
 		"starts a process the collector does not observe (", "a covered file maps to no tracked repository file: ",
 		"compiles untracked repository file ", "a covered file is not among the compiled files: ", "go tool covdata textfmt: ",
 		"builds module ", "builds with a go.work outside the repository: ", "go list: ", "go test -c: ", "-test.list: ",
-		"malformed coverage profile line "} {
+		"malformed coverage profile line ", "executed process-spawning call ", "llvm-profdata merge: ", "llvm-cov export: ",
+		"cargo test --no-run: ", "--list: ", "builds path dependency outside the repository: ", "cannot inspect executed file ",
+		"missing dep-info (.d) for compiled artifact "} {
 		if strings.HasPrefix(why, pre) {
 			return strings.TrimSpace(pre)
 		}
@@ -661,7 +665,7 @@ func (ix *Index) DynamicStatusOf(ctx context.Context, eco string) (DynamicStatus
 		switch {
 		case eco == jvm.Name || eco == dotnetdyn.Eco:
 			files = nil // class and class-list records: the class's file is among its dependencies, not named by the unit
-		case eco == godyn.Eco:
+		case eco == godyn.Eco || eco == rustdyn.Eco:
 			files = nil // function-list and function records: the canary is checked when recording
 		case eco == phpdyn.Eco:
 			files = nil // file-list record
@@ -718,6 +722,8 @@ func (ix *Index) recordEco(ctx context.Context, e string, opt RecordOptions, rf 
 		return ix.recordPHP(ctx, opt, rf, an, wt, head, now, keep, sum)
 	case godyn.Eco:
 		return ix.recordGo(ctx, opt, rf, an, wt, head, now, keep, sum)
+	case rustdyn.Eco:
+		return ix.recordRust(ctx, opt, rf, an, wt, head, now, keep, sum)
 	}
 	return nil, nil, nil
 }
@@ -725,7 +731,7 @@ func (ix *Index) recordEco(ctx context.Context, e string, opt RecordOptions, rf 
 // argsRecorders are the ecosystems whose recorder applies runner arguments: to the build tool (runnerBuild: JVM, .NET) or to each
 // unit's runner command (runnerArgs: Python, Node, Ruby, PHP). Go splits them itself (splitGoArgs). An ecosystem missing here
 // records the runner environment only and skips units whose runner arguments are not neutral; every recorder applies them today.
-var argsRecorders = map[string]bool{godyn.Eco: true, jvm.Name: true, dotnetdyn.Eco: true, python.Name: true, node.Name: true,
+var argsRecorders = map[string]bool{godyn.Eco: true, rustdyn.Eco: true, jvm.Name: true, dotnetdyn.Eco: true, python.Name: true, node.Name: true,
 	rbdyn.Eco: true, phpdyn.Eco: true}
 
 // commandArgsRecorders are the ecosystems of argsRecorders that apply them to each unit's runner command rather than to a build.
@@ -779,6 +785,8 @@ func (ix *Index) recordWithRunners(ctx context.Context, e string, opt RecordOpti
 		switch {
 		case e == godyn.Eco:
 			g.runnerBuild, g.runnerTest, why = splitGoArgs(s.args)
+		case e == rustdyn.Eco:
+			g.runnerBuild, g.runnerTest, why = splitCargoArgs(s.args)
 		case commandArgsRecorders[e]:
 			g.runnerArgs = s.args
 		case argsRecorders[e]:
@@ -795,7 +803,7 @@ func (ix *Index) recordWithRunners(ctx context.Context, e string, opt RecordOpti
 			continue
 		}
 		rs, sk, err := ix.recordEco(ctx, e, g, rf, an, wt, head, now, func(id string) bool { return keyOf(id) == k && keep(id) }, sum)
-		if e == jvm.Name || e == dotnetdyn.Eco { // Python, Node, Ruby, PHP and Go mix the key themselves so Resume compares environments
+		if e == jvm.Name || e == dotnetdyn.Eco { // Python, Node, Ruby, PHP, Go and Rust mix the key themselves so Resume compares environments
 			for i := range rs {
 				rs[i].Env = mixEnv(rs[i].Env, k)
 			}

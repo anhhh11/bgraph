@@ -23,6 +23,7 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic/phpdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/pydyn"
 	"github.com/qxbao/bgraph/internal/dynamic/rbdyn"
+	"github.com/qxbao/bgraph/internal/dynamic/rustdyn"
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/gitx"
 	"github.com/qxbao/bgraph/internal/glob"
@@ -632,6 +633,20 @@ func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File,
 			d.ProbeOK = true
 			d.RecordReady = true
 			d.ProbeDetail = strings.TrimSpace(probe.Get("GOVERSION") + " " + probe.Get("GOOS") + "/" + probe.Get("GOARCH"))
+		}
+	case rustdyn.Eco:
+		exe, probe, err := ix.rustProbe(pctx, rf, nil)
+		if err != nil {
+			d.ProbeError = err.Error()
+		} else {
+			d.Executable = exe
+			d.ProbeOK = true
+			d.ProbeDetail = strings.TrimSpace(probe.RustcVersion)
+			if why := rustdyn.Check(probe); why != "" {
+				d.RecordIssue = why
+			} else {
+				d.RecordReady = true
+			}
 		}
 	}
 

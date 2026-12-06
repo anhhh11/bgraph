@@ -24,7 +24,8 @@ func TestRelevantArgs(t *testing.T) {
 		{"go", []string{"-race", "-count", "1"}, []string{"-race"}},
 		{"pytest", []string{"-q", "-n", "4", "-m", "not slow", "-rA"}, []string{"-m", "not slow"}},
 		{"maven", []string{"-B", "-Dmaven.repo.local=/tmp/m2", "-Pintegration"}, []string{"-Pintegration"}},
-		{"cargo", []string{"--release"}, []string{"--release"}}, // a runner without a neutral table: everything counts
+		{"cargo", []string{"-q", "-j", "4", "--color=always", "--release", "--features", "serde"}, []string{"--release", "--features", "serde"}},
+		{"swift", []string{"--configuration", "release"}, []string{"--configuration", "release"}}, // a runner without a neutral table: everything counts
 	}
 	for _, c := range cases {
 		if got := relevantArgs(c.run, c.args); !slices.Equal(got, c.want) {
@@ -46,6 +47,24 @@ func TestSplitGoArgs(t *testing.T) {
 	}
 	if _, _, why := splitGoArgs([]string{"-run", "TestX"}); why == "" {
 		t.Error("-run cannot be reproduced by a recording")
+	}
+}
+
+func TestSplitCargoArgs(t *testing.T) {
+	b, tst, why := splitCargoArgs([]string{"--features", "serde", "--release", "--", "--nocapture"})
+	if why != "" || !slices.Equal(b, []string{"--features", "serde", "--release"}) || !slices.Equal(tst, []string{"--nocapture"}) {
+		t.Fatalf("build %q test %q why %q", b, tst, why)
+	}
+	for _, bad := range [][]string{
+		{"--lib"},
+		{"--no-run"},
+		{"--", "--exact", "foo"},
+		{"--", "--skip", "bar"},
+		{"--", "filter_str"},
+	} {
+		if _, _, why := splitCargoArgs(bad); why == "" {
+			t.Errorf("%q must be rejected", bad)
+		}
 	}
 }
 

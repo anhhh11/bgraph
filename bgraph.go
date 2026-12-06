@@ -19,6 +19,7 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic/phpdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/pydyn"
 	"github.com/qxbao/bgraph/internal/dynamic/rbdyn"
+	"github.com/qxbao/bgraph/internal/dynamic/rustdyn"
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/eco/cpp"
 	"github.com/qxbao/bgraph/internal/eco/dart"
@@ -73,6 +74,8 @@ type Options struct {
 	PHP string
 	// Go: go command of the dynamic layer, overriding bgraph.toml [dynamic_layer] go.
 	Go string
+	// Cargo: cargo command of the dynamic layer, overriding bgraph.toml [dynamic_layer] cargo.
+	Cargo string
 	// RunnerArgs: arguments the caller adds to a test runner's command (-tags dev, -m "not slow"...), by runner ("go", "pytest",
 	// "jest"...) or "<runner>@<project directory>" (a project of a monorepo; wins over "<runner>"). They replace bgraph.toml
 	// [runner_args] entries with the same key. The dynamic layer records with them and uses a record only when they still match
@@ -100,6 +103,8 @@ type Index struct {
 	phpProbes phpdyn.ProbeCache
 	// goProbes caches the go command's probe (go env).
 	goProbes godyn.ProbeCache
+	// rustProbes caches the cargo/rustc toolchain probe.
+	rustProbes rustdyn.ProbeCache
 }
 
 // Open opens the repo containing root.

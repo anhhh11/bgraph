@@ -147,7 +147,7 @@ func (f *File) Excluded(p string) bool {
 func (f *File) HasExclude() bool { return f != nil && len(f.Index.Exclude) > 0 }
 
 // DynamicEcosystems are the ecosystems with a dynamic layer (docs/dynamic-layer.md).
-var DynamicEcosystems = []string{"python", "node", "jvm", "dotnet", "ruby", "php", "go"}
+var DynamicEcosystems = []string{"python", "node", "jvm", "dotnet", "ruby", "php", "go", "rust"}
 
 // DynamicLayer is the [dynamic_layer] table: the dynamic layer (docs/dynamic-layer.md), off by default. It is a table of its own,
 // not [dynamic], because [[dynamic]] is already the array of dynamic-import declarations and TOML cannot hold both.
@@ -170,6 +170,9 @@ type DynamicLayer struct {
 	// Go: the go command used by `bgraph record` and, at selection time, for the Go environment fingerprint (same rules as
 	// Python). Empty: "go".
 	Go string
+	// Cargo: the cargo command used by `bgraph record` and, at selection time, for the Rust environment fingerprint (same rules
+	// as Python). Empty: "cargo".
+	Cargo string
 	// TrustNativeEnv: native extension modules installed in the environment (not CPython's own) do not make a record
 	// incomplete; the environment fingerprint covers their versions.
 	TrustNativeEnv bool
@@ -328,6 +331,7 @@ type rawFile struct {
 		Ruby           string   `toml:"ruby"`
 		PHP            string   `toml:"php"`
 		Go             string   `toml:"go"`
+		Cargo          string   `toml:"cargo"`
 		TrustNativeEnv bool     `toml:"trust_native_env"`
 	} `toml:"dynamic_layer"`
 	Lockfile struct {
@@ -630,8 +634,11 @@ func Parse(name string, data []byte) (*File, error) {
 	if strings.ContainsRune(dl.Go, 0) || dl.Go != strings.TrimSpace(dl.Go) {
 		return nil, fmt.Errorf("%s: dynamic_layer.go: invalid executable %q", name, dl.Go)
 	}
-	f.Dynamic.Python, f.Dynamic.Node, f.Dynamic.Ruby, f.Dynamic.PHP, f.Dynamic.Go, f.Dynamic.TrustNativeEnv = dl.Python, dl.Node, dl.Ruby,
-		dl.PHP, dl.Go, dl.TrustNativeEnv
+	if strings.ContainsRune(dl.Cargo, 0) || dl.Cargo != strings.TrimSpace(dl.Cargo) {
+		return nil, fmt.Errorf("%s: dynamic_layer.cargo: invalid executable %q", name, dl.Cargo)
+	}
+	f.Dynamic.Python, f.Dynamic.Node, f.Dynamic.Ruby, f.Dynamic.PHP, f.Dynamic.Go, f.Dynamic.Cargo, f.Dynamic.TrustNativeEnv = dl.Python, dl.Node, dl.Ruby,
+		dl.PHP, dl.Go, dl.Cargo, dl.TrustNativeEnv
 	switch lv := raw.Lockfile.Level; lv {
 	case "", LockL0, LockL1, LockL2:
 		f.Lockfile.Level = lv

@@ -236,6 +236,13 @@ reason = "The test environment loads these services lazily through ordinary Ruby
 #                      process per function with Go coverage, docs/dynamic-layer.md §12) executed a changed function;
 #                      the package is still built (`-run '^$'` when none is kept). Only when every changed file is a
 #                      modified .go file whose changes lie inside function bodies, a test file or a documentation file.
+#   cargo            : cargo command for `bgraph record --eco rust` and the Rust fingerprint ("cargo" on PATH by default;
+#                      recording also needs llvm-profdata and llvm-cov via `rustup component add llvm-tools-preview`).
+#                      The "rust" ecosystem narrows selected lib, bin and integration test targets to the test functions
+#                      whose recorded run (one process per function with LLVM source-based coverage,
+#                      docs/dynamic-layer.md §13) executed a changed concrete function; the target is still compiled
+#                      (`--no-run` when none is kept). Only when every changed file is a modified .rs file whose changes
+#                      lie inside eligible concrete function bodies, a test file or an unreferenced documentation file.
 #   trust_native_env : native extension modules installed in the environment (not CPython's own) do not make a
 #                      record incomplete; their versions are part of the fingerprint. Default false. (Node: the
 #                      toolchain addons of docs/dynamic-layer.md §8.3 are accepted without it.)
@@ -250,6 +257,7 @@ reason = "The test environment loads these services lazily through ordinary Ruby
 # node = "node"
 # php = "php"
 # go = "go"
+# cargo = "cargo"
 # trust_native_env = false
 
 # ---------------------------------------------------------------------------------------------------------------------
