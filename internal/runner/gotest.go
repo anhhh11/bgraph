@@ -26,17 +26,25 @@ func goRunFilter(names []string) string {
 // by the Go layer (ClassFilter) gets a command of its own with `-run '^(A|B)$'` (`-run '^$'` when no function is kept: the
 // package still compiles and vets); when that command line is too long the unit runs whole with the others.
 func goCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) {
-	groups := map[string][]string{}
-	whole := map[string]bool{}
-	filtered := map[string][]Command{}
-	seen := map[string]bool{}
+	type modKey struct{ mod, setup string }
+	type modGroup struct {
+		pkgs     []string
+		whole    bool
+		filtered []Command
+		rArgs    []string
+		rEnv     []string
+	}
+	groups := map[modKey]*modGroup{}
+	var keys []modKey
 	var notes []string
-	var mods []string
 	for _, t := range tests {
 		mod := cleanProject(t.Project)
-		if !seen[mod] {
-			seen[mod] = true
-			mods = append(mods, mod)
+		k := modKey{mod, setupKey(t)}
+		g, exists := groups[k]
+		if !exists {
+			g = &modGroup{rArgs: t.RunnerArgs, rEnv: t.RunnerEnv}
+			groups[k] = g
+			keys = append(keys, k)
 		}
 		dir, ok := golang.ParseUnitID(t.Unit)
 		rel := ""
@@ -44,37 +52,52 @@ func goCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) {
 			rel, ok = relDir(mod, dir)
 		}
 		if !ok {
-			whole[mod] = true
+			g.whole = true
 			continue
 		}
 		if t.ClassFilter {
-			argv := []string{"go", "test", "-run", goRunFilter(t.Classes), rel}
+			preArgs, postArgs := splitAtToken(g.rArgs, "-args")
+			argv := make([]string, 0, 5+len(preArgs)+len(postArgs))
+			argv = append(argv, "go", "test")
+			argv = append(argv, preArgs...)
+			argv = append(argv, "-run", goRunFilter(t.Classes), rel)
+			argv = append(argv, postArgs...)
 			if len(strings.Join(argv, " ")) <= maxArgs(opt) {
 				note := fmt.Sprintf("Go layer: %d test functions", len(t.Classes))
 				if len(t.Classes) == 0 {
 					note = "Go layer: no test function is affected; the package is still compiled and vetted"
 				}
-				filtered[mod] = append(filtered[mod], Command{Runner: golang.Runner, Project: mod, Argv: argv, Note: note})
+				g.filtered = append(g.filtered, Command{Runner: golang.Runner, Project: mod, Argv: argv, Env: mergeEnv(g.rEnv), Note: note})
 				continue
 			}
 			notes = append(notes, fmt.Sprintf("go: the %d test functions kept by the Go layer for %s do not fit on one command line: the whole package runs", len(t.Classes), t.Unit))
 		}
-		groups[mod] = append(groups[mod], rel)
+		g.pkgs = append(g.pkgs, rel)
 	}
-	sort.Strings(mods)
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].mod != keys[j].mod {
+			return keys[i].mod < keys[j].mod
+		}
+		return keys[i].setup < keys[j].setup
+	})
 	var cmds []Command
-	for _, mod := range mods {
-		if whole[mod] {
-			cmds = append(cmds, Command{Runner: golang.Runner, Project: mod, Argv: []string{"go", "test", "./..."},
+	for _, k := range keys {
+		g := groups[k]
+		preArgs, postArgs := splitAtToken(g.rArgs, "-args")
+		prefix := append([]string{"go", "test"}, preArgs...)
+		if g.whole {
+			argv := append(append([]string(nil), prefix...), "./...")
+			argv = append(argv, postArgs...)
+			cmds = append(cmds, Command{Runner: golang.Runner, Project: k.mod, Argv: argv, Env: mergeEnv(g.rEnv),
 				Note: "a selected unit could not be placed in the module: running the whole module"})
 			continue
 		}
-		if len(groups[mod]) > 0 {
-			c, n := batch(golang.Runner, mod, []string{"go", "test"}, dedupe(groups[mod]), maxArgs(opt))
+		if len(g.pkgs) > 0 {
+			c, n := batchWith(golang.Runner, k.mod, prefix, dedupe(g.pkgs), postArgs, g.rEnv, maxArgs(opt))
 			cmds = append(cmds, c...)
 			notes = append(notes, n...)
 		}
-		cmds = append(cmds, filtered[mod]...)
+		cmds = append(cmds, g.filtered...)
 	}
 	return cmds, append(notes, goNote)
 }

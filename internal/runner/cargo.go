@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/qxbao/bgraph/internal/eco/rust"
@@ -14,10 +15,12 @@ const cargoNote = "cargo: running a subset with -p changes feature unification c
 // because cargo cannot combine --doc with other target selectors). Units are addressed by package name (-p) when the unit carries
 // it, otherwise by --manifest-path.
 func cargoCommands(tests []model.SelectedTest) ([]Command, []string) {
-	type pkgKey struct{ dir, name string }
+	type pkgKey struct{ dir, name, setup string }
 	type group struct {
 		flags []string // "--lib", "--test", "a", ...
 		doc   bool
+		rArgs []string
+		rEnv  []string
 	}
 	groups := map[pkgKey]*group{}
 	var keys []pkgKey
@@ -27,10 +30,10 @@ func cargoCommands(tests []model.SelectedTest) ([]Command, []string) {
 			// An ID we cannot interpret: run the whole package rather than drop it.
 			dir, kind = cleanProject(t.Project), ""
 		}
-		k := pkgKey{cleanProject(dir), t.Package}
+		k := pkgKey{cleanProject(dir), t.Package, setupKey(t)}
 		g := groups[k]
 		if g == nil {
-			g = &group{}
+			g = &group{rArgs: t.RunnerArgs, rEnv: t.RunnerEnv}
 			groups[k] = g
 			keys = append(keys, k)
 		}
@@ -56,22 +59,30 @@ func cargoCommands(tests []model.SelectedTest) ([]Command, []string) {
 		if keys[i].dir != keys[j].dir {
 			return keys[i].dir < keys[j].dir
 		}
-		return keys[i].name < keys[j].name
+		if keys[i].name != keys[j].name {
+			return keys[i].name < keys[j].name
+		}
+		return keys[i].setup < keys[j].setup
 	})
 	var cmds []Command
 	for _, k := range keys {
 		g := groups[k]
+		env := mergeEnv(g.rEnv)
 		sel := []string{"-p", k.name}
 		if k.name == "" {
 			sel = []string{"--manifest-path", manifestPath(k.dir)}
 		}
 		if len(g.flags) > 0 {
 			argv := append([]string{"cargo", "test"}, sel...)
-			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: append(argv, dedupeFlags(g.flags)...)})
+			argv = append(argv, dedupeFlags(g.flags)...)
+			argv = append(argv, g.rArgs...)
+			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: argv, Env: slices.Clone(env)})
 		}
 		if g.doc {
 			argv := append([]string{"cargo", "test"}, sel...)
-			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: append(argv, "--doc"),
+			argv = append(argv, "--doc")
+			argv = append(argv, g.rArgs...)
+			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: argv, Env: env,
 				Note: "cargo cannot combine --doc with other target selectors"})
 		}
 	}

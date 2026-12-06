@@ -146,6 +146,7 @@ type TestCommandsInput struct {
 	Dynamic          *bool    `json:"dynamic,omitempty" jsonschema:"narrow widened tests with recorded dependencies (true) or never (false); default: bgraph.toml [dynamic_layer]"`
 	BuildDir         string   `json:"build_dir,omitempty" jsonschema:"configured CTest or Meson build directory, relative to each project or absolute; default build"`
 	BuildConfig      string   `json:"build_config,omitempty" jsonschema:"CMake build configuration for multi-config generators"`
+	NoRunnerArgs     bool     `json:"no_runner_args,omitempty" jsonschema:"do not apply [runner_args] and [runner_env] from bgraph.toml"`
 }
 
 // CommandLine is one command of a run plan, with the shell line to run it from the repository root.
@@ -180,7 +181,7 @@ func (t *Tools) TestCommands(ctx context.Context, in TestCommandsInput) (TestCom
 	if err != nil {
 		return TestCommandsOutput{}, err
 	}
-	plan, err := bgraph.Commands(sel, bgraph.CommandOptions{BuildDir: in.BuildDir, BuildConfig: in.BuildConfig})
+	plan, err := bgraph.Commands(sel, bgraph.CommandOptions{BuildDir: in.BuildDir, BuildConfig: in.BuildConfig, NoRunnerArgs: in.NoRunnerArgs})
 	if err != nil {
 		return TestCommandsOutput{}, err
 	}

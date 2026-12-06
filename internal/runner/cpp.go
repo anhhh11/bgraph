@@ -32,6 +32,8 @@ func cppCommands(tests []model.SelectedTest, opt Options) ([]Command, error) {
 	type group struct {
 		names []string
 		whole bool
+		rArgs []string
+		rEnv  []string
 	}
 	groups := map[key]*group{}
 	var keys []key
@@ -39,7 +41,7 @@ func cppCommands(tests []model.SelectedTest, opt Options) ([]Command, error) {
 		k := key{cleanProject(t.Project), t.Runner}
 		g := groups[k]
 		if g == nil {
-			g = &group{}
+			g = &group{rArgs: t.RunnerArgs, rEnv: t.RunnerEnv}
 			groups[k] = g
 			keys = append(keys, k)
 		}
@@ -90,7 +92,8 @@ func cppCommands(tests []model.SelectedTest, opt Options) ([]Command, error) {
 		if strings.HasPrefix(buildDir, "-") {
 			buildDir = "./" + buildDir
 		}
-		cmd := Command{Runner: k.runner, Project: k.project}
+		preDash, postDash := splitAtToken(g.rArgs, "--")
+		cmd := Command{Runner: k.runner, Project: k.project, Env: mergeEnv(g.rEnv)}
 		var build []string
 		switch k.runner {
 		case cpp.CTestRunner:
@@ -100,13 +103,16 @@ func cppCommands(tests []model.SelectedTest, opt Options) ([]Command, error) {
 				build = append(build, "--config", opt.BuildConfig)
 				cmd.Argv = append(cmd.Argv, "--build-config", opt.BuildConfig)
 			}
+			cmd.Argv = append(cmd.Argv, preDash...)
 		case cpp.MesonRunner:
-			cmd.Argv = []string{"meson", "test", "-C", buildDir, "--print-errorlogs"}
+			cmd.Argv = append([]string{"meson", "test", "-C", buildDir, "--print-errorlogs"}, preDash...)
 		}
-		if !cppLineFits(k.project, cmd.Argv, maxArgs(opt)) || (build != nil && !cppLineFits(k.project, build, maxArgs(opt))) {
+		wholeArgv := append(slices.Clone(cmd.Argv), postDash...)
+		if !cppLineFits(k.project, wholeArgv, maxArgs(opt)) || (build != nil && !cppLineFits(k.project, build, maxArgs(opt))) {
 			return nil, fmt.Errorf("C/C++ command for %s exceeds the argument limit", k.project)
 		}
 		if g.whole {
+			cmd.Argv = wholeArgv
 			cmd.Note = "a selected test has no portable native filter: running the whole project"
 		} else {
 			slices.Sort(g.names)
@@ -118,9 +124,11 @@ func cppCommands(tests []model.SelectedTest, opt Options) ([]Command, error) {
 				filter = []string{"-R", "^(" + strings.Join(filter, "|") + ")$"}
 			}
 			args := append(slices.Clone(cmd.Argv), filter...)
+			args = append(args, postDash...)
 			if cppLineFits(k.project, args, maxArgs(opt)) {
 				cmd.Argv = args
 			} else {
+				cmd.Argv = wholeArgv
 				cmd.Note = "the native test filter exceeds the argument limit: running the whole project"
 			}
 		}

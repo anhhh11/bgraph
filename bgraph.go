@@ -238,7 +238,9 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 	}
 	res := selector.Run(ctx, in)
 	ix.cache.Flush()
-	return ix.applyDynamic(ctx, ch, in, res), nil
+	sel := ix.applyDynamic(ctx, ch, in, res)
+	ix.attachRunnerSetup(rf, &sel)
+	return sel, nil
 }
 
 // Ecosystems are the supported ecosystems; with bgraph.toml [index] exclude they analyze the trees without the excluded files.

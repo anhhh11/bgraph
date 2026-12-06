@@ -36,19 +36,21 @@ func dotnetCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 			continue
 		}
 		seen[proj] = true
+		env := mergeEnv(t.RunnerEnv)
 		if t.ClassFilter {
 			if len(t.Classes) == 0 {
-				cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: []string{"dotnet", "build", proj},
+				cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: append([]string{"dotnet", "build", proj}, t.RunnerArgs...), Env: env,
 					Note: "class layer: no test class of this project is affected; it is only built"})
 				continue
 			}
-			if f := dotnetClassFilter(t.Classes); len(f) <= opt.MaxArgChars {
+			if f := dotnetClassFilter(t.Classes); len(f)+argLen(t.RunnerArgs) <= opt.MaxArgChars {
 				argv := []string{"dotnet", "test", proj, "--filter", f}
 				if t.Config != "" {
 					argv = []string{"dotnet", "test", "--project", proj, "--filter", f}
 					mtp = true
 				}
-				cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: argv,
+				argv = append(argv, t.RunnerArgs...)
+				cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: argv, Env: env,
 					Note: fmt.Sprintf("class layer: %d test classes", len(t.Classes))})
 				continue
 			}
@@ -61,7 +63,8 @@ func dotnetCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 		} else {
 			argv = append(argv, proj)
 		}
-		cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: argv})
+		argv = append(argv, t.RunnerArgs...)
+		cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: argv, Env: env})
 	}
 	notes = append(notes, dotnetNote)
 	if mtp {

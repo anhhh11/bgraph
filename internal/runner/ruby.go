@@ -34,11 +34,11 @@ func rubyConfig(c string) (gemfile string, libs []string) {
 //
 // `bundle exec` is used when the project has a Gemfile (at or above its directory).
 func rubyCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) {
-	type key struct{ project, runner, config string }
+	type key struct{ project, runner, config, setup string }
 	groups := map[key][]model.SelectedTest{}
 	var keys []key
 	for _, t := range tests {
-		k := key{cleanProject(t.Project), t.Runner, t.Config}
+		k := key{cleanProject(t.Project), t.Runner, t.Config, setupKey(t)}
 		if _, ok := groups[k]; !ok {
 			keys = append(keys, k)
 		}
@@ -52,39 +52,49 @@ func rubyCommands(tests []model.SelectedTest, opt Options) ([]Command, []string)
 		if a.runner != b.runner {
 			return a.runner < b.runner
 		}
-		return a.config < b.config
+		if a.config != b.config {
+			return a.config < b.config
+		}
+		return a.setup < b.setup
 	})
 	var cmds []Command
 	notes := []string{rubyNote}
 	for _, k := range keys {
+		rArgs, rEnv := groups[k][0].RunnerArgs, groups[k][0].RunnerEnv
 		gemfile, libs := rubyConfig(k.config)
 		var bundle []string
 		if gemfile != "" {
 			bundle = []string{"bundle", "exec"}
 		}
-		var prefix, whole []string
+		var prefix, whole, suffix []string
 		switch k.runner {
 		case "rspec":
 			prefix = append(append([]string(nil), bundle...), "rspec")
-			whole = prefix
+			whole = append(append([]string(nil), prefix...), rArgs...)
+			suffix = rArgs
 		case ruby.RunnerCucumber:
-			whole = append(append([]string(nil), bundle...), "cucumber")
+			base := append(append([]string(nil), bundle...), "cucumber")
+			whole = append(append([]string(nil), base...), rArgs...)
 			// Some Cucumber versions search for support relative to the selected
 			// feature. Load the full conventional support tree in every batch.
-			prefix = append(append([]string(nil), whole...), "--require", "features")
+			prefix = append(append([]string(nil), base...), "--require", "features")
+			suffix = rArgs
 		case "rails":
 			prefix = []string{"bin/rails", "test"}
-			whole = prefix
+			whole = append(append([]string(nil), prefix...), rArgs...)
+			suffix = rArgs
 		case "minitest":
 			prefix = append([]string(nil), bundle...)
 			prefix = append(prefix, "ruby")
 			for _, l := range libs {
 				prefix = append(prefix, "-I"+l)
 			}
+			// Minitest's loader requires every argument after -e as a file, so runner_args are Ruby interpreter options before -e (rbdyn.Argv).
+			prefix = append(prefix, rArgs...)
 			prefix = append(prefix, "-e", minitestLoader)
 			whole = append(append([]string(nil), bundle...), "rake", "test")
 		default: // rake
-			whole = append(append([]string(nil), bundle...), "rake", "test")
+			whole = append(append(append([]string(nil), bundle...), "rake", "test"), rArgs...)
 		}
 		var args []string
 		all := prefix == nil
@@ -107,12 +117,23 @@ func rubyCommands(tests []model.SelectedTest, opt Options) ([]Command, []string)
 			}
 		}
 		if all || len(args) == 0 {
-			cmds = append(cmds, Command{Runner: k.runner, Project: k.project, Argv: append([]string(nil), whole...),
+			wholeEnv := mergeEnv(rEnv)
+			if k.runner == "minitest" && len(rArgs) > 0 {
+				// Whole minitest falls back to `rake test`; pass Ruby interpreter flags via RUBYOPT.
+				prev := ""
+				for _, kv := range wholeEnv {
+					if v, ok := strings.CutPrefix(kv, "RUBYOPT="); ok {
+						prev = v
+					}
+				}
+				wholeEnv = mergeEnv(wholeEnv, "RUBYOPT="+strings.TrimSpace(prev+" "+strings.Join(rArgs, " ")))
+			}
+			cmds = append(cmds, Command{Runner: k.runner, Project: k.project, Argv: append([]string(nil), whole...), Env: wholeEnv,
 				Note: "the test file set is computed (or a file lies outside the project): running the whole project"})
 			notes = append(notes, k.project+"/"+k.runner+": running the whole project suite")
 			continue
 		}
-		c, n := batch(k.runner, k.project, prefix, dedupe(args), maxArgs(opt))
+		c, n := batchWith(k.runner, k.project, prefix, dedupe(args), suffix, rEnv, maxArgs(opt))
 		cmds = append(cmds, c...)
 		notes = append(notes, n...)
 	}

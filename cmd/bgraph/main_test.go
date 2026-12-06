@@ -129,3 +129,51 @@ func TestCLIVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestCLICommandRunnerArgsAndNoRunnerArgs(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	gitEnvFor(t)
+	root := t.TempDir()
+	git(t, root, "init", "-q", "-b", "main")
+	git(t, root, "config", "core.autocrlf", "false")
+	write(t, root, "pyproject.toml", "[tool.pytest.ini_options]\n")
+	write(t, root, "src/core.py", "V = 1\n")
+	write(t, root, "tests/test_core.py", "from src.core import V\ndef test_c(): assert V == 1\n")
+	write(t, root, "services/api/pyproject.toml", "[tool.pytest.ini_options]\n")
+	write(t, root, "services/api/handler.py", "H = 1\n")
+	write(t, root, "services/api/test_handler.py", "from handler import H\ndef test_h(): assert H == 1\n")
+	write(t, root, "bgraph.toml", `[runner_args]
+pytest = ["-q"]
+"pytest@services/api" = ["-m", "not slow"]
+
+[runner_env]
+"pytest@services/api" = ["API_MODE=test '1'"]
+`)
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-q", "-m", "init")
+	write(t, root, "src/core.py", "V = 2\n")
+	write(t, root, "services/api/handler.py", "H = 2\n")
+
+	var out, errb bytes.Buffer
+	if code := run([]string{"command", "--root", root, "--base", "HEAD"}, &out, &errb); code != 0 {
+		t.Fatalf("command: %d %s", code, errb.String())
+	}
+	got := out.String()
+	wantRoot := "python -m pytest --rootdir . -c pyproject.toml tests/test_core.py -q"
+	wantAPI := `(cd services/api && API_MODE='test '\''1'\''' python -m pytest --rootdir . -c pyproject.toml test_handler.py -m 'not slow')`
+	if !strings.Contains(got, wantRoot+"\n") || !strings.Contains(got, wantAPI+"\n") {
+		t.Fatalf("unexpected CLI command output:\n%s\nwant %q and %q", got, wantRoot, wantAPI)
+	}
+
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"command", "--root", root, "--base", "HEAD", "--no-runner-args"}, &out, &errb); code != 0 {
+		t.Fatalf("command --no-runner-args: %d %s", code, errb.String())
+	}
+	raw := out.String()
+	if strings.Contains(raw, "API_MODE=") || strings.Contains(raw, "not slow") || strings.Contains(raw, " -q") {
+		t.Fatalf("--no-runner-args did not omit runner setup:\n%s", raw)
+	}
+}
