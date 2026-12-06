@@ -93,7 +93,7 @@ const (
 )
 
 // AnalyzerVersion: bump whenever the analysis rules change to invalidate stored analysis snapshots.
-const AnalyzerVersion = "jvm-8"
+const AnalyzerVersion = "jvm-9"
 
 // Eco is the JVM ecosystem.
 type Eco struct {
@@ -293,10 +293,27 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 	return a, nil
 }
 
+// hasPathSeg reports whether slash-separated path p contains exact segment seg without allocating.
+func hasPathSeg(p, seg string) bool {
+	n := len(seg)
+	for start := 0; start < len(p); {
+		i := strings.Index(p[start:], seg)
+		if i < 0 {
+			return false
+		}
+		pos := start + i
+		end := pos + n
+		if (pos == 0 || p[pos-1] == '/') && (end == len(p) || p[end] == '/') {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
+}
+
 // skipFile: files that are never inputs of a unit (VCS metadata, vendored node_modules).
 func skipFile(p string) bool {
-	q := "/" + p + "/"
-	return strings.Contains(q, "/.git/") || strings.Contains(q, "/node_modules/")
+	return hasPathSeg(p, ".git") || hasPathSeg(p, "node_modules")
 }
 
 // outputDir: the first path segment of rel is build output of the unit kind.

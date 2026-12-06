@@ -41,9 +41,8 @@ func skipMillPath(p string) bool {
 	if skipFile(p) {
 		return true
 	}
-	q := "/" + p + "/"
-	for _, seg := range []string{"/out/", "/target/", "/.bsp/", "/.bloop/", "/.metals/"} {
-		if strings.Contains(q, seg) {
+	for _, seg := range []string{"out", "target", ".bsp", ".bloop", ".metals"} {
+		if hasPathSeg(p, seg) {
 			return true
 		}
 	}
@@ -80,12 +79,19 @@ func loadMill(t tree.Tree) *millModel {
 	hasAny := func(p string) bool { return t.Has(p) }
 	var roots []string
 	for _, p := range t.Files() {
+		base := path.Base(p)
+		if base != "build.mill" && base != "build.mill.scala" && base != "build.sc" {
+			continue
+		}
 		if skipMillPath(p) || underAllSrc(p, hasAny) {
 			continue
 		}
 		if isMillRootScript(t, p) {
 			roots = append(roots, p)
 		}
+	}
+	if len(roots) == 0 {
+		return m
 	}
 	sort.Strings(roots)
 	for _, rf := range roots {
@@ -110,7 +116,7 @@ func loadMill(t tree.Tree) *millModel {
 	}
 
 	for _, p := range t.Files() {
-		if skipMillPath(p) {
+		if !maybeMillClassifyPath(p) || skipMillPath(p) {
 			continue
 		}
 		mb := m.rootAbove(path.Dir(p))
@@ -125,7 +131,7 @@ func loadMill(t tree.Tree) *millModel {
 		if base == "package.mill" || base == "package.mill.scala" || strings.HasSuffix(base, ".mill") || strings.HasSuffix(base, ".mill.scala") {
 			mb.extraFiles = append(mb.extraFiles, p)
 			mb.dynamic = append(mb.dynamic, "multi-file Mill script "+rel)
-		} else if rel == ".mill-version" || rel == ".config/mill-version" || rel == "mill" || rel == "millw" || rel == "mill.bat" {
+		} else if isMillGlobalConfig(rel) {
 			mb.extraFiles = append(mb.extraFiles, p)
 		}
 	}
@@ -863,8 +869,25 @@ func (e *Eco) millModel(t tree.Tree) *millModel {
 	return m
 }
 
+func isMillGlobalConfig(rel string) bool {
+	switch rel {
+	case ".mill-version", ".config/mill-version", ".mill-jvm-opts", "mill", "millw", "mill.bat":
+		return true
+	}
+	return false
+}
+
+func maybeMillClassifyPath(p string) bool {
+	bname := path.Base(p)
+	switch bname {
+	case "build.sc", ".mill-version", "mill-version", ".mill-jvm-opts", "mill", "millw", "mill.bat":
+		return true
+	}
+	return strings.HasSuffix(bname, ".mill") || strings.HasSuffix(bname, ".mill.scala")
+}
+
 func (e *Eco) classifyMill(p string, base, head tree.Tree) ([]model.Widening, bool) {
-	if skipMillPath(p) {
+	if !maybeMillClassifyPath(p) || skipMillPath(p) {
 		return nil, false
 	}
 	var models []*millModel
@@ -895,7 +918,7 @@ func (e *Eco) classifyMill(p string, base, head tree.Tree) ([]model.Widening, bo
 		}
 		return []model.Widening{jvmBuildWiden(model.ReasonManifestChanged, p, mb.dir, "Mill build definition ("+bname+") changed")}, true
 	}
-	if rel == ".mill-version" || rel == ".config/mill-version" || rel == "mill" || rel == "millw" || rel == "mill.bat" {
+	if isMillGlobalConfig(rel) {
 		return []model.Widening{jvmBuildWiden(model.ReasonGlobalInput, p, mb.dir, "Mill version/wrapper ("+rel+") changed")}, true
 	}
 	return nil, false
