@@ -276,7 +276,7 @@ func (ix *Index) Doctor(ctx context.Context) (DoctorReport, error) {
 		}
 	}
 
-	// 5. Dynamic-layer probe readiness & record status across all 7 ecosystems.
+	// 5. Dynamic-layer probe readiness & record status across all dynamic ecosystems.
 	// Warm the HEAD analysis once when needed so parallel DynamicStatusOf calls hit ix.memo without redoing work.
 	canQueryHeadStatus := !rep.Git.Unborn && cfgErr == nil && ix.stateDir != ""
 	if canQueryHeadStatus {

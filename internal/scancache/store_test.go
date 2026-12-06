@@ -568,6 +568,12 @@ func TestWarnAndNeedsPrefetch(t *testing.T) {
 		{"spec/a.rb", true},
 		{"Sources/a.swift", true},
 		{"lib/a.dart", true},
+		{"src/a.zig", true},
+		{"lib/a.ex", true},
+		{"test/a_test.exs", true},
+		{"src/main/scala/App.scala", true},
+		{"build.sc", true},
+		{"src/test/groovy/AppSpec.groovy", true},
 		{"src/a.cpp", true},
 		{"src/a.php", false},
 		{"src/shared.inc", true}, // php is cached, cpp is not
@@ -580,6 +586,14 @@ func TestWarnAndNeedsPrefetch(t *testing.T) {
 	cached["cpp"] = true
 	if NeedsPrefetch("src/shared.inc", cached) {
 		t.Error("NeedsPrefetch(.inc) = true when both php and cpp are cached")
+	}
+	cached["zig"] = true
+	cached["elixir"] = true
+	cached["jvm"] = true
+	for _, p := range []string{"src/a.zig", "lib/a.ex", "test/a_test.exs", "src/App.scala", "build.sc", "src/AppSpec.groovy"} {
+		if NeedsPrefetch(p, cached) {
+			t.Errorf("NeedsPrefetch(%q) = true when its ecosystem is cached", p)
+		}
 	}
 }
 

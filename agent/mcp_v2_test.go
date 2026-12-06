@@ -310,8 +310,15 @@ func TestRepoStatusTool(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(rustOnly.Ecosystems) != 1 || rustOnly.Ecosystems[0].Eco != "rust" || len(rustOnly.Dynamic) != 0 {
+		if len(rustOnly.Ecosystems) != 1 || rustOnly.Ecosystems[0].Eco != "rust" || len(rustOnly.Dynamic) != 1 || rustOnly.Dynamic[0].Eco != "rust" {
 			t.Fatalf("rust filter = %+v", rustOnly)
+		}
+		zigOnly, err := tools.RepoStatus(ctx, RepoStatusInput{Eco: "zig"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(zigOnly.Ecosystems) != 1 || zigOnly.Ecosystems[0].Eco != "zig" || len(zigOnly.Dynamic) != 0 {
+			t.Fatalf("zig filter = %+v", zigOnly)
 		}
 		if _, err := tools.RepoStatus(ctx, RepoStatusInput{Eco: "cobol"}); err == nil {
 			t.Error("unknown ecosystem accepted")

@@ -38,9 +38,10 @@ instructions, and because it then works without the server.
 `SKILL.md` that bgraph did not write is never overwritten or removed.
 
 **The hook** runs `bgraph agent hook` after every shell command (Claude Code's `Bash` and, on Windows, `PowerShell`
-tools; Codex's `Bash`). When the command ran a whole test suite across any of bgraph's 11 ecosystems (`go test ./...`,
-`npm test`, `pytest` or `cargo test` without a filter, `mvn test`, `./gradlew test`, `dotnet test`, `rspec`, `phpunit`
-or `composer test`, `swift test`, `ctest`, `meson test`, `dart test` or `flutter test`, `make test` and similar), it adds
+tools; Codex's `Bash`). When the command ran a whole test suite across any of bgraph's 13 ecosystems (`go test ./...`,
+`npm test`, `pytest` or `cargo test` without a filter, `mvn test`, `./gradlew test`, `sbt test`, `mill __.test`, `dotnet test`,
+`rspec`, `phpunit` or `composer test`, `swift test`, `ctest`, `meson test`, `dart test` or `flutter test`, `zig build test`,
+`mix test`, `make test` and similar), it adds
 one sentence to the agent's context pointing at `bgraph command`, at most once per session. Targeted or filtered runs
 (`go test ./pkg`, `pytest -k ...`, `swift test --skip ...`, `ctest -R ...`, `meson test -C build foo`,
 `dart test test/a_test.dart`, `composer test -- --filter ...`) are left alone. It never blocks a command and never fails

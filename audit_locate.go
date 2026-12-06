@@ -840,7 +840,7 @@ func (ix *virtualAuditIndex) resolveRust(f audit.Failure, resDir string) ([]unit
 		if rustAuditDocRe.MatchString(f.Case) || rustAuditDocRe.MatchString(f.Test) {
 			return ix.rustDocMatches([]string{file}), false
 		}
-		return ix.rustOwnerMatches([]string{file}), false
+		return attachMatchClass(ix.rustOwnerMatches([]string{file}), ix.rustTestFuncName(f, false)), false
 	}
 
 	// 2. Doc-test name: "src/lib.rs - ... (line N)".
@@ -865,7 +865,7 @@ func (ix *virtualAuditIndex) resolveRust(f audit.Failure, resDir string) ([]unit
 	}
 	for _, cand := range nextestCands {
 		if ms := ix.matchNextestBinaryID(cand); len(ms) > 0 {
-			return ms, false
+			return attachMatchClass(ms, ix.rustTestFuncName(f, true)), false
 		}
 	}
 
@@ -888,7 +888,7 @@ func (ix *virtualAuditIndex) resolveRust(f audit.Failure, resDir string) ([]unit
 			}
 		}
 		if len(ms) > 0 {
-			return ms, false
+			return attachMatchClass(ms, ix.rustTestFuncName(f, false)), false
 		}
 	}
 
@@ -896,15 +896,38 @@ func (ix *virtualAuditIndex) resolveRust(f audit.Failure, resDir string) ([]unit
 	if suite := strings.TrimSpace(f.Suite); suite != "" && !strings.Contains(suite, "::") {
 		if f.Classname == "" {
 			if ms := ix.rustCrateExecUnits(suite); len(ms) == 1 {
-				return ms, false
+				return attachMatchClass(ms, ix.rustTestFuncName(f, false)), false
 			} else if len(ms) > 1 {
-				return ms, false
+				return attachMatchClass(ms, ix.rustTestFuncName(f, false)), false
 			}
 		} else if ms := ix.rustCrateExecUnits(suite); len(ms) > 0 {
-			return ms, false
+			return attachMatchClass(ms, ix.rustTestFuncName(f, false)), false
 		}
 	}
 	return nil, false
+}
+
+func (ix *virtualAuditIndex) rustTestFuncName(f audit.Failure, nextest bool) string {
+	c := strings.TrimSpace(f.Case)
+	if c == "" || rustAuditDocRe.MatchString(c) {
+		return ""
+	}
+	if nextest || strings.Contains(c, "::") || f.Classname == "" || len(ix.matchNextestBinaryID(f.Classname)) > 0 {
+		return c
+	}
+	return strings.TrimSpace(f.Classname) + "::" + c
+}
+
+func attachMatchClass(ms []unitMatch, class string) []unitMatch {
+	if class == "" {
+		return ms
+	}
+	for i := range ms {
+		if ms[i].class == "" {
+			ms[i].class = class
+		}
+	}
+	return ms
 }
 
 func (ix *virtualAuditIndex) rustCrateExecUnits(pkg string) []unitMatch {
@@ -1503,6 +1526,20 @@ func (ix *virtualAuditIndex) evaluateMatch(m unitMatch, sel Selection, unitEco m
 		}
 		return verdictMissed, narrowedSubReason(sel.Narrowed, st.Unit+"#"+m.class,
 			"selected package, but its test function "+m.class+" was removed by the dynamic layer")
+
+	case rust.Name:
+		if len(st.Classes) == 0 {
+			return verdictMissed, narrowedSubReason(sel.Narrowed, st.Unit+"#"+m.class,
+				"selected Cargo target, but all its test functions were removed by the dynamic layer")
+		}
+		if m.class == "" {
+			return verdictUncertain, ""
+		}
+		if slices.Contains(st.Classes, m.class) {
+			return verdictCovered, ""
+		}
+		return verdictMissed, narrowedSubReason(sel.Narrowed, st.Unit+"#"+m.class,
+			"selected Cargo target, but its test function "+m.class+" was removed by the dynamic layer")
 	}
 
 	return verdictCovered, ""

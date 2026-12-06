@@ -578,3 +578,55 @@ func TestAuditGradleRootAndJVMTypeStemCollision(t *testing.T) {
 		t.Errorf("missed[1] = %+v, want gradle::sub mapped to sub/src/test/kotlin/com/fx/MultiTestSuite.kt with ClassFilter reason", rep.Missed[1])
 	}
 }
+
+func TestAuditRustClassFilter(t *testing.T) {
+	root := initAuditTestRepo(t, map[string]string{
+		"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"src/lib.rs": `pub fn add(a: i32, b: i32) -> i32 { a + b }
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn kept_fn() {}
+	#[test]
+	fn dropped_fn() {}
+}
+`,
+	})
+
+	ctx := context.Background()
+	ix, err := Open(ctx, root, Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	an, err := ix.analyzeRev(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sel := Selection{
+		Scope:   TierGraph,
+		Changed: []string{"src/lib.rs"},
+		Tests: []SelectedTest{
+			{Unit: ".::lib", Project: ".", Runner: "cargo", Package: "demo", ClassFilter: true, Classes: []string{"tests::kept_fn"}},
+		},
+		Narrowed: []NarrowedTest{
+			{Unit: ".::lib#tests::dropped_fn", Reason: "none of the changed functions were executed"},
+		},
+	}
+	junit := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="demo">
+    <testcase classname="demo" name="tests::kept_fn"><failure/></testcase>
+    <testcase classname="demo" name="tests::dropped_fn"><failure/></testcase>
+  </testsuite>
+</testsuites>`
+	rep := ix.auditSelection(sel, false, 1, an, []AuditResult{mustParseAudit(t, junit, "junit")})
+	if rep.Clean || len(rep.Missed) != 1 || len(rep.Unmapped) != 0 {
+		t.Fatalf("expected 1 Missed (tests::dropped_fn), got %+v", rep)
+	}
+	if rep.Missed[0].Unit != ".::lib" || !strings.Contains(rep.Missed[0].Reason, "tests::dropped_fn") ||
+		!strings.Contains(rep.Missed[0].Reason, "none of the changed functions were executed") {
+		t.Errorf("unexpected missed entry: %+v", rep.Missed[0])
+	}
+}
