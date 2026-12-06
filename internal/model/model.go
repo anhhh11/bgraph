@@ -154,6 +154,14 @@ const (
 	ImportZigImport   ImportKind = "zig_import"   // @import("..."): Suffix "std", "file", or "module" (Dynamic=true for non-literal)
 	ImportZigEmbed    ImportKind = "zig_embed"    // @embedFile("...")
 	ImportZigCInclude ImportKind = "zig_cinclude" // @cInclude("...") inside @cImport({...})
+	// Elixir (internal/scan/elixir documents Spec, Suffix and Dynamic for each kind).
+	ImportElixirAlias    ImportKind = "ex_alias"    // alias Foo.Bar / alias Foo.{A, B}
+	ImportElixirImport   ImportKind = "ex_import"   // import Foo.Bar
+	ImportElixirRequire  ImportKind = "ex_require"  // require Foo.Bar
+	ImportElixirUse      ImportKind = "ex_use"      // use Foo.Bar (macro expansion)
+	ImportElixirRef      ImportKind = "ex_ref"      // qualified module call/struct/@behaviour/@impl/defdelegate
+	ImportElixirResource ImportKind = "ex_resource" // @external_resource / Code.require_file / Code.eval_file
+	ImportElixirDynamic  ImportKind = "ex_dynamic"  // dynamic Module.concat / apply(var, ...) / Code.eval_string
 )
 
 // ImportRef is a reference found in the source text.
@@ -181,6 +189,8 @@ type ScanResult struct {
 	Dart *DartScan `json:"dart,omitempty"`
 	// Zig is set by the Zig scanner (.zig files).
 	Zig *ZigScan `json:"zig,omitempty"`
+	// Elixir is set by the Elixir scanner (.ex/.exs files).
+	Elixir *ElixirScan `json:"elixir,omitempty"`
 }
 
 // ZigScan holds Zig-specific lexical facts besides imports/embeds/cIncludes.
@@ -188,6 +198,19 @@ type ZigScan struct {
 	HasTests   bool     `json:"has_tests,omitempty"`
 	HasCImport bool     `json:"has_cimport,omitempty"`
 	TestNames  []string `json:"test_names,omitempty"`
+}
+
+// ElixirScan holds module definitions, protocol implementations, and compile-time signals from an Elixir file.
+type ElixirScan struct {
+	Modules       []string     `json:"modules,omitempty"`
+	Impls         []ElixirImpl `json:"impls,omitempty"`
+	HasCompileEnv bool         `json:"has_compile_env,omitempty"`
+}
+
+// ElixirImpl records one `defimpl Protocol, for: Target` declaration.
+type ElixirImpl struct {
+	Protocol string `json:"protocol"`
+	For      string `json:"for,omitempty"`
 }
 
 // DartScan describes the syntactic subset used for narrowing through re-exports.

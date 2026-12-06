@@ -1,0 +1,34 @@
+Opaque mix.exs (computed test_paths) falls back to a whole-project unit <elixir-all-tests:.> selected on changes without selecting unrelated projects.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", test_paths: custom_paths()]
+  defp custom_paths, do: ["test"]
+end
+-- base/lib/math.ex --
+defmodule Demo.Math do
+  def add(a, b), do: a + b
+end
+-- base/test/math_test.exs --
+defmodule Demo.MathTest do
+  use ExUnit.Case
+  test "add", do: assert Demo.Math.add(1, 2) == 3
+end
+-- base/other/mix.exs --
+defmodule Other.MixProject do
+  use Mix.Project
+  def project, do: [app: :other, version: "0.1.0", deps: []]
+end
+-- base/other/test/other_test.exs --
+defmodule OtherTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- head/lib/math.ex --
+defmodule Demo.Math do
+  def add(a, b), do: a + b + 1
+end
+-- want --
+widened <elixir-all-tests:.>
+noselect test/math_test.exs
+noselect other/test/other_test.exs

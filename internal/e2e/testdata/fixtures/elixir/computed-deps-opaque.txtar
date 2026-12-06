@@ -1,0 +1,22 @@
+Computed deps in mix.exs (`deps: SharedDeps.list()`) marks the Mix project opaque (<elixir-all-tests:.>) so changes never miss hidden dependencies.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: SharedDeps.list()]
+end
+-- base/lib/math.ex --
+defmodule Demo.Math do
+  def add(a, b), do: a + b
+end
+-- base/test/math_test.exs --
+defmodule Demo.MathTest do
+  use ExUnit.Case
+  test "add", do: assert Demo.Math.add(1, 2) == 3
+end
+-- head/lib/math.ex --
+defmodule Demo.Math do
+  def add(a, b), do: a + b + 1
+end
+-- want --
+widened <elixir-all-tests:.>
+noselect test/math_test.exs

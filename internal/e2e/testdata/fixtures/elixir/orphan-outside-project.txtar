@@ -1,0 +1,26 @@
+An unreferenced .ex file outside every Mix project in an Elixir repo widens to full (unreferenced_file).
+-- base/backend/mix.exs --
+defmodule Backend.MixProject do
+  use Mix.Project
+  def project, do: [app: :backend, version: "0.1.0", deps: []]
+end
+-- base/backend/lib/core.ex --
+defmodule Backend.Core do
+  def v, do: 1
+end
+-- base/backend/test/core_test.exs --
+defmodule Backend.CoreTest do
+  use ExUnit.Case
+  test "v", do: assert Backend.Core.v() == 1
+end
+-- base/scripts/orphan.ex --
+defmodule Orphan do
+  def x, do: 1
+end
+-- head/scripts/orphan.ex --
+defmodule Orphan do
+  def x, do: 2
+end
+-- want --
+full
+widen unreferenced_file

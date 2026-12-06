@@ -93,6 +93,9 @@ For Dart, use a test file, a glob over test files, a package directory, or a who
 For Zig, use a project directory, a test root's directory, or an exact ID such as `zig:packages/core::test:src/math_test.zig`
 (`zig:packages/core::all` for an opaque project). See [Zig](ecosystems/zig.md#addressing-units-in-bgraphtoml).
 
+For Elixir, use a test file, a glob over test files, a Mix project directory, or a whole-project ID such as
+`<elixir-all-tests:apps/core>`. See [Elixir](ecosystems/elixir.md#addressing-units-in-bgraphtoml).
+
 A target that matches no test unit of the current tree (a mistyped or stale directory, a package without tests, a glob
 that matches no unit's file) is a configuration error: when the rule matches a changed file, the selection is `full`
 (`user_rule`) and the detail names the target.

@@ -33,6 +33,8 @@ var kinds = []model.ImportKind{
 	model.ImportDartImport, model.ImportDartExport, model.ImportDartPart, model.ImportDartString, model.ImportDartLoad,
 	model.ImportDartProcess,
 	model.ImportZigImport, model.ImportZigEmbed, model.ImportZigCInclude,
+	model.ImportElixirAlias, model.ImportElixirImport, model.ImportElixirRequire, model.ImportElixirUse,
+	model.ImportElixirRef, model.ImportElixirResource, model.ImportElixirDynamic,
 }
 
 var kindIdx = func() map[model.ImportKind]byte {
@@ -135,6 +137,20 @@ func encode(r model.ScanResult) []byte {
 		}
 		b = append(b, fl)
 		b = appendStrings(b, z.TestNames)
+	}
+	if ex := r.Elixir; ex != nil {
+		b = append(b, 5)
+		var fl byte
+		if ex.HasCompileEnv {
+			fl |= 1
+		}
+		b = append(b, fl)
+		b = appendStrings(b, ex.Modules)
+		b = binary.AppendUvarint(b, uint64(len(ex.Impls)))
+		for _, im := range ex.Impls {
+			b = appendStr(b, im.Protocol)
+			b = appendStr(b, im.For)
+		}
 	}
 	return b
 }
@@ -243,6 +259,8 @@ func decode(b []byte) (model.ScanResult, error) {
 			out.Dart, err = decodeDart(r)
 		case tag == 4 && out.Zig == nil:
 			out.Zig, err = decodeZig(r)
+		case tag == 5 && out.Elixir == nil:
+			out.Elixir, err = decodeElixir(r)
 		default:
 			err = errCodec
 		}
@@ -272,6 +290,19 @@ func decodeZig(r *reader) (*model.ZigScan, error) {
 		return nil, r.err
 	}
 	return &model.ZigScan{HasTests: fl&1 != 0, HasCImport: fl&2 != 0, TestNames: names}, nil
+}
+
+func decodeElixir(r *reader) (*model.ElixirScan, error) {
+	fl := r.byte()
+	ex := &model.ElixirScan{HasCompileEnv: fl&1 != 0, Modules: r.strs()}
+	n := r.uvarint()
+	if r.err != nil || n > uint64(len(r.b)) {
+		return nil, errCodec
+	}
+	for i := uint64(0); i < n && r.err == nil; i++ {
+		ex.Impls = append(ex.Impls, model.ElixirImpl{Protocol: r.str(), For: r.str()})
+	}
+	return ex, r.err
 }
 
 func decodeRust(r *reader) (*model.RustScan, error) {

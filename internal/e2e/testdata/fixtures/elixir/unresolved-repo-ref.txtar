@@ -1,0 +1,49 @@
+Unresolved in-repo module reference (macro-generated module) and unquote(mod).fun() fail closed on Elixir changes.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: [{:jason, "~> 1.4"}]]
+end
+-- base/lib/generator.ex --
+defmodule Demo.Generator do
+  defmacro call_dyn(mod) do
+    quote do
+      unquote(mod).run()
+    end
+  end
+end
+-- base/lib/consumer.ex --
+defmodule Demo.Consumer do
+  def go, do: Demo.GeneratedByMacro.run()
+end
+-- base/lib/unrelated.ex --
+defmodule Demo.Unrelated do
+  def ping, do: :pong
+end
+-- base/test/generator_test.exs --
+defmodule Demo.GeneratorTest do
+  use ExUnit.Case
+  require Demo.Generator
+  test "gen", do: assert is_atom(Demo.Generator)
+end
+-- base/test/consumer_test.exs --
+defmodule Demo.ConsumerTest do
+  use ExUnit.Case
+  test "go", do: assert Demo.Consumer.go() == :ok
+end
+-- base/test/unrelated_test.exs --
+defmodule Demo.UnrelatedTest do
+  use ExUnit.Case
+  test "ping", do: assert Demo.Unrelated.ping() == :pong
+end
+-- head/lib/unrelated.ex --
+defmodule Demo.Unrelated do
+  def ping, do: :pong2
+end
+-- want --
+scope graph
+widen unknown_import
+widen dynamic_import
+select test/unrelated_test.exs
+select test/consumer_test.exs
+select test/generator_test.exs

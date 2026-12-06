@@ -1,0 +1,45 @@
+Phoenix embed_templates and EEx.function_from_file link templates selectively without widening to unrelated tests.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: []]
+end
+-- base/lib/web/page_html.ex --
+defmodule Demo.PageHTML do
+  embed_templates "page_html/*"
+end
+-- base/lib/web/page_html/home.html.heex --
+<div>home v1</div>
+-- base/lib/web/email.ex --
+defmodule Demo.Email do
+  EEx.function_from_file(:def, :render, Path.join(__DIR__, "email.eex"), [:name])
+end
+-- base/lib/web/email.eex --
+Hello <%= name %>
+-- base/lib/other.ex --
+defmodule Demo.Other do
+  def ping, do: :pong
+end
+-- base/test/page_test.exs --
+defmodule Demo.PageTest do
+  use ExUnit.Case
+  test "home", do: assert is_atom(Demo.PageHTML)
+end
+-- base/test/email_test.exs --
+defmodule Demo.EmailTest do
+  use ExUnit.Case
+  test "email", do: assert Demo.Email.render("a") != ""
+end
+-- base/test/other_test.exs --
+defmodule Demo.OtherTest do
+  use ExUnit.Case
+  test "ping", do: assert Demo.Other.ping() == :pong
+end
+-- head/lib/web/page_html/home.html.heex --
+<div>home v2</div>
+-- want --
+scope graph
+nowiden unreferenced_file
+select test/page_test.exs
+noselect test/email_test.exs
+noselect test/other_test.exs

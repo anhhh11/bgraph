@@ -1,0 +1,54 @@
+Unreferenced priv/** asset in an umbrella app widens to the app and its in_umbrella consumers (e.g. Application.app_dir), not unrelated apps or Node.
+-- base/mix.exs --
+defmodule Umbrella.MixProject do
+  use Mix.Project
+  def project, do: [apps_path: "apps", version: "0.1.0"]
+end
+-- base/apps/core/mix.exs --
+defmodule Core.MixProject do
+  use Mix.Project
+  def project, do: [app: :core, version: "0.1.0", deps: []]
+end
+-- base/apps/core/priv/data.txt --
+v1
+-- base/apps/core/test/core_test.exs --
+defmodule CoreTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- base/apps/web/mix.exs --
+defmodule Web.MixProject do
+  use Mix.Project
+  def project, do: [app: :web, version: "0.1.0", deps: [{:core, in_umbrella: true}]]
+end
+-- base/apps/web/test/web_test.exs --
+defmodule WebTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- base/apps/admin/mix.exs --
+defmodule Admin.MixProject do
+  use Mix.Project
+  def project, do: [app: :admin, version: "0.1.0", deps: []]
+end
+-- base/apps/admin/test/admin_test.exs --
+defmodule AdminTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- base/assets/package.json --
+{"name": "assets", "devDependencies": {"vitest": "^2.0.0"}}
+-- base/assets/src/ui.js --
+export const ui = 1;
+-- base/assets/src/ui.test.js --
+import { ui } from './ui.js';
+test('ui', () => expect(ui).toBe(1));
+-- head/apps/core/priv/data.txt --
+v2
+-- want --
+scope module
+widen unreferenced_file
+select apps/core/test/core_test.exs
+select apps/web/test/web_test.exs
+noselect apps/admin/test/admin_test.exs
+noselect assets/src/ui.test.js
