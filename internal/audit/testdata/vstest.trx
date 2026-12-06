@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TestRun id="512ca80c-1a2b-4c3d-8e9f-001122334455" name="ci@runner" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Results>
+    <UnitTestResult testId="u1" testName="Add_ReturnsSum" outcome="Passed" />
+    <UnitTestResult testId="u2" testName="SkippedCase" outcome="NotExecuted" />
+    <UnitTestResult testId="u3" testName="RejectsExpiredToken" outcome="Failed">
+      <Output>
+        <ErrorInfo>
+          <Message>Assert.False() Failure
+Expected: False
+Actual:   True</Message>
+          <StackTrace>   at App.Auth.Validator.Verify() in C:\repo\src\App.Auth\Validator.cs:line 18
+   at App.Auth.Tests.TokenTests.Nested.RejectsExpiredToken() in C:\repo\tests\App.Auth.Tests\TokenTests.cs:line 42</StackTrace>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+    <UnitTestResult testId="u4" testName="HandlesGeneric" outcome="Passed">
+      <InnerResults>
+        <UnitTestResult testId="u4" testName="HandlesGeneric (row 1)" outcome="Passed" />
+        <UnitTestResult testId="u4" testName="HandlesGeneric (row 2)" outcome="Failed">
+          <Output>
+            <ErrorInfo>
+              <Message>Expected 42, got 0</Message>
+            </ErrorInfo>
+          </Output>
+        </UnitTestResult>
+      </InnerResults>
+    </UnitTestResult>
+    <UnitTestResult testId="u5" testName="LegacyCheck" outcome="Timeout">
+      <Output>
+        <ErrorInfo>
+          <Message>Test exceeded 5000ms</Message>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+  </Results>
+  <TestDefinitions>
+    <UnitTest id="u1" name="Add_ReturnsSum" storage="C:\repo\tests\App.Core.Tests\bin\Debug\net8.0\App.Core.Tests.dll">
+      <TestMethod codeBase="C:\repo\tests\App.Core.Tests\bin\Debug\net8.0\App.Core.Tests.dll" className="App.Core.Tests.MathTests" name="Add_ReturnsSum" />
+    </UnitTest>
+    <UnitTest id="u2" name="SkippedCase" storage="C:\repo\tests\App.Core.Tests\bin\Debug\net8.0\App.Core.Tests.dll">
+      <TestMethod className="App.Core.Tests.MathTests" name="SkippedCase" />
+    </UnitTest>
+    <UnitTest id="u3" name="RejectsExpiredToken" storage="C:\repo\tests\App.Auth.Tests\bin\Debug\net8.0\App.Auth.Tests.dll">
+      <TestMethod codeBase="C:\repo\tests\App.Auth.Tests\bin\Debug\net8.0\App.Auth.Tests.dll" className="App.Auth.Tests.TokenTests+Nested" name="RejectsExpiredToken" />
+    </UnitTest>
+    <UnitTest id="u4" name="HandlesGeneric">
+      <TestMethod codeBase="C:\repo\artifacts\bin\App.Auth.Tests\debug\App.Auth.Tests.dll" className="App.Auth.Tests.SerializerTests`1" name="HandlesGeneric" />
+    </UnitTest>
+    <UnitTest id="u5" name="LegacyCheck" storage="C:\repo\tests\App.Legacy.Tests\bin\Debug\net8.0\App.Legacy.Tests.dll">
+      <TestMethod className="App.Legacy.Tests.OldSuite, App.Legacy.Tests, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null" name="LegacyCheck" />
+    </UnitTest>
+  </TestDefinitions>
+  <ResultSummary outcome="Failed">
+    <Counters total="5" executed="4" passed="2" failed="2" timeout="1" />
+  </ResultSummary>
+</TestRun>
