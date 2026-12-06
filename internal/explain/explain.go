@@ -19,6 +19,9 @@ func short(oid string) string {
 // Lines explains target (a test unit or a file) against sel, one line per element (no trailing newlines).
 func Lines(sel model.Selection, target string) []string {
 	target = strings.TrimPrefix(strings.ReplaceAll(target, "\\", "/"), "./")
+	if sel.Scope == model.TierFull {
+		return linesFull(sel, target)
+	}
 	var out []string
 	found := false
 	for _, t := range sel.Tests {
@@ -77,6 +80,41 @@ func Lines(sel model.Selection, target string) []string {
 		out = append(out, line)
 	} else if n == 0 {
 		out = append(out, fmt.Sprintf("no selected test is related to %s", target))
+	}
+	return out
+}
+
+func linesFull(sel model.Selection, target string) []string {
+	out := []string{"scope is full: the entire test suite runs (individual test units are not listed)"}
+	if slices.Contains(sel.Changed, target) {
+		out = append(out, fmt.Sprintf("%s is a changed file", target))
+	}
+	ws := make([]model.Widening, 0, len(sel.Widening))
+	for _, w := range sel.Widening {
+		if w.Tier == model.TierFull {
+			ws = append(ws, w)
+		}
+	}
+	if len(ws) == 0 {
+		ws = sel.Widening
+	}
+	if len(ws) > 0 {
+		out = append(out, "widened to full because:")
+		for _, w := range ws {
+			line := "  - " + w.Reason
+			if w.Path != "" {
+				line += "  " + w.Path
+			}
+			if w.Detail != "" {
+				line += ": " + w.Detail
+			}
+			out = append(out, line)
+			if w.Suggest != "" && (w.Path == target || len(ws) == 1) {
+				for _, sl := range strings.Split(w.Suggest, "\n") {
+					out = append(out, "      "+sl)
+				}
+			}
+		}
 	}
 	return out
 }
