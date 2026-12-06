@@ -113,6 +113,7 @@ type DoctorDynamic struct {
 	Executable  string         `json:"executable,omitempty"`
 	ProbeDetail string         `json:"probe_detail,omitempty"`
 	ProbeError  string         `json:"probe_error,omitempty"`
+	EnvError    string         `json:"env_error,omitempty"`
 	RecordIssue string         `json:"record_issue,omitempty"`
 	Store       string         `json:"store,omitempty"`
 	TestUnits   int            `json:"test_units"`
@@ -305,6 +306,8 @@ func (ix *Index) Doctor(ctx context.Context) (DoctorReport, error) {
 	for _, d := range rep.Dynamic {
 		if d.Enabled && !d.ProbeOK && d.ProbeError != "" {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("dynamic_layer: %s is enabled in bgraph.toml, but probe failed: %s", d.Eco, d.ProbeError))
+		} else if (d.Enabled || d.Records > 0) && d.EnvError != "" {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("dynamic (%s): environment not usable at HEAD: %s", d.Eco, d.EnvError))
 		}
 		for _, w := range d.Warnings {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("dynamic (%s): %s", d.Eco, w))
@@ -331,21 +334,19 @@ func (ix *Index) inspectConfig(wt tree.Tree, wtChanges []gitx.ChangedFile, out *
 	var raw []byte
 	var err error
 	if wt != nil && wt.Has(rules.FileName) {
-		raw, err = wt.Read(rules.FileName)
-		if err != nil {
-			out.Present = true
-			out.Path = rules.FileName
-			out.Valid = false
-			out.Error = err.Error()
-			out.Issues = append(out.Issues, "bgraph.toml: "+err.Error())
-			return nil, "", err
-		}
 		out.Present = true
 		out.Path = rules.FileName
 		if slices.ContainsFunc(wtChanges, localRules) {
 			out.Source = "local"
 		} else {
 			out.Source = "tracked"
+		}
+		raw, err = wt.Read(rules.FileName)
+		if err != nil {
+			out.Valid = false
+			out.Error = err.Error()
+			out.Issues = append(out.Issues, "bgraph.toml: "+err.Error())
+			return nil, "", err
 		}
 	} else {
 		raw, err = os.ReadFile(filepath.Join(ix.repo.Root, rules.FileName))
@@ -424,11 +425,48 @@ func checkRuleSemantics(rf *rules.File, wt tree.Tree, g *graph.Graph, units []mo
 			out.Warnings = append(out.Warnings, fmt.Sprintf("bgraph.toml config #%d: file %q does not exist (stale declaration)", c.Index+1, c.File))
 		}
 	}
+	for i, d := range rf.Dynamics {
+		prefix := fmt.Sprintf("bgraph.toml [[dynamic]] #%d ", i+1)
+		if slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.HasPrefix(w, prefix) }) {
+			continue
+		}
+		if !wt.Has(d.File) {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("bgraph.toml [[dynamic]] #%d file = %q: file does not exist (stale declaration)", i+1, d.File))
+		} else if path.Ext(d.File) != ".py" && !doctorRubyFile(wt, d.File) {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("bgraph.toml [[dynamic]] #%d file = %q: is neither a Python nor a Ruby file (declaration has no effect)", i+1, d.File))
+		}
+	}
 	for i, gen := range rf.Generated {
-		if gen.Owner != "." && !wt.IsDir(gen.Owner) {
+		owner := path.Clean(strings.ReplaceAll(gen.Owner, "\\", "/"))
+		if owner != "." && !wt.IsDir(owner) {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("bgraph.toml generated #%d: owner directory %q does not exist", i+1, gen.Owner))
 		}
 	}
+}
+
+func doctorRubyFile(t tree.Tree, p string) bool {
+	switch path.Ext(p) {
+	case ".rb", ".rake", ".ru", ".gemspec":
+		return true
+	case "":
+	default:
+		return false
+	}
+	switch path.Base(p) {
+	case "Gemfile", "Rakefile", "rakefile":
+		return true
+	}
+	switch path.Base(path.Dir(p)) {
+	case "bin", "exe", "libexec":
+	default:
+		return false
+	}
+	src, err := t.Read(p)
+	if err != nil || !strings.HasPrefix(string(src), "#!") {
+		return false
+	}
+	line, _, _ := strings.Cut(string(src), "\n")
+	return strings.Contains(line, "ruby")
 }
 
 func doctorRuleTargetMatches(u model.TestUnit, t string) bool {
@@ -515,19 +553,28 @@ func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File,
 		if err != nil {
 			d.ProbeError = err.Error()
 		} else {
-			d.Executable = home
-			d.ProbeOK = true
-			d.ProbeDetail = "JAVA_HOME=" + home
 			ext := ""
 			if runtime.GOOS == "windows" {
 				ext = ".exe"
 			}
-			_, errJavac := os.Stat(filepath.Join(home, "bin", "javac"+ext))
-			_, errJar := os.Stat(filepath.Join(home, "bin", "jar"+ext))
-			if errJavac == nil && errJar == nil {
-				d.RecordReady = true
+			javaBin := filepath.Join(home, "bin", "java"+ext)
+			if st, err := os.Stat(javaBin); err != nil || st.IsDir() {
+				if err != nil {
+					d.ProbeError = fmt.Sprintf("JAVA_HOME=%s: %v", home, err)
+				} else {
+					d.ProbeError = fmt.Sprintf("JAVA_HOME=%s: %s is a directory", home, javaBin)
+				}
 			} else {
-				d.RecordIssue = "javac/jar missing under JAVA_HOME/bin (JDK required to compile the JVM recording agent)"
+				d.Executable = home
+				d.ProbeOK = true
+				d.ProbeDetail = "JAVA_HOME=" + home
+				stJavac, errJavac := os.Stat(filepath.Join(home, "bin", "javac"+ext))
+				stJar, errJar := os.Stat(filepath.Join(home, "bin", "jar"+ext))
+				if errJavac == nil && !stJavac.IsDir() && errJar == nil && !stJar.IsDir() {
+					d.RecordReady = true
+				} else {
+					d.RecordIssue = "javac/jar missing under JAVA_HOME/bin (JDK required to compile the JVM recording agent)"
+				}
 			}
 		}
 	case dotnetdyn.Eco:
@@ -589,6 +636,16 @@ func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File,
 	}
 
 	// Populate DynamicStatus counts when records or test units exist (or when enabled).
+	loadStoreFallback := func() {
+		recs, warns := dynamic.Load(d.Store)
+		d.Records = len(recs)
+		d.Warnings = append(d.Warnings, warns...)
+		seen := map[string]bool{}
+		for _, r := range recs {
+			seen[r.Unit] = true
+		}
+		d.Units = len(seen)
+	}
 	if d.Store != "" {
 		_, storeErr := os.Stat(d.Store)
 		if canQueryHeadStatus && (storeErr == nil || wtUnits > 0 || d.Enabled) {
@@ -598,6 +655,7 @@ func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File,
 				d.Units = st.Units
 				d.CurrentEnv = st.CurrentEnv
 				d.Usable = st.Usable
+				d.EnvError = st.EnvError
 				if len(st.Unusable) > 0 {
 					d.Unusable = st.Unusable
 				}
@@ -607,16 +665,14 @@ func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File,
 				if len(st.Warnings) > 0 {
 					d.Warnings = st.Warnings
 				}
+			} else {
+				d.Warnings = append(d.Warnings, "HEAD status unavailable: "+err.Error())
+				if storeErr == nil {
+					loadStoreFallback()
+				}
 			}
 		} else if storeErr == nil {
-			recs, warns := dynamic.Load(d.Store)
-			d.Records = len(recs)
-			d.Warnings = warns
-			seen := map[string]bool{}
-			for _, r := range recs {
-				seen[r.Unit] = true
-			}
-			d.Units = len(seen)
+			loadStoreFallback()
 		}
 	}
 	return d

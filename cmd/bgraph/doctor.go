@@ -141,10 +141,16 @@ func printDoctor(w io.Writer, rep bgraph.DoctorReport) {
 			if d.ProbeDetail != "" {
 				probe += " (" + d.ProbeDetail + ")"
 			}
+			if d.EnvError != "" {
+				probe += "; env error: " + d.EnvError
+			}
 		case d.ProbeOK && !d.RecordReady:
 			probe = "probe ok, record unavailable: " + d.RecordIssue
 			if d.ProbeDetail != "" {
 				probe = "probe ok (" + d.ProbeDetail + "), record unavailable: " + d.RecordIssue
+			}
+			if d.EnvError != "" {
+				probe += "; env error: " + d.EnvError
 			}
 		case d.ProbeError != "":
 			probe = "missing (" + d.ProbeError + ")"
