@@ -320,6 +320,13 @@ func TestRepoStatusTool(t *testing.T) {
 		if len(zigOnly.Ecosystems) != 1 || zigOnly.Ecosystems[0].Eco != "zig" || len(zigOnly.Dynamic) != 0 {
 			t.Fatalf("zig filter = %+v", zigOnly)
 		}
+		elixirOnly, err := tools.RepoStatus(ctx, RepoStatusInput{Eco: "elixir"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(elixirOnly.Ecosystems) != 1 || elixirOnly.Ecosystems[0].Eco != "elixir" || len(elixirOnly.Dynamic) != 0 {
+			t.Fatalf("elixir filter = %+v", elixirOnly)
+		}
 		if _, err := tools.RepoStatus(ctx, RepoStatusInput{Eco: "cobol"}); err == nil {
 			t.Error("unknown ecosystem accepted")
 		}

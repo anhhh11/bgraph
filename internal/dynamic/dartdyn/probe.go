@@ -1,4 +1,4 @@
-// Package dartdyn is bgraph's Dart and Flutter dynamic layer (docs/dynamic-layer.md §13):
+// Package dartdyn is bgraph's Dart and Flutter dynamic layer (docs/dynamic-layer.md §14):
 // per-test-file recording via Dart VM coverage (`dart test --coverage`) and Flutter LCOV coverage
 // (`flutter test --coverage`), with fail-closed runtime-I/O auditing, a Dart function/method body guard,
 // a line-shift guard, and real `dart analyze` compile validation.
@@ -431,7 +431,7 @@ func EnvParts(dartProbe Probe, flutterProbe *Probe, root, pkgDir string, pc *Pac
 	return interp, files
 }
 
-// Fingerprint computes the environment fingerprint for Dart/Flutter package pkgDir at tree t (docs/dynamic-layer.md §13.5).
+// Fingerprint computes the environment fingerprint for Dart/Flutter package pkgDir at tree t (docs/dynamic-layer.md §14.5).
 func Fingerprint(dartProbe Probe, flutterProbe *Probe, root, pkgDir string, t tree.Tree) (string, *PackageConfig, error) {
 	if dartProbe.Version == "" {
 		return "", nil, errors.New("dart toolchain version unavailable")

@@ -28,14 +28,14 @@ import (
 type unitMatch struct {
 	unit  model.TestUnit
 	file  string // repo-relative test file when known
-	class string // top-level class name when known (JVM / .NET ClassFilter)
+	class string // top-level class or test function name when known (JVM / .NET / Go / Rust ClassFilter)
 }
 
 func (m unitMatch) key() [3]string {
 	switch m.unit.Eco {
 	case php.Name:
 		return [3]string{m.unit.ID, m.file, ""}
-	case jvm.Name, dotnet.Name, golang.Name:
+	case jvm.Name, dotnet.Name, golang.Name, rust.Name:
 		return [3]string{m.unit.ID, "", m.class}
 	default:
 		return [3]string{m.unit.ID, "", ""}

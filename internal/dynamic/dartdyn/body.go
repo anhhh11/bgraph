@@ -1,6 +1,6 @@
 package dartdyn
 
-// Fail-closed Dart function/method body guard (docs/dynamic-layer.md §13.2).
+// Fail-closed Dart function/method body guard (docs/dynamic-layer.md §14.2).
 //
 // A change to a Dart library file can be judged at function/method-body granularity only when every edit lies strictly inside
 // the `{ ... }` body (lines strictly between the opening `{` line and closing `}` line) of an outermost named top-level

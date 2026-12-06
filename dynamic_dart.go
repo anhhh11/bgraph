@@ -136,7 +136,7 @@ func dartRecordUnits(an *analyzed) ([]dartdyn.Unit, []string) {
 	return out, skipped
 }
 
-// applyDartTests runs the Dart/Flutter dynamic layer (docs/dynamic-layer.md §13) on a selection: a selected Dart/Flutter
+// applyDartTests runs the Dart/Flutter dynamic layer (docs/dynamic-layer.md §14) on a selection: a selected Dart/Flutter
 // test file is removed when its complete passing record proves that no changed file affected any of its dependencies.
 // Anything uncertain leaves the selection unchanged with a dynamic_skipped warning.
 func (ix *Index) applyDartTests(ctx context.Context, in selector.Input, res selector.Result, sel Selection) Selection {
@@ -244,7 +244,7 @@ func dartSkip(sel Selection, unitEco map[string]string, why string) Selection {
 	return sel
 }
 
-// recordDart records the Dart and Flutter test files (docs/dynamic-layer.md §13.4): each in its own isolated process tree
+// recordDart records the Dart and Flutter test files (docs/dynamic-layer.md §14.4): each in its own isolated process tree
 // with coverage enabled (`dart test --coverage` / `flutter test --coverage`).
 func (ix *Index) recordDart(ctx context.Context, opt RecordOptions, rf *rules.File, an *analyzed, wt tree.Tree, head string,
 	now time.Time, keep func(string) bool, sum *RecordSummary) ([]dynamic.Record, []string, error) {

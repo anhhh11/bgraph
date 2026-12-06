@@ -14,7 +14,7 @@ import (
 )
 
 // CompileCheck validates that every changed Dart file judged at function/method-body granularity (`KindLines`) compiles
-// cleanly at the head using `dart analyze --format=machine` (docs/dynamic-layer.md §13.2).
+// cleanly at the head using `dart analyze --format=machine` (docs/dynamic-layer.md §14.2).
 //
 // Dart compiles and type-checks an entire library before executing any test that imports it, so a syntax or type error inside
 // an unexecuted function body breaks every importing test at load time. Refusing on any compiler error (or when disk contents

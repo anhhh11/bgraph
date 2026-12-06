@@ -13,7 +13,7 @@ import (
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
-// Kind is how the Dart dynamic layer treats a changed file (docs/dynamic-layer.md §13.2).
+// Kind is how the Dart dynamic layer treats a changed file (docs/dynamic-layer.md §14.2).
 type Kind byte
 
 const (
@@ -69,7 +69,7 @@ func roleName(r model.Role) string {
 	return string(r)
 }
 
-// Guard returns "" when the Dart dynamic layer may narrow sel at all (docs/dynamic-layer.md §13.2), otherwise the reason,
+// Guard returns "" when the Dart dynamic layer may narrow sel at all (docs/dynamic-layer.md §14.2), otherwise the reason,
 // along with the classification of each changed file.
 func Guard(sel model.Selection, changes []dynamic.Change, base, head tree.Tree) ([]Changed, string) {
 	if sel.Scope == model.TierFull {
@@ -159,7 +159,7 @@ type Params struct {
 	Changed []Changed
 }
 
-// Narrow applies the Dart dynamic layer to sel (docs/dynamic-layer.md §13): a narrowable Dart/Flutter test file with a
+// Narrow applies the Dart dynamic layer to sel (docs/dynamic-layer.md §14): a narrowable Dart/Flutter test file with a
 // usable complete passing record is moved from Tests to Narrowed when none of the changed files was executed (or loaded for
 // KindFile) by the recorded run. Every other selected unit stays in Tests with a Dynamic explanation.
 func Narrow(sel model.Selection, p Params) model.Selection {

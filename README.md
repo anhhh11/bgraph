@@ -5,7 +5,7 @@
 <h3 align="center">Your agent writes the code in minutes. Don't wait an hour for the tests.</h3>
 
 <p align="center">
-  <b>bgraph</b> runs only the tests a change can affect, across twelve language ecosystems,<br>
+  <b>bgraph</b> runs only the tests a change can affect, across thirteen language ecosystems,<br>
   and never silently skips one.
 </p>
 
@@ -132,7 +132,7 @@ and per-task causes: [docs/benchmarks.md](docs/benchmarks.md).
 | <img src="https://cdn.simpleicons.org/typescript" width="20" alt=""> | [**Node** (JS / TS, CJS / ESM)](docs/ecosystems/node.md) | test file | Vitest, Jest, Mocha, AVA, `node --test`, Playwright |
 | <img src="https://cdn.simpleicons.org/python" width="20" alt=""> | [**Python**](docs/ecosystems/python.md) | test file | pytest, Django's test runner |
 | <img src="https://cdn.simpleicons.org/rust/DEA584" width="20" alt=""> | [**Rust**](docs/ecosystems/rust.md) | Cargo target | `cargo test`, workspaces |
-| <img src="https://cdn.simpleicons.org/openjdk/ED8B00" width="20" alt=""> | [**JVM** (Java / Kotlin)](docs/ecosystems/jvm.md) | Maven module, Gradle project | Maven, Gradle (wrappers detected) |
+| <img src="https://cdn.simpleicons.org/openjdk/ED8B00" width="20" alt=""> | [**JVM** (Java / Kotlin / Scala / Groovy)](docs/ecosystems/jvm.md) | Maven module, Gradle project, sbt subproject, Mill module | Maven, Gradle, sbt, Mill (wrappers detected) |
 | <img src="https://cdn.simpleicons.org/dotnet" width="20" alt=""> | [**.NET** (C# / F# / VB)](docs/ecosystems/dotnet.md) | MSBuild project | `dotnet test` (VSTest, Microsoft.Testing.Platform) |
 | <img src="https://cdn.simpleicons.org/go" width="20" alt=""> | [**Go**](docs/ecosystems/go.md) | package | `go test`, modules, `go.work`, vendoring |
 | <img src="https://cdn.simpleicons.org/php" width="20" alt=""> | [**PHP**](docs/ecosystems/php.md) | Composer project | PHPUnit, Pest |
@@ -152,11 +152,11 @@ another's tests unless it is a shared input (CI definitions, toolchain pins).
 |---|---|
 | 🛡️ **Fail-closed by design** | Every uncertainty becomes a widening with a reason code (`dynamic_import`, `manifest_changed`, `lock_changed`, ...) and a suggested `bgraph.toml` entry. [Architecture](docs/architecture.md) |
 | 🔒 **Lockfile-aware** | `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `bun.lock`, `Cargo.lock`, `uv.lock` and `poetry.lock` are compared by resolved dependency closure, so a bump selects only the projects it reaches; a `go.sum` change that only adds lines selects nothing. [Lockfiles](docs/lockfiles.md) |
-| ▶️ **Ready-to-run commands** | `bgraph command` prints runner commands for Vitest, pytest, Cargo, Maven, .NET, Go, PHPUnit, Pest, RSpec, Minitest, Cucumber, SwiftPM, CTest, Meson, `dart test`, `flutter test`, `zig test`, `zig build test`, `mix test` and more. [CLI](docs/cli.md#command) |
+| ▶️ **Ready-to-run commands** | `bgraph command` prints runner commands for Vitest, pytest, Cargo, Maven, Gradle, sbt, Mill, .NET, Go, PHPUnit, Pest, RSpec, Minitest, Cucumber, SwiftPM, CTest, Meson, `dart test`, `flutter test`, `zig test`, `zig build test`, `mix test` and more. [CLI](docs/cli.md#command) |
 | 🔍 **Explainable** | `bgraph explain` shows the dependency chain behind every selected test; `bgraph unresolved` lists what could not be read. [CLI](docs/cli.md#explain) |
 | ⚡ **Dynamic layer** | Optional per-test records narrow selections further for Python and Node test files, for JVM and .NET test classes, for Ruby and PHP test files by the methods and functions they ran, for Go and Rust test functions, and for Dart/Flutter test files. [Dynamic layer](docs/dynamic-layer.md) |
 | 🧪 **Shadow mode for CI** | Keep running the full suite while `bgraph audit` reports any failure the selection would have skipped. [Example workflow](docs/ci/shadow-github-actions.yml) |
-| 🤖 **Agent integration** | `bgraph agent install` tells coding agents to run the affected tests; `bgraph mcp` gives them `test_commands`, `affected_tests`, `dependents_of` and `explain_selection`. [Coding agents](docs/agents.md) |
+| 🤖 **Agent integration** | `bgraph agent install` tells coding agents to run the affected tests; `bgraph mcp` gives them `test_commands`, `affected_tests`, `dependents_of`, `explain_selection`, `unresolved_imports` and `repo_status`. [Coding agents](docs/agents.md) |
 | 🧩 **Go library** | Embed the selector in your own tooling with `bgraph.Open` and `Index.Select`. |
 
 ## Install

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/qxbao/bgraph/internal/audit"
+	"github.com/qxbao/bgraph/internal/model"
 )
 
 func initAuditTestRepo(t *testing.T, files map[string]string) string {
@@ -628,5 +629,13 @@ mod tests {
 	if rep.Missed[0].Unit != ".::lib" || !strings.Contains(rep.Missed[0].Reason, "tests::dropped_fn") ||
 		!strings.Contains(rep.Missed[0].Reason, "none of the changed functions were executed") {
 		t.Errorf("unexpected missed entry: %+v", rep.Missed[0])
+	}
+	dedup := dedupMatches([]unitMatch{
+		{unit: model.TestUnit{Eco: "rust", ID: ".::lib"}, class: "tests::kept_fn"},
+		{unit: model.TestUnit{Eco: "rust", ID: ".::lib"}, class: "tests::dropped_fn"},
+		{unit: model.TestUnit{Eco: "rust", ID: ".::lib"}, class: "tests::kept_fn"},
+	})
+	if len(dedup) != 2 {
+		t.Errorf("dedupMatches collapsed distinct Rust test functions: got %+v", dedup)
 	}
 }

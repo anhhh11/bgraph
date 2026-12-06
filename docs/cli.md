@@ -250,7 +250,7 @@ unit ID for package-, module-, target- or project-level ecosystems), `test`, `so
   parent test fails with its subtest); a package that failed with no failed test (build failure, panic in `init` or
   `TestMain`, timeout) is one failure named `(package failed)`. Lines that are not JSON (build errors when stderr is
   merged) are skipped; with them in the first line, pass `--format go-json`.
-- A failure in a unit or sub-unit removed by the dynamic layer — including a Go test function, a JVM or .NET test class,
+- A failure in a unit or sub-unit removed by the dynamic layer — including a Go or Rust test function, a JVM or .NET test class,
   or a PHP test file excluded by `class_filter` — is a miss like any other.
 - A run whose scope is `full` is trivially clean.
 

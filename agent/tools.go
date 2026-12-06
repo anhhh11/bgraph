@@ -547,7 +547,7 @@ func relPrefixUnder(root, target string) (string, bool) {
 
 // RepoStatusInput is the input of repo_status.
 type RepoStatusInput struct {
-	Eco string `json:"eco,omitempty" jsonschema:"optional ecosystem filter (node|rust|python|dotnet|jvm|go|php|ruby|swift|cpp|dart)"`
+	Eco string `json:"eco,omitempty" jsonschema:"optional ecosystem filter (node|rust|python|dotnet|jvm|go|php|ruby|swift|cpp|dart|zig|elixir)"`
 }
 
 // RepoStatusOutput is the structured result of repo_status.

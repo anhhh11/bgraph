@@ -69,7 +69,7 @@ func mapCoverageSource(root string, pc *PackageConfig, src string) (rel string, 
 	return rel, rel != ""
 }
 
-// RecordOf turns one Outcome into a dynamic.Record (docs/dynamic-layer.md §13.3).
+// RecordOf turns one Outcome into a dynamic.Record (docs/dynamic-layer.md §14.3).
 // It enforces the mandatory canary, maps VM JSON or Flutter LCOV coverage into Deps and LineCov, adds statically imported
 // repo .dart files omitted by coverage without LineCov (fail-closed), and audits every recorded dependency for untraceable
 // runtime I/O (dart:io, dart:ffi, dart:isolate, dart:mirrors, Flutter asset/golden bundles).

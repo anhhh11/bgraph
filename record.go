@@ -53,7 +53,7 @@ type RecordOptions struct {
 	BuildArgs []string
 	// KeepLogs keeps the JVM collector logs (for debugging; they are removed by default).
 	KeepLogs bool
-	// Resume (Python, Node, Ruby, PHP, Go, Rust): do not run again the units or test functions whose stored record (in the state
+	// Resume (Python, Node, Ruby, PHP, Go, Rust, Dart): do not run again the units or test functions whose stored record (in the state
 	// directory, or Out) is still current at the recorded tree: same environment and collector, passed, dependencies unchanged.
 	// Their records stay as they are. With a recording cancelled midway (whose finished records are stored), the next Resume run
 	// only runs what is left.
