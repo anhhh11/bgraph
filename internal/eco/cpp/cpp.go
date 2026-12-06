@@ -14,7 +14,7 @@ import (
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
-const AnalyzerVersion = "cpp-4"
+const AnalyzerVersion = "cpp-5"
 
 type Eco struct{}
 
@@ -151,7 +151,10 @@ type builder struct {
 	a            *eco.Analysis
 	roots        map[string]map[string]*project
 	owned        map[*project]map[string]bool
+	declaredBy   map[string][]*project
 	foreign      map[string]bool
+	aliases      map[string]string
+	links        []tree.Link
 	includeFiles map[string][]string
 }
 
@@ -162,7 +165,17 @@ func (*Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.Anal
 		return a, nil
 	}
 	a.Roles = map[string]model.Role{}
-	b := builder{t: t, a: a, roots: map[string]map[string]*project{CMake: {}, Meson: {}}, owned: map[*project]map[string]bool{}, foreign: foreignRoots(t), includeFiles: map[string][]string{}}
+	b := builder{
+		t:            t,
+		a:            a,
+		roots:        map[string]map[string]*project{CMake: {}, Meson: {}},
+		owned:        map[*project]map[string]bool{},
+		declaredBy:   map[string][]*project{},
+		foreign:      foreignRoots(t),
+		aliases:      tree.AliasesOf(t),
+		links:        tree.LinksOf(t),
+		includeFiles: map[string][]string{},
+	}
 	for _, p := range projects {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -204,9 +217,74 @@ func (b *builder) edge(from, to string, kind model.EdgeKind, spec string) {
 	}
 }
 
-func (b *builder) unresolved(node, spec, detail string, wants model.UnresolvedClass) {
+func (b *builder) unresolved(node, spec, detail string, wants model.UnresolvedClass, scopeDir string) {
+	if scopeDir == "" {
+		scopeDir = "."
+	}
 	b.a.Unresolved = append(b.a.Unresolved, model.Unresolved{File: node, Spec: spec, Detail: detail,
-		Class: wants, ScopeTier: model.TierGraph, ScopeDir: "."})
+		Class: wants, ScopeTier: model.TierGraph, ScopeDir: scopeDir})
+}
+
+func commonDir(a, b string) string {
+	if a == "" || a == "." || b == "" || b == "." {
+		return "."
+	}
+	if eco.Within(a, b) {
+		return b
+	}
+	if eco.Within(b, a) {
+		return a
+	}
+	for d := path.Dir(a); d != "."; d = path.Dir(d) {
+		if eco.Within(b, d) {
+			return d
+		}
+	}
+	return "."
+}
+
+// projectScope returns the narrowest project directory that provably contains every C/C++ project
+// owning or declaring file f (and its real symlink target, if f is an alias), or "." when f is
+// outside any build root or belongs to a non-contained project.
+func (b *builder) projectScope(f string) string {
+	scope := b.projectScopeDirect(f)
+	if real := b.aliases[f]; real != "" {
+		scope = commonDir(scope, b.projectScopeDirect(real))
+	}
+	return scope
+}
+
+func (b *builder) projectScopeDirect(f string) string {
+	scope := ""
+	add := func(p *project) bool {
+		if p == nil {
+			return true
+		}
+		if !p.contained(b.links) || p.dir == "." {
+			scope = "."
+			return false
+		}
+		if scope == "" {
+			scope = p.dir
+		} else {
+			scope = commonDir(scope, p.dir)
+		}
+		return scope != "."
+	}
+	for _, system := range []string{CMake, Meson} {
+		if !add(b.owner(system, f)) {
+			return "."
+		}
+	}
+	for _, p := range b.declaredBy[f] {
+		if !add(p) {
+			return "."
+		}
+	}
+	if scope == "" {
+		return "."
+	}
+	return scope
 }
 
 func (b *builder) build(p *project) {
@@ -230,7 +308,7 @@ func (b *builder) build(p *project) {
 	}
 	if p.opaque != "" {
 		addTest("")
-		b.unresolved(shared, p.system+" build graph", p.opaque, model.UnresolvedDynamic)
+		b.unresolved(shared, p.system+" build graph", p.opaque, model.UnresolvedDynamic, ".")
 		return
 	}
 	testTargets := map[string]bool{}
@@ -243,6 +321,7 @@ func (b *builder) build(p *project) {
 		tg := p.targets[name]
 		node := p.node("target", name)
 		for _, f := range tg.files {
+			b.declaredBy[f] = append(b.declaredBy[f], p)
 			b.edge(node, f, model.EdgeImplicit, "declared C/C++ target source")
 			if isTranslationUnit(f) {
 				b.owned[p][f] = true
@@ -327,9 +406,85 @@ func foreignRoots(t tree.Tree) map[string]bool {
 	return out
 }
 
+// parseIncludeSpec normalizes a literal C/C++ include path (guaranteed non-empty and free of '\' and NUL by scan.Source).
+// ok=false reports that spec has no literal filename tail (e.g. ".", "..", "/", "dir/").
+// Otherwise:
+//   - tail is the filename basename;
+//   - suffix is the normalized path suffix that any resolved include path must end with (when preceded by "/"),
+//     containing "/" for multi-segment suffixes or equal to tail for single-segment/absolute specs;
+//   - relFirst reports whether spec is an explicit relative path (leading "./" or "../" with no interior "..")
+//     that a quoted #include resolves against path.Dir(f) before searching -I directories.
+func parseIncludeSpec(spec string) (tail, suffix string, relFirst, ok bool) {
+	if spec == "" || strings.HasSuffix(spec, "/") {
+		return "", "", false, false
+	}
+	rawTail := path.Base(spec)
+	if rawTail == "." || rawTail == ".." || rawTail == "/" {
+		return "", "", false, false
+	}
+	if strings.HasPrefix(spec, "/") {
+		// Absolute path: checkout prefix is unknown, so keep fail-closed basename matching.
+		return rawTail, rawTail, false, true
+	}
+	parts := strings.Split(spec, "/")
+	lastDotDot := -1
+	sawNamed := false
+	interiorDotDot := false
+	for i, seg := range parts {
+		if seg == ".." {
+			lastDotDot = i
+			if sawNamed {
+				interiorDotDot = true
+			}
+		} else if seg != "" && seg != "." {
+			sawNamed = true
+		}
+	}
+	if lastDotDot >= 0 {
+		parts = parts[lastDotDot+1:]
+	}
+	clean := path.Clean(strings.TrimLeft(strings.Join(parts, "/"), "/"))
+	if clean == "" || clean == "." || clean == ".." || clean == "/" {
+		return "", "", false, false
+	}
+	tail = path.Base(clean)
+	if tail == "." || tail == ".." || tail == "/" {
+		return "", "", false, false
+	}
+	relFirst = !interiorDotDot && (lastDotDot >= 0 || strings.HasPrefix(spec, "./"))
+	return tail, clean, relFirst, true
+}
+
+func matchesInclude(matched, tail, suffix string, kind model.ImportKind) bool {
+	if scan.Native(matched) {
+		if !strings.Contains(suffix, "/") {
+			return true
+		}
+		return strings.HasSuffix("/"+strings.ToLower(matched), "/"+strings.ToLower(suffix))
+	}
+	// A case-insensitive match is only plausible for a C/C++ header.
+	// Another file must match exactly, and an extensionless system
+	// include (<version>, <vector>) names a standard header.
+	if kind == model.ImportSystem && path.Ext(tail) == "" {
+		return false
+	}
+	if !strings.Contains(suffix, "/") {
+		return path.Base(matched) == tail
+	}
+	return strings.HasSuffix("/"+matched, "/"+suffix)
+}
+
+func (b *builder) linkInclude(f, matched string, ref model.ImportRef) {
+	b.edge(f, matched, model.EdgeImport, ref.Spec)
+	if !scan.Native(matched) && ref.Suffix != "embed" {
+		scope := commonDir(b.projectScope(f), b.projectScope(matched))
+		b.unresolved(matched, ref.Spec, "nonstandard C/C++ include can reference additional inputs", model.UnresolvedUncertainScan, scope)
+	}
+}
+
 func (b *builder) includes(sc eco.Scanner, f string) {
 	if strings.EqualFold(path.Ext(f), ".s") {
-		b.unresolved(f, "assembly source", "assembler directives can load build inputs", model.UnresolvedUncertainScan)
+		b.unresolved(f, "assembly source", "assembler directives can load build inputs", model.UnresolvedUncertainScan, b.projectScope(f))
 		return
 	}
 	var r model.ScanResult
@@ -344,34 +499,52 @@ func (b *builder) includes(sc eco.Scanner, f string) {
 		r, err = sc.Scan(b.t, f)
 	}
 	if err != nil {
-		b.unresolved(f, "C/C++ source", err.Error(), model.UnresolvedUncertainScan)
+		b.unresolved(f, "C/C++ source", err.Error(), model.UnresolvedUncertainScan, ".")
 		return
 	}
 	if r.Uncertain {
-		b.unresolved(f, "C/C++ source", r.UncertainReason, model.UnresolvedUncertainScan)
+		b.unresolved(f, "C/C++ source", r.UncertainReason, model.UnresolvedUncertainScan, ".")
 		return
 	}
 	for _, ref := range r.Imports {
 		spec := ref.Spec
-		// Include paths can vary by target and platform. Also consider
-		// any project-relative interpretation of the same literal tail.
-		tail := path.Base(spec)
-		if tail == "." || tail == ".." || tail == "/" {
-			b.unresolved(f, spec, "C/C++ include has no literal path tail", model.UnresolvedUnknown)
+		tail, suffix, relFirst, ok := parseIncludeSpec(spec)
+		if !ok {
+			scope := b.projectScope(f)
+			if strings.HasPrefix(spec, "/") || strings.Contains(spec, "..") {
+				scope = "."
+			}
+			b.unresolved(f, spec, "C/C++ include has no literal path tail", model.UnresolvedUnknown, scope)
 			continue
 		}
-		for _, matched := range b.includeFiles[strings.ToLower(tail)] {
-			// A case-insensitive match is only plausible for a C/C++ header.
-			// Another file must match exactly, and an extensionless system
-			// include (<version>, <vector>) names a standard header.
-			if !scan.Native(matched) && (path.Base(matched) != tail ||
-				ref.Kind == model.ImportSystem && path.Ext(tail) == "") {
+		cands := b.includeFiles[strings.ToLower(tail)]
+		// Skip the relative-first short-circuit when f is a symlink alias: POSIX resolves symlinked
+		// directory components before "..", and compilers may also resolve relative to the real file,
+		// so fall through to suffix matching to cover both the alias-relative and real-relative targets.
+		if relFirst && b.aliases[f] == "" && ref.Kind == model.ImportStatic && ref.Suffix != "include_next" {
+			rel := path.Join(path.Dir(f), spec)
+			if rel != ".." && !strings.HasPrefix(rel, "../") && b.t.Has(rel) {
+				var exact []string
+				for _, matched := range cands {
+					if matched == rel || (scan.Native(matched) && strings.EqualFold(matched, rel)) {
+						exact = append(exact, matched)
+					}
+				}
+				if len(exact) > 0 {
+					for _, matched := range exact {
+						b.linkInclude(f, matched, ref)
+					}
+					continue
+				}
+			}
+		}
+		// Include paths can vary by target and platform. Any -I <root> search path
+		// prepends a directory prefix, so the resolved file must still end with suffix.
+		for _, matched := range cands {
+			if !matchesInclude(matched, tail, suffix, ref.Kind) {
 				continue
 			}
-			b.edge(f, matched, model.EdgeImport, spec)
-			if !scan.Native(matched) && ref.Suffix != "embed" {
-				b.unresolved(matched, spec, "nonstandard C/C++ include can reference additional inputs", model.UnresolvedUncertainScan)
-			}
+			b.linkInclude(f, matched, ref)
 		}
 	}
 }

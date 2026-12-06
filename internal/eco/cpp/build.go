@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/qxbao/bgraph/internal/eco"
 	scan "github.com/qxbao/bgraph/internal/scan/cpp"
 	"github.com/qxbao/bgraph/internal/tree"
 )
@@ -36,7 +37,34 @@ type project struct {
 	targets     map[string]*target
 	tests       map[string]string
 	mesonValues map[string][]string
+	includeDirs []string
 	opaque      string
+}
+
+// contained reports whether p's build graph is statically proved and every declared target source,
+// include directory, and symlink under p.dir resolves within p.dir.
+func (p *project) contained(links []tree.Link) bool {
+	if p.opaque != "" {
+		return false
+	}
+	for _, inc := range p.includeDirs {
+		if !eco.Within(inc, p.dir) {
+			return false
+		}
+	}
+	for _, tg := range p.targets {
+		for _, f := range tg.files {
+			if !eco.Within(f, p.dir) {
+				return false
+			}
+		}
+	}
+	for _, l := range links {
+		if eco.Within(l.Path, p.dir) && (l.Problem != "" || l.Real == "" || !eco.Within(l.Real, p.dir)) {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *project) fail(file string, line int, problem string) {
@@ -246,9 +274,11 @@ func (p *project) cmake(dir string, c scan.Call) bool {
 			case "PRIVATE", "PUBLIC", "INTERFACE", "SYSTEM", "BEFORE", "AFTER":
 				continue
 			}
-			if _, ok := local(dir, name); !ok {
+			inc, ok := local(dir, name)
+			if !ok {
 				return false
 			}
+			p.includeDirs = append(p.includeDirs, inc)
 		}
 		return true
 	case "add_test":
