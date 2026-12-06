@@ -282,7 +282,8 @@ graph nodes: a Markdown file that is embedded, imported or collected as a test s
 ## Index and caches
 
 bgraph keeps three kinds of state, all outside the repository, in the user cache directory
-(`<user cache dir>/bgraph/<hash of the repository path>/`):
+(`<user cache dir>/bgraph/<hash of the repository path>/`, overridden by `$BGRAPH_CACHE_DIR/<hash of the repository path>/`
+or `--state-dir DIR`):
 
 | Store | Content | Keyed by |
 |---|---|---|

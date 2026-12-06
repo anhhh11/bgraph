@@ -20,6 +20,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bgraph record", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
+	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 	python := fs.String("python", "", "interpreter (overrides bgraph.toml [dynamic_layer] python; default python on PATH)")
 	nodeExe := fs.String("node", "", "node executable (overrides bgraph.toml [dynamic_layer] node; default node on PATH)")
 	rubyExe := fs.String("ruby", "", "ruby executable (overrides bgraph.toml [dynamic_layer] ruby; default ruby on PATH)")
@@ -50,7 +51,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	// Ctrl+C cancels the recording: the records of the units that finished are stored (Index.Record) before exiting.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
@@ -121,13 +122,14 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 // runDynamic implements `bgraph dynamic import FILE` and `bgraph dynamic status`.
 func runDynamic(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: bgraph dynamic import [--root DIR] FILE | bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--json]")
+		fmt.Fprintln(stderr, "usage: bgraph dynamic import [--root DIR] [--state-dir DIR] FILE | bgraph dynamic status [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--json]")
 		return 2
 	}
 	sub, rest := args[0], args[1:]
 	fs := flag.NewFlagSet("bgraph dynamic "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
+	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 	var python, nodeExe, rubyExe, phpExe, goExe, ecoName *string
 	var asJSON, trust *bool
 	switch sub {
@@ -155,7 +157,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "dynamic %s: wrong arguments: %v\n", sub, fs.Args())
 		return 2
 	}
-	opt := bgraph.Options{}
+	opt := bgraph.Options{StateDir: *stateDir}
 	if python != nil {
 		opt.Python, opt.Node, opt.Ruby, opt.PHP, opt.Go, opt.TrustNativeEnv = *python, *nodeExe, *rubyExe, *phpExe, *goExe, *trust
 	}

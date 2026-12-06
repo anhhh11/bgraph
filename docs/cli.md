@@ -1,7 +1,8 @@
 # Command-line reference
 
 `bgraph <command> [flags]`. Every command that reads a repository takes `--root DIR` (any directory inside the
-repository; default `.`).
+repository; default `.`) and `--state-dir DIR` (override the durable cache and dynamic-record directory; default
+`$BGRAPH_CACHE_DIR/<repo-hash>` when `BGRAPH_CACHE_DIR` is set, else `<user cache dir>/bgraph/<repo-hash>`).
 
 | Command | Purpose |
 |---|---|
@@ -140,8 +141,8 @@ root. Any environment variables appear before the executable.
 | `--build-config NAME` | configuration for CMake multi-config builds, such as `Debug` or `Release` |
 | `--json` | print the plan as JSON |
 
-JSON plan: `scope`, `commands` (each with `runner`, `project` (working directory), `argv`, optional `env`, `list_file`,
-`batch` / `batches` when split, `note`) and `notes`.
+JSON plan: `scope`, `commands` (each with `runner`, `project` (working directory), `argv`, `shell` (POSIX shell line to
+run from the repository root), optional `env`, `list_file`, `batch` / `batches` when split, `note`) and `notes`.
 
 Rules:
 

@@ -54,42 +54,68 @@ else
     tag="v${version#v}"
   fi
   ver=${tag#v}
+  case "$ver" in
+    "" | */* | *..*) err "invalid release version: $ver" ;;
+  esac
 
-  ext=tar.gz
-  [ "$os" = "windows" ] && ext=zip
-  asset="bgraph_${ver}_${os}_${arch}.${ext}"
-  base="https://github.com/$repo/releases/download/$tag"
-
-  dir="$(posix "${RUNNER_TEMP:-${TMPDIR:-/tmp}}")/bgraph-$ver-$os-$arch"
-  rm -rf "$dir"
-  mkdir -p "$dir"
-  echo "Downloading $asset ($tag)"
-  download "$base/$asset" "$dir/$asset" || err "cannot download $base/$asset (does release $tag exist?)"
-  download "$base/checksums.txt" "$dir/checksums.txt" || err "cannot download $base/checksums.txt"
-
-  want=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1 }' "$dir/checksums.txt")
-  [ -n "$want" ] || err "$asset is not listed in checksums.txt"
-  if command -v sha256sum >/dev/null 2>&1; then
-    got=$(sha256sum "$dir/$asset" | awk '{ print $1 }')
-  else
-    got=$(shasum -a 256 "$dir/$asset" | awk '{ print $1 }')
+  tool_dir=""
+  if [ -n "${RUNNER_TOOL_CACHE:-}" ]; then
+    tool_dir="$(posix "$RUNNER_TOOL_CACHE")/bgraph/$ver/$arch"
   fi
-  [ "$got" = "$want" ] || err "checksum mismatch for $asset: got $got, want $want"
-  echo "Checksum OK ($got)"
 
-  if [ "$ext" = "zip" ]; then
-    if command -v unzip >/dev/null 2>&1; then
-      unzip -q -o "$dir/$asset" -d "$dir"
+  if [ -n "$tool_dir" ] && [ -f "$tool_dir/$exe" ] && [ -f "$tool_dir/.complete" ] && "$tool_dir/$exe" version >/dev/null 2>&1; then
+    echo "Using cached bgraph $tag from $tool_dir"
+    dir="$tool_dir"
+    bin="$dir/$exe"
+  else
+    ext=tar.gz
+    [ "$os" = "windows" ] && ext=zip
+    asset="bgraph_${ver}_${os}_${arch}.${ext}"
+    base="https://github.com/$repo/releases/download/$tag"
+
+    tmp_base="$(posix "${RUNNER_TEMP:-${TMPDIR:-/tmp}}")"
+    mkdir -p "$tmp_base"
+    dir=$(mktemp -d "$tmp_base/bgraph-$ver-$os-$arch-XXXXXX")
+    echo "Downloading $asset ($tag)"
+    download "$base/$asset" "$dir/$asset" || err "cannot download $base/$asset (does release $tag exist?)"
+    download "$base/checksums.txt" "$dir/checksums.txt" || err "cannot download $base/checksums.txt"
+
+    want=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1 }' "$dir/checksums.txt")
+    [ -n "$want" ] || err "$asset is not listed in checksums.txt"
+    if command -v sha256sum >/dev/null 2>&1; then
+      got=$(sha256sum "$dir/$asset" | awk '{ print $1 }')
     else
-      pwsh -NoProfile -Command "Expand-Archive -Force -LiteralPath '$(native "$dir/$asset")' -DestinationPath '$(native "$dir")'"
+      got=$(shasum -a 256 "$dir/$asset" | awk '{ print $1 }')
     fi
-  else
-    tar -xzf "$dir/$asset" -C "$dir"
+    [ "$got" = "$want" ] || err "checksum mismatch for $asset: got $got, want $want"
+    echo "Checksum OK ($got)"
+
+    if [ "$ext" = "zip" ]; then
+      if command -v unzip >/dev/null 2>&1; then
+        unzip -q -o "$dir/$asset" -d "$dir"
+      else
+        pwsh -NoProfile -Command "Expand-Archive -Force -LiteralPath '$(native "$dir/$asset")' -DestinationPath '$(native "$dir")'"
+      fi
+    else
+      tar -xzf "$dir/$asset" -C "$dir"
+    fi
+    rm -f "$dir/$asset" "$dir/checksums.txt"
+    bin="$dir/$exe"
+    [ -f "$bin" ] || err "$exe not found in $asset"
+    chmod +x "$bin"
+
+    if [ -n "$tool_dir" ] && mkdir -p "$tool_dir" 2>/dev/null && cp "$bin" "$tool_dir/$exe.tmp.$$" 2>/dev/null; then
+      chmod +x "$tool_dir/$exe.tmp.$$"
+      if mv -f "$tool_dir/$exe.tmp.$$" "$tool_dir/$exe" 2>/dev/null; then
+        : >"$tool_dir/.complete"
+        rm -rf "$dir"
+        dir="$tool_dir"
+        bin="$dir/$exe"
+      else
+        rm -f "$tool_dir/$exe.tmp.$$"
+      fi
+    fi
   fi
-  rm -f "$dir/$asset"
-  bin="$dir/$exe"
-  [ -f "$bin" ] || err "$exe not found in $asset"
-  chmod +x "$bin"
 fi
 
 "$bin" version

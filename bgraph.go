@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
 	"github.com/qxbao/bgraph/internal/dynamic/nodedyn"
@@ -119,9 +120,17 @@ func Open(ctx context.Context, root string, opt Options) (*Index, error) {
 			}
 		}
 	}
-	ix := &Index{repo: r, cache: scancache.New(), opt: opt, stateDir: opt.StateDir}
+	stateDir := strings.TrimSpace(opt.StateDir)
+	if stateDir != "" {
+		absState, err := filepath.Abs(stateDir)
+		if err != nil {
+			return nil, fmt.Errorf("state dir: %w", err)
+		}
+		stateDir = absState
+	}
+	ix := &Index{repo: r, cache: scancache.New(), opt: opt, stateDir: stateDir}
 	if !opt.MemoryOnly {
-		dir := opt.StateDir
+		dir := stateDir
 		if dir == "" {
 			dir, err = scancache.DefaultDir(r.Root)
 		}

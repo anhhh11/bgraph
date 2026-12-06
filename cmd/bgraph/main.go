@@ -20,7 +20,6 @@ import (
 	"github.com/qxbao/bgraph/internal/explain"
 	"github.com/qxbao/bgraph/internal/model"
 	"github.com/qxbao/bgraph/internal/rules"
-	"github.com/qxbao/bgraph/internal/runner"
 )
 
 // version is set at release time (-ldflags "-X main.version=..."); see buildVersion for other builds.
@@ -44,20 +43,20 @@ func main() {
 const usage = `bgraph - select affected tests from the file-level import graph (fail-closed)
 
 Usage:
-  bgraph affected  [--root DIR] [--base REF] [--head REF] [--json] [--failed ID,...] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
-  bgraph explain   [--root DIR] [--base REF] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] <test|file>
-  bgraph unresolved [--root DIR] [--class unknown|dynamic|ambiguous|uncertain_scan]
-  bgraph command   [--root DIR] [--base REF] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--json] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
-  bgraph index     [--root DIR]
-  bgraph mcp       [--root DIR]        (MCP server on stdio)
+  bgraph affected  [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--json] [--failed ID,...] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
+  bgraph explain   [--root DIR] [--state-dir DIR] [--base REF] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] <test|file>
+  bgraph unresolved [--root DIR] [--state-dir DIR] [--class unknown|dynamic|ambiguous|uncertain_scan]
+  bgraph command   [--root DIR] [--state-dir DIR] [--base REF] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--json] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
+  bgraph index     [--root DIR] [--state-dir DIR]
+  bgraph mcp       [--root DIR] [--state-dir DIR]  (MCP server on stdio)
   bgraph agent install   [--root DIR] [--target auto|claude|agents|claude,agents] [--skill] [--hook] [--mcp] [--json]
   bgraph agent uninstall [--root DIR] [--json]
   bgraph agent hook      (PostToolUse hook of Claude Code and Codex, reads stdin)
-  bgraph audit     --results FILE [--results FILE ...] [--format auto|junit|jest-json|playwright-json|go-json] [--root DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--log FILE] [--strict] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
+  bgraph audit     --results FILE [--results FILE ...] [--format auto|junit|jest-json|playwright-json|go-json] [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--log FILE] [--strict] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
   bgraph audit     --summary --log FILE [--json]
-  bgraph record    [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--units GLOB] [--jobs N] [--timeout D] [--allow-dirty] [--out FILE] [--build-args ARGS] [--keep-logs] [--json]
-  bgraph dynamic import [--root DIR] FILE
-  bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--json]
+  bgraph record    [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--units GLOB] [--jobs N] [--timeout D] [--allow-dirty] [--out FILE] [--build-args ARGS] [--keep-logs] [--json]
+  bgraph dynamic import [--root DIR] [--state-dir DIR] FILE
+  bgraph dynamic status [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--json]
   bgraph update    [--check] [--version VERSION] [--force]
   bgraph doctor                (not implemented)
   bgraph version | --version | help
@@ -101,6 +100,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bgraph "+cmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
+	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 	var base, head, failed, class, listDir, buildDir, buildConfig, python, nodeExe, rubyExe, phpExe, goExe string
 	var asJSON bool
 	var dyn dynamicFlag
@@ -152,7 +152,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ctx := context.Background()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: python, Node: nodeExe, Ruby: rubyExe, PHP: phpExe, Go: goExe, TrustNativeEnv: trust})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: python, Node: nodeExe, Ruby: rubyExe, PHP: phpExe, Go: goExe, TrustNativeEnv: trust})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
@@ -222,7 +222,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, l)
 		}
 	case "command":
-		plan, err := runner.Commands(sel, runner.Options{ListDir: listDir, BuildDir: buildDir, BuildConfig: buildConfig})
+		plan, err := bgraph.Commands(sel, bgraph.CommandOptions{ListDir: listDir, BuildDir: buildDir, BuildConfig: buildConfig})
 		if err != nil {
 			return fail(err)
 		}
@@ -234,7 +234,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "# %s\n", n)
 		}
 		for _, c := range plan.Commands {
-			fmt.Fprintln(stdout, bgraph.ShellLine(c))
+			fmt.Fprintln(stdout, c.Shell)
 		}
 	}
 	return 0

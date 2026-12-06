@@ -56,6 +56,7 @@ type Command struct {
 	Batch    int      `json:"batch,omitempty"` // 1..Batches when split into batches
 	Batches  int      `json:"batches,omitempty"`
 	Note     string   `json:"note,omitempty"`
+	Shell    string   `json:"shell,omitempty"` // POSIX shell line to run from the repository root (populated by bgraph.Commands)
 }
 
 // Plan is the run plan.
