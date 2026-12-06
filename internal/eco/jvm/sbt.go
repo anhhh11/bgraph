@@ -54,9 +54,8 @@ func skipSbtPath(p string) bool {
 	if skipFile(p) {
 		return true
 	}
-	q := "/" + p + "/"
-	for _, seg := range []string{"/target/", "/.bsp/", "/.bloop/", "/.metals/", "/out/"} {
-		if strings.Contains(q, seg) {
+	for _, seg := range []string{"target", ".bsp", ".bloop", ".metals", "out"} {
+		if hasPathSeg(p, seg) {
 			return true
 		}
 	}
@@ -92,19 +91,24 @@ func loadSbt(t tree.Tree) *sbtModel {
 	hasAnyBuildFile := func(p string) bool { return t.Has(p) }
 
 	for _, p := range t.Files() {
-		if skipSbtPath(p) {
-			continue
-		}
-		if underAllSrc(p, hasAnyBuildFile) {
-			continue
-		}
 		base := path.Base(p)
-		if base == "build.sbt" {
+		isBuildSbt := base == "build.sbt"
+		isBuildProps := base == "build.properties" && path.Base(path.Dir(p)) == "project"
+		if !isBuildSbt && !isBuildProps {
+			continue
+		}
+		if skipSbtPath(p) || underAllSrc(p, hasAnyBuildFile) {
+			continue
+		}
+		if isBuildSbt {
 			buildSbts = append(buildSbts, p)
-		} else if base == "build.properties" && path.Base(path.Dir(p)) == "project" {
+		} else {
 			rootDir := path.Dir(path.Dir(p))
 			buildPropsRoots[rootDir] = true
 		}
+	}
+	if len(buildSbts) == 0 && len(buildPropsRoots) == 0 {
+		return m
 	}
 
 	rawCandidate := map[string]bool{}
@@ -142,6 +146,10 @@ func loadSbt(t tree.Tree) *sbtModel {
 		}
 	}
 
+	if len(rootDirs) == 0 {
+		return m
+	}
+
 	nearestRoot := func(dir string) string {
 		best := ""
 		for _, r := range rootDirs {
@@ -170,6 +178,9 @@ func loadSbt(t tree.Tree) *sbtModel {
 
 	// Collect meta-build files (<root>/project/**) and root/subproject *.sbt files.
 	for _, p := range t.Files() {
+		if !strings.HasSuffix(p, ".sbt") && !hasPathSeg(p, "project") {
+			continue
+		}
 		if skipSbtPath(p) {
 			continue
 		}
@@ -1114,8 +1125,14 @@ func sameScalaTokens(base, head tree.Tree, p string) bool {
 	return true
 }
 
+func maybeSbtClassifyPath(p string) bool {
+	bname := path.Base(p)
+	return bname == ".sbtopts" || bname == ".jvmopts" ||
+		strings.HasSuffix(bname, ".sbt") || hasPathSeg(p, "project")
+}
+
 func (e *Eco) classifySbt(p string, base, head tree.Tree) ([]model.Widening, bool) {
-	if skipSbtPath(p) {
+	if !maybeSbtClassifyPath(p) || skipSbtPath(p) {
 		return nil, false
 	}
 	var models []*sbtModel

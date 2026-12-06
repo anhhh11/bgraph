@@ -385,3 +385,130 @@ object app extends CustomExternalPluginTrait {}
 		})
 	}
 }
+
+type countingTree struct {
+	tree.Tree
+	filesCalls int
+	readCalls  int
+}
+
+func (c *countingTree) Files() []string {
+	c.filesCalls++
+	return c.Tree.Files()
+}
+
+func (c *countingTree) Read(p string) ([]byte, error) {
+	c.readCalls++
+	return c.Tree.Read(p)
+}
+
+func TestClassifyChangeFastPathAndBuildFileParity(t *testing.T) {
+	nonJVM := map[string]string{
+		"packages/web/package.json":  `{"name":"web"}`,
+		"packages/web/src/index.ts":  "export const v = 1\n",
+		"services/api/go.mod":        "module example.com/api\n",
+		"services/api/internal/a.go": "package internal\n",
+		"cpp/t00/include/config.h":   "#pragma once\n",
+	}
+	baseCount := &countingTree{Tree: tree.NewMapTree(nonJVM)}
+	headCount := &countingTree{Tree: tree.NewMapTree(nonJVM)}
+	e := New(nil)
+
+	for _, p := range []string{
+		"packages/web/src/index.ts",
+		"services/api/internal/a.go",
+		"cpp/t00/include/config.h",
+		"core/src/main/scala/Core.scala",
+		"core/src/test/groovy/CoreSpec.groovy",
+	} {
+		ws, claimed := e.ClassifyChange(p, baseCount, headCount, nil)
+		if claimed || len(ws) != 0 {
+			t.Fatalf("ClassifyChange(%q) = (%+v, %v), want (nil, false)", p, ws, claimed)
+		}
+	}
+	if baseCount.filesCalls != 0 || headCount.filesCalls != 0 || baseCount.readCalls != 0 || headCount.readCalls != 0 {
+		t.Fatalf("expected 0 tree scans/reads on non-build paths, got base=(files:%d,reads:%d) head=(files:%d,reads:%d)",
+			baseCount.filesCalls, baseCount.readCalls, headCount.filesCalls, headCount.readCalls)
+	}
+	if len(e.scache) != 0 || len(e.mlcache) != 0 {
+		t.Fatalf("expected empty sbt/Mill model caches on non-build paths, got scache=%d mlcache=%d", len(e.scache), len(e.mlcache))
+	}
+
+	// Verify every sbt and Mill build/meta/launcher file pattern still classifies identically.
+	sbtBase := tree.NewMapTree(map[string]string{
+		"sbt-app/build.sbt":                "lazy val core = project\n",
+		"sbt-app/core/build.sbt":           "name := \"core\"\n",
+		"sbt-app/project/build.properties": "sbt.version=1.10.2\n",
+		"sbt-app/project/plugins.sbt":      "addSbtPlugin(\"x\" % \"y\" % \"1.0\")\n",
+		"sbt-app/project/Deps.scala":       "object Deps { val v = \"1.0\" }\n",
+		"sbt-app/project/extra.txt":        "v1\n",
+		"sbt-app/.sbtopts":                 "-J-Xmx2G\n",
+		"sbt-app/.jvmopts":                 "-Xmx2G\n",
+	})
+	sbtHead := tree.NewMapTree(map[string]string{
+		"sbt-app/build.sbt":                "lazy val core = project\nscalaVersion := \"3.3.3\"\n",
+		"sbt-app/core/build.sbt":           "name := \"core-v2\"\n",
+		"sbt-app/project/build.properties": "sbt.version=1.10.3\n",
+		"sbt-app/project/plugins.sbt":      "addSbtPlugin(\"x\" % \"y\" % \"1.1\")\n",
+		"sbt-app/project/Deps.scala":       "object Deps { val v = \"1.1\" }\n",
+		"sbt-app/project/extra.txt":        "v2\n",
+		"sbt-app/.sbtopts":                 "-J-Xmx4G\n",
+		"sbt-app/.jvmopts":                 "-Xmx4G\n",
+	})
+	for _, p := range []string{
+		"sbt-app/build.sbt",
+		"sbt-app/project/build.properties",
+		"sbt-app/project/plugins.sbt",
+		"sbt-app/project/Deps.scala",
+		"sbt-app/project/extra.txt",
+		"sbt-app/.sbtopts",
+		"sbt-app/.jvmopts",
+	} {
+		ws, claimed := e.ClassifyChange(p, sbtBase, sbtHead, nil)
+		if !claimed || len(ws) != 1 {
+			t.Errorf("sbt ClassifyChange(%q) = (%+v, %v), want 1 widening and claimed=true", p, ws, claimed)
+		}
+	}
+	if ws, claimed := e.ClassifyChange("sbt-app/core/build.sbt", sbtBase, sbtHead, nil); !claimed || len(ws) != 0 {
+		t.Errorf("sbt subproject local build.sbt = (%+v, %v), want (empty, true)", ws, claimed)
+	}
+
+	millBase := tree.NewMapTree(map[string]string{
+		"mill-app/build.mill":           "import mill._, scalalib._\nobject core extends ScalaModule {}\n",
+		"mill-app/sub/package.mill":     "package build.sub\n",
+		"mill-app/sub/extra.mill.scala": "package build.sub\n",
+		"mill-app/.mill-version":        "0.12.0\n",
+		"mill-app/.config/mill-version": "0.12.0\n",
+		"mill-app/.mill-jvm-opts":       "-Xmx2g\n",
+		"mill-app/mill":                 "#!/bin/sh\n",
+		"mill-app/millw":                "#!/bin/sh\n",
+		"mill-app/mill.bat":             "@echo off\n",
+	})
+	millHead := tree.NewMapTree(map[string]string{
+		"mill-app/build.mill":           "import mill._, scalalib._\nobject core extends ScalaModule { def scalaVersion = \"3.3.3\" }\n",
+		"mill-app/sub/package.mill":     "package build.sub\nval x = 1\n",
+		"mill-app/sub/extra.mill.scala": "package build.sub\nval y = 2\n",
+		"mill-app/.mill-version":        "0.12.1\n",
+		"mill-app/.config/mill-version": "0.12.1\n",
+		"mill-app/.mill-jvm-opts":       "-Xmx4g\n",
+		"mill-app/mill":                 "#!/bin/sh\n# updated\n",
+		"mill-app/millw":                "#!/bin/sh\n# updated\n",
+		"mill-app/mill.bat":             "@echo off\nrem updated\n",
+	})
+	for _, p := range []string{
+		"mill-app/build.mill",
+		"mill-app/sub/package.mill",
+		"mill-app/sub/extra.mill.scala",
+		"mill-app/.mill-version",
+		"mill-app/.config/mill-version",
+		"mill-app/.mill-jvm-opts",
+		"mill-app/mill",
+		"mill-app/millw",
+		"mill-app/mill.bat",
+	} {
+		ws, claimed := e.ClassifyChange(p, millBase, millHead, nil)
+		if !claimed || len(ws) != 1 {
+			t.Errorf("Mill ClassifyChange(%q) = (%+v, %v), want 1 widening and claimed=true", p, ws, claimed)
+		}
+	}
+}
