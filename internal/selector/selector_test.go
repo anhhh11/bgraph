@@ -98,3 +98,196 @@ func TestChangedSeedsAliases(t *testing.T) {
 		t.Errorf("changed seeds %v (tests %+v)", res.ChangedSeeds, res.Selection.Tests)
 	}
 }
+
+type stubEco struct {
+	name string
+	a    *eco.Analysis
+}
+
+func (e stubEco) Name() string    { return e.name }
+func (e stubEco) Version() string { return "1" }
+func (e stubEco) Analyze(context.Context, tree.Tree, eco.Scanner) (*eco.Analysis, error) {
+	return e.a, nil
+}
+func (e stubEco) ClassifyChange(string, tree.Tree, tree.Tree, *eco.Analysis) ([]model.Widening, bool) {
+	return nil, false
+}
+
+func TestOrphanConfigUnresolvedFallback(t *testing.T) {
+	base := tree.NewMapTree(map[string]string{
+		"app/broken.cfg":   "bad",
+		"app/dead.src":     "dyn",
+		"app/consumer.src": "uses a",
+		"app/src/a.txt":    "1",
+		"app/a.test":       "test a",
+		"app/b.test":       "test b",
+		"other/o.test":     "test o",
+	})
+	head := tree.NewMapTree(map[string]string{
+		"app/broken.cfg":   "bad",
+		"app/dead.src":     "dyn",
+		"app/consumer.src": "uses a",
+		"app/src/a.txt":    "2",
+		"app/a.test":       "test a",
+		"app/b.test":       "test b",
+		"other/o.test":     "test o",
+	})
+	// consumer.src depends on a.txt so a.txt is referenced and does not trigger unreferenced_file widening.
+	refEdge := model.Edge{From: "app/consumer.src", To: "app/src/a.txt", Kind: model.EdgeImport, Spec: "a"}
+	runStub := func(a *eco.Analysis) selector.Result {
+		res := selector.Run(context.Background(), selector.Input{
+			Base: "b", Head: "h", BaseTree: base, HeadTree: head,
+			Changed: []selector.Changed{{Path: "app/src/a.txt", Status: 'M', OldMode: "100644", NewMode: "100644"}},
+			Ecos:    []eco.Ecosystem{stubEco{name: "stub", a: a}},
+			Scanner: scancache.New(),
+		})
+		for _, w := range res.Selection.Widening {
+			if w.Reason == model.ReasonUnreferenced {
+				t.Fatalf("unexpected unreferenced_file widening: %+v", w)
+			}
+		}
+		return res
+	}
+	baseUnits := []model.TestUnit{
+		{Eco: "stub", ID: "app/a.test", Project: "app", Files: []string{"app/a.test"}},
+		{Eco: "stub", ID: "app/b.test", Project: "app", Files: []string{"app/b.test"}},
+		{Eco: "stub", ID: "other/o.test", Project: "other", Files: []string{"other/o.test"}},
+	}
+	baseProjects := []eco.Project{{Eco: "stub", Dir: "app"}, {Eco: "stub", Dir: "other"}}
+
+	t.Run("orphan RoleConfig widens scope", func(t *testing.T) {
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    baseUnits,
+			Edges:    []model.Edge{refEdge},
+			Roles: map[string]model.Role{
+				"app/broken.cfg":   model.RoleConfig,
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Unresolved: []model.Unresolved{{
+				File: "app/broken.cfg", Spec: "broken.cfg", Class: model.UnresolvedUnknown,
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable",
+			}},
+		})
+		if res.Selection.Scope != model.TierModule {
+			t.Fatalf("scope = %s, want module", res.Selection.Scope)
+		}
+		if len(res.Selection.Tests) != 2 || res.Selection.Tests[0].Unit != "app/a.test" || res.Selection.Tests[1].Unit != "app/b.test" {
+			t.Fatalf("tests = %+v, want [app/a.test, app/b.test]", res.Selection.Tests)
+		}
+		for _, st := range res.Selection.Tests {
+			if !st.Widened {
+				t.Errorf("%s: expected Widened=true", st.Unit)
+			}
+		}
+	})
+
+	t.Run("orphan RoleManifest widens scope", func(t *testing.T) {
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    baseUnits,
+			Edges:    []model.Edge{refEdge},
+			Roles: map[string]model.Role{
+				"app/broken.cfg":   model.RoleManifest,
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Unresolved: []model.Unresolved{{
+				File: "app/broken.cfg", Spec: "manifest", Class: model.UnresolvedUnknown,
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "manifest unreadable",
+			}},
+		})
+		if res.Selection.Scope != model.TierModule || len(res.Selection.Tests) != 2 {
+			t.Fatalf("scope = %s, tests = %+v; want module with 2 app tests", res.Selection.Scope, res.Selection.Tests)
+		}
+	})
+
+	t.Run("orphan untagged virtual or config node widens scope", func(t *testing.T) {
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    baseUnits,
+			Edges:    []model.Edge{refEdge},
+			Roles: map[string]model.Role{
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Unresolved: []model.Unresolved{{
+				File: "<untagged:app>", Spec: "manifest", Class: model.UnresolvedUnknown,
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "untagged module error",
+			}},
+		})
+		if res.Selection.Scope != model.TierModule {
+			t.Fatalf("scope = %s, want module", res.Selection.Scope)
+		}
+		if len(res.Selection.Tests) != 2 || res.Selection.Tests[0].Unit != "app/a.test" || res.Selection.Tests[1].Unit != "app/b.test" {
+			t.Fatalf("tests = %+v, want [app/a.test, app/b.test]", res.Selection.Tests)
+		}
+		for _, st := range res.Selection.Tests {
+			if !st.Widened {
+				t.Errorf("%s: expected Widened=true", st.Unit)
+			}
+		}
+	})
+
+	t.Run("unreferenced RoleSource does not widen module", func(t *testing.T) {
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    baseUnits,
+			Edges:    []model.Edge{refEdge},
+			Roles: map[string]model.Role{
+				"app/dead.src":     model.RoleSource,
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Unresolved: []model.Unresolved{{
+				File: "app/dead.src", Spec: "dyn", Class: model.UnresolvedDynamic,
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "dynamic import",
+			}},
+		})
+		if res.Selection.Scope != model.TierNone || len(res.Selection.Tests) != 0 {
+			t.Fatalf("scope = %s, tests = %+v; want none with 0 tests", res.Selection.Scope, res.Selection.Tests)
+		}
+	})
+
+	t.Run("attached RoleConfig uses graph walk without module widening", func(t *testing.T) {
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    baseUnits,
+			Roles: map[string]model.Role{
+				"app/broken.cfg":   model.RoleConfig,
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Edges: []model.Edge{
+				refEdge,
+				{From: "app/a.test", To: "app/broken.cfg", Kind: model.EdgeImplicit, Spec: "broken config"},
+			},
+			Unresolved: []model.Unresolved{{
+				File: "app/broken.cfg", Spec: "broken.cfg", Class: model.UnresolvedUnknown,
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable",
+			}},
+		})
+		if res.Selection.Scope != model.TierGraph {
+			t.Fatalf("scope = %s, want graph", res.Selection.Scope)
+		}
+		if len(res.Selection.Tests) != 1 || res.Selection.Tests[0].Unit != "app/a.test" {
+			t.Fatalf("tests = %+v, want only [app/a.test]", res.Selection.Tests)
+		}
+	})
+}
