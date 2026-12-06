@@ -80,7 +80,7 @@ func Guard(sel model.Selection, changes []dynamic.Change, base, head tree.Tree) 
 		case w.Tier == model.TierFull || w.Reason == model.ReasonGlobalInput:
 			return nil, fmt.Sprintf("widening %s on %s is global or full", w.Reason, w.Path)
 		case w.Eco == Eco && (w.Reason == model.ReasonManifestChanged || w.Reason == model.ReasonLockChanged ||
-			w.Reason == model.ReasonTestConfig || w.Reason == model.ReasonUserRule):
+			w.Reason == model.ReasonTestConfig || w.Reason == model.ReasonConfigIsCode || w.Reason == model.ReasonUserRule):
 			return nil, fmt.Sprintf("widening %s on %s (Dart manifest, lockfile, configuration or rule)", w.Reason, w.Path)
 		}
 	}

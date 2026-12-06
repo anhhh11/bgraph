@@ -269,6 +269,10 @@ func (df *dartFile) scanContainer(scope string, ts []dartscan.Token, start, end 
 					j = matchBracket(ts, j, end) + 1
 					continue
 				case "{":
+					if colonPos >= 0 && isInitExprBrace(ts, j, end) {
+						j = matchBracket(ts, j, end) + 1
+						continue
+					}
 					goto endHeader
 				case ";":
 					j++
@@ -453,6 +457,10 @@ func extractCallableName(ts []dartscan.Token, start, openIdx, parenPos, colonPos
 	}
 	if colonPos > closeParen && colonPos < openIdx {
 		// Constructor initializer list `: ... {`: keep initializer list in skeleton, allow body.
+		// Constructors cannot be async/sync*, so reject if a body modifier immediately precedes '{'.
+		if openIdx-1 > colonPos && (isBodyModifier(ts[openIdx-1].Text) || isPunct(ts[openIdx-1], "*")) {
+			return "", false
+		}
 		return name, true
 	}
 	for k := closeParen + 1; k < openIdx; k++ {
@@ -481,6 +489,41 @@ func isForbiddenCallableName(w string) bool {
 }
 
 func isPunct(t dartscan.Token, s string) bool { return t.Kind == dartscan.Punct && t.Text == s }
+
+// isInitExprBrace reports whether the '{' at idx inside a constructor initializer list (`colonPos >= 0`) starts an
+// expression (such as a map/set literal or closure) rather than the constructor's own trailing block body.
+func isInitExprBrace(ts []dartscan.Token, idx, end int) bool {
+	if idx > 0 {
+		prev := ts[idx-1]
+		if prev.Kind == dartscan.Punct {
+			switch prev.Text {
+			case "=", ",", ":", "?", ">", "+", "-", "*", "/", "%", "&", "|", "^", "!", "~":
+				return true
+			}
+		} else if prev.Kind == dartscan.Word {
+			switch prev.Text {
+			case "const", "final", "var", "async", "sync", "return", "yield", "else", "in":
+				return true
+			}
+		}
+	}
+	closeIdx := matchBracket(ts, idx, end)
+	if closeIdx+1 < end {
+		next := ts[closeIdx+1]
+		if next.Kind == dartscan.Punct {
+			switch next.Text {
+			case ";", ",", "{", "(", "[", ".", "?", ":", "+", "-", "*", "/", "%", "&", "|", "^", "=", "!", "<", ">":
+				return true
+			}
+		} else if next.Kind == dartscan.Word {
+			switch next.Text {
+			case "as", "is":
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func matchBracket(ts []dartscan.Token, open, limit int) int {
 	if open >= limit || ts[open].Kind != dartscan.Punct || len(ts[open].Text) != 1 {

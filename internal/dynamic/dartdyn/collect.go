@@ -63,26 +63,49 @@ func Argv(u Unit, opt RunOptions, covTarget string) (exe string, args []string, 
 	if relFile == "" {
 		return "", nil, "", fmt.Errorf("test file %s lies outside project %s", u.ID, u.Project)
 	}
+	before, after, err := splitAndValidateArgs(opt.Args)
+	if err != nil {
+		return "", nil, "", err
+	}
 	switch u.Runner {
 	case RunnerFlutter:
 		if opt.Flutter == "" {
 			return "", nil, "", errors.New("flutter executable not configured")
 		}
 		args = []string{"test", "--coverage", "--coverage-path=" + covTarget, "--coverage-package=.*", "--reporter", "json"}
-		args = append(args, opt.Args...)
+		args = append(args, before...)
 		args = append(args, relFile)
+		args = append(args, after...)
 		return opt.Flutter, args, relFile, nil
 	case RunnerDart, "":
 		if opt.Dart == "" {
 			return "", nil, "", errors.New("dart executable not configured")
 		}
 		args = []string{"test", "--coverage=" + covTarget, "--reporter", "json"}
-		args = append(args, opt.Args...)
+		args = append(args, before...)
 		args = append(args, relFile)
+		args = append(args, after...)
 		return opt.Dart, args, relFile, nil
 	default:
 		return "", nil, "", fmt.Errorf("unsupported dart runner %q", u.Runner)
 	}
+}
+
+// splitAndValidateArgs splits runner args around the first "--" separator (so the test file operand is always placed before
+// "--") and rejects flags before "--" that would conflict with the collector's own coverage or JSON reporter flags.
+func splitAndValidateArgs(args []string) (before, after []string, err error) {
+	for i, a := range args {
+		if a == "--" {
+			return args[:i], args[i:], nil
+		}
+		name, _, _ := strings.Cut(a, "=")
+		switch name {
+		case "--coverage", "--coverage-path", "--coverage-package", "--merge-coverage", "--branch-coverage",
+			"-r", "--reporter":
+			return nil, nil, fmt.Errorf("runner argument %q conflicts with the Dart coverage collector", a)
+		}
+	}
+	return args, nil, nil
 }
 
 func relToProject(project, id string) string {

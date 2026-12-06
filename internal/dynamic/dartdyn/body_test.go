@@ -162,6 +162,64 @@ class C {
 	}
 }
 
+func TestBodyGuardConstructorInitializerBraces(t *testing.T) {
+	// Constructor with braced map literal in initializer list and no body (ending in ';'): editing map literal must refuse.
+	semiBase := `class Box {
+  final Map<String, int> data;
+  Box() : data = {
+    'version': 1,
+  };
+}
+`
+	mustRefuse(t, "lib/box.dart", semiBase, strings.Replace(semiBase, "'version': 1", "'version': 2", 1), "outside function/method bodies")
+
+	// Constructor with braced map literal in initializer list AND a real trailing body:
+	// editing the initializer map literal must refuse; editing the trailing body must accept ONLY the constructor span.
+	bodyBase := `class Box {
+  final Map<String, int> data;
+  final int y;
+  Box(int? x) : data = const {
+    'version': 1,
+  }, y = x ?? 0 {
+    init();
+  }
+  void init() {
+    print(y);
+  }
+}
+`
+	mustRefuse(t, "lib/box.dart", bodyBase, strings.Replace(bodyBase, "'version': 1", "'version': 2", 1), "outside function/method bodies")
+	spans, _, _, why := BodyGuard("lib/box.dart", []byte(bodyBase), []byte(strings.Replace(bodyBase, "init();", "print(data);", 1)))
+	if why != "" {
+		t.Fatalf("editing constructor trailing body should pass: %s", why)
+	}
+	if len(spans) != 1 || spans[0].From != 4 || spans[0].To != 8 || spans[0].What != "method Box.Box" {
+		t.Fatalf("spans = %+v, want [{From:4 To:8 What:\"method Box.Box\"}]", spans)
+	}
+
+	// Constructor with closure in initializer list AND a real trailing body.
+	closureBase := `class Box {
+  final int Function() fn;
+  Box() : fn = () {
+    return 1;
+  } {
+    init();
+  }
+  void init() {
+    print(fn());
+  }
+}
+`
+	mustRefuse(t, "lib/box.dart", closureBase, strings.Replace(closureBase, "return 1;", "return 2;", 1), "outside function/method bodies")
+	spans, _, _, why = BodyGuard("lib/box.dart", []byte(closureBase), []byte(strings.Replace(closureBase, "init();", "print(fn());", 1)))
+	if why != "" {
+		t.Fatalf("editing closure-init constructor trailing body should pass: %s", why)
+	}
+	if len(spans) != 1 || spans[0].From != 3 || spans[0].To != 7 {
+		t.Fatalf("spans = %+v, want [{From:3 To:7}]", spans)
+	}
+}
+
 func TestBodyGuardLineShift(t *testing.T) {
 	base := "int add(int a, int b) {\n  return a + b;\n}\n\nint mul(int a, int b) {\n  return a * b;\n}\n"
 

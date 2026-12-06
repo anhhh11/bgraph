@@ -129,6 +129,7 @@ func TestGuardFaultInjection(t *testing.T) {
 		{"global widening", model.Selection{Scope: model.TierModule, Changed: []string{"lib/math.dart"}, Widening: []model.Widening{{Reason: model.ReasonGlobalInput, Path: "Dockerfile"}}}, []dynamic.Change{modChange("lib/math.dart", model.RoleSource)}, head, "global"},
 		{"manifest widening", model.Selection{Scope: model.TierModule, Changed: []string{"lib/math.dart"}, Widening: []model.Widening{{Eco: Eco, Reason: model.ReasonManifestChanged, Path: "pubspec.yaml"}}}, []dynamic.Change{modChange("lib/math.dart", model.RoleSource)}, head, "manifest"},
 		{"lockfile widening", model.Selection{Scope: model.TierModule, Changed: []string{"lib/math.dart"}, Widening: []model.Widening{{Eco: Eco, Reason: model.ReasonLockChanged, Path: "pubspec.lock"}}}, []dynamic.Change{modChange("lib/math.dart", model.RoleSource)}, head, "lockfile"},
+		{"config_is_code widening", model.Selection{Scope: model.TierModule, Changed: []string{"lib/math.dart"}, Widening: []model.Widening{{Eco: Eco, Reason: model.ReasonConfigIsCode, Path: "dart_test.yaml"}}}, []dynamic.Change{modChange("lib/math.dart", model.RoleSource)}, head, "configuration"},
 		{"addition", makeSel("lib/new.dart"), []dynamic.Change{{Path: "lib/new.dart", Status: 'A', NewMode: "100644", HeadRole: model.RoleSource}}, head, "status A"},
 		{"deletion", makeSel("lib/math.dart"), []dynamic.Change{{Path: "lib/math.dart", Status: 'D', OldMode: "100644", BaseRole: model.RoleSource}}, head, "status D"},
 		{"mode change", makeSel("lib/math.dart"), []dynamic.Change{{Path: "lib/math.dart", Status: 'M', OldMode: "100644", NewMode: "100755", BaseRole: model.RoleSource, HeadRole: model.RoleSource}}, head, "mode changed"},
@@ -312,5 +313,42 @@ func TestCompileCheck(t *testing.T) {
 	}
 	if got := firstAnalyzeError("WARNING|STATIC_WARNING|DEAD_CODE|"+libPath+"|2|1|1|Dead code.\n", "", root); got != "" {
 		t.Fatalf("warning must not fail compile check: %q", got)
+	}
+}
+
+func TestArgvDoubleDashAndConflictingFlags(t *testing.T) {
+	uDart := Unit{ID: "packages/core/test/a_test.dart", Project: "packages/core", Runner: RunnerDart}
+	_, argv, _, err := Argv(uDart, RunOptions{Dart: "dart", Args: []string{"--enable-asserts", "--", "--foo", "bar"}}, "/tmp/cov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDart := []string{"test", "--coverage=/tmp/cov", "--reporter", "json", "--enable-asserts", "test/a_test.dart", "--", "--foo", "bar"}
+	if !slices.Equal(argv, wantDart) {
+		t.Fatalf("dart argv = %v, want %v", argv, wantDart)
+	}
+
+	uFl := Unit{ID: "test/w_test.dart", Project: ".", Runner: RunnerFlutter}
+	_, argv, _, err = Argv(uFl, RunOptions{Flutter: "flutter", Args: []string{"--dart-define=X=1", "--", "--extra"}}, "/tmp/lcov.info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFl := []string{"test", "--coverage", "--coverage-path=/tmp/lcov.info", "--coverage-package=.*", "--reporter", "json", "--dart-define=X=1", "test/w_test.dart", "--", "--extra"}
+	if !slices.Equal(argv, wantFl) {
+		t.Fatalf("flutter argv = %v, want %v", argv, wantFl)
+	}
+
+	for _, bad := range [][]string{
+		{"--coverage"},
+		{"--coverage=other"},
+		{"--coverage-path=x"},
+		{"--coverage-package=foo"},
+		{"--merge-coverage"},
+		{"--branch-coverage"},
+		{"-r", "expanded"},
+		{"--reporter=compact"},
+	} {
+		if _, _, _, err := Argv(uDart, RunOptions{Dart: "dart", Args: bad}, "/tmp/cov"); err == nil || !strings.Contains(err.Error(), "conflicts") {
+			t.Errorf("Argv(%v) err = %v, want conflict error", bad, err)
+		}
 	}
 }
