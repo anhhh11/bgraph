@@ -167,15 +167,23 @@ func nearest(projects map[string]*project, dir string) *project {
 }
 
 type builder struct {
-	t        tree.Tree
-	sc       eco.Scanner
-	projects map[string]*project
-	a        *eco.Analysis
-	files    map[string][]string
-	foreign  map[string]bool
-	seenEdge map[edgeKey]bool
-	scanned  map[string]bool
-	headers  map[string][]string // project dir → repo-relative header files (.h/.hpp/.hh/.hxx/.inc)
+	t         tree.Tree
+	sc        eco.Scanner
+	projects  map[string]*project
+	a         *eco.Analysis
+	files     map[string][]string
+	foreign   map[string]bool
+	seenEdge  map[edgeKey]bool
+	seenUnres map[unresKey]bool
+	scanned   map[string]bool
+	headers   map[string][]string // project dir → repo-relative header files (.h/.hpp/.hh/.hxx/.inc)
+}
+
+type unresKey struct {
+	file, spec, scopeDir string
+	line                 int
+	class                model.UnresolvedClass
+	tier                 model.Tier
 }
 
 type edgeKey struct {
@@ -191,15 +199,16 @@ func (*Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.Anal
 	}
 	a.Roles = map[string]model.Role{}
 	b := &builder{
-		t:        t,
-		sc:       sc,
-		projects: ps,
-		a:        a,
-		files:    map[string][]string{},
-		foreign:  map[string]bool{},
-		seenEdge: map[edgeKey]bool{},
-		scanned:  map[string]bool{},
-		headers:  map[string][]string{},
+		t:         t,
+		sc:        sc,
+		projects:  ps,
+		a:         a,
+		files:     map[string][]string{},
+		foreign:   map[string]bool{},
+		seenEdge:  map[edgeKey]bool{},
+		seenUnres: map[unresKey]bool{},
+		scanned:   map[string]bool{},
+		headers:   map[string][]string{},
 	}
 	b.groupFiles()
 
@@ -277,6 +286,15 @@ func (b *builder) edge(from, to string, kind model.EdgeKind, spec string) {
 	b.a.Edges = append(b.a.Edges, model.Edge{From: from, To: to, Kind: kind, Spec: spec, Provenance: model.ProvScan})
 }
 
+func (b *builder) addUnresolved(u model.Unresolved) {
+	k := unresKey{file: u.File, spec: u.Spec, line: u.Line, class: u.Class, tier: u.ScopeTier, scopeDir: u.ScopeDir}
+	if b.seenUnres[k] {
+		return
+	}
+	b.seenUnres[k] = true
+	b.a.Unresolved = append(b.a.Unresolved, u)
+}
+
 func (b *builder) setRole(f string, role model.Role) {
 	cur := b.a.Roles[f]
 	if cur == model.RoleManifest || cur == model.RoleTest {
@@ -326,6 +344,13 @@ func (b *builder) analyze(p *project) {
 			if target, ok := resolveRelPath(dir, cf); ok && b.t.Has(target) {
 				b.setRole(target, model.RoleSource)
 				b.edge(shared, target, model.EdgeImplicit, "build.zig C source")
+			} else {
+				b.addUnresolved(model.Unresolved{
+					File: shared, Spec: cf, Class: model.UnresolvedUnknown,
+					ScopeTier: model.TierModule, ScopeDir: dir,
+					TriggerGlobs: []string{"**/*.c", "**/*.cc", "**/*.cpp", "**/*.cxx", "**/*.m", "**/*.mm", "**/*.s", "**/*.S"},
+					Detail:       "build.zig C source file not found",
+				})
 			}
 		}
 	}
@@ -335,7 +360,7 @@ func (b *builder) analyze(p *project) {
 		unitNode := UnitNode(dir, "")
 		b.a.Tests = append(b.a.Tests, model.TestUnit{
 			Eco: Name, ID: UnitID(dir, ""), Project: dir, Runner: RunnerZigBuild, Dir: dir,
-			Files: []string{unitNode},
+			Files: []string{unitNode}, Whole: true,
 		})
 		b.edge(unitNode, shared, model.EdgeImplicit, "opaque Zig project")
 		for _, depDir := range p.deps {
@@ -555,7 +580,7 @@ func (b *builder) scanFile(p *project, start string, targetImports map[string]mo
 
 				case zigscan.ImportModule:
 					usesBuild = true
-					if b.resolveNamedModule(cur.proj, cur.file, im, targetImports, roots, alreadyScanned, func(np *project, tf string) {
+					if b.resolveNamedModule(cur.proj, cur.file, im, targetImports, roots, func(np *project, tf string) {
 						queue = append(queue, item{proj: np, file: tf})
 					}) {
 						continue
@@ -597,7 +622,7 @@ func (b *builder) scanFile(p *project, start string, targetImports map[string]mo
 	return usesBuild
 }
 
-func (b *builder) resolveNamedModule(p *project, file string, im model.ImportRef, targetImports map[string]moduleRef, roots []string, alreadyScanned bool, enqueue func(*project, string)) bool {
+func (b *builder) resolveNamedModule(p *project, file string, im model.ImportRef, targetImports map[string]moduleRef, roots []string, enqueue func(*project, string)) bool {
 	spec := im.Spec
 	if spec == "root" {
 		if len(roots) > 0 {
@@ -623,27 +648,27 @@ func (b *builder) resolveNamedModule(p *project, file string, im model.ImportRef
 
 	// 1. Explicit module binding on the test target or project build.zig.
 	if ref, ok := targetImports[spec]; ok {
-		return b.followModuleRef(p, file, im, ref, alreadyScanned, enqueue)
+		return b.followModuleRef(p, file, im, ref, enqueue)
 	}
 	if p.bm != nil {
 		if modRoot, ok := p.bm.modules[spec]; ok {
-			return b.followModuleRef(p, file, im, moduleRef{localFile: modRoot}, alreadyScanned, enqueue)
+			return b.followModuleRef(p, file, im, moduleRef{localFile: modRoot}, enqueue)
 		}
 		for _, vImps := range p.bm.varImports {
 			if ref, ok := vImps[spec]; ok {
-				return b.followModuleRef(p, file, im, ref, alreadyScanned, enqueue)
+				return b.followModuleRef(p, file, im, ref, enqueue)
 			}
 		}
 	}
 
 	// 2. Local path dependency in build.zig.zon whose name matches spec or exports module spec.
 	if depDir, ok := p.depMap[spec]; ok {
-		return b.followDepModule(p, file, im, depDir, spec, alreadyScanned, enqueue)
+		return b.followDepModule(p, file, im, depDir, spec, enqueue)
 	}
 	for _, depDir := range p.deps {
 		if q := b.projects[depDir]; q != nil && q.bm != nil {
 			if modRoot, ok := q.bm.modules[spec]; ok {
-				return b.followModuleRef(q, file, im, moduleRef{localFile: modRoot}, alreadyScanned, enqueue)
+				return b.followModuleRef(q, file, im, moduleRef{localFile: modRoot}, enqueue)
 			}
 		}
 	}
@@ -654,19 +679,17 @@ func (b *builder) resolveNamedModule(p *project, file string, im model.ImportRef
 		return true
 	}
 
-	// 4. Unknown named module → fail closed.
-	if !alreadyScanned {
-		b.a.Unresolved = append(b.a.Unresolved, model.Unresolved{
-			File: file, Spec: spec, Line: im.Line, Class: model.UnresolvedUnknown,
-			ScopeTier: model.TierModule, ScopeDir: p.dir,
-			TriggerGlobs: []string{"**/*.zig"},
-			Detail:       "named Zig module not found in build.zig or build.zig.zon",
-		})
-	}
+	// 4. Unknown named module → fail closed (never gated on b.scanned, since different targets can have different bindings).
+	b.addUnresolved(model.Unresolved{
+		File: file, Spec: spec, Line: im.Line, Class: model.UnresolvedUnknown,
+		ScopeTier: model.TierModule, ScopeDir: p.dir,
+		TriggerGlobs: []string{"**/*.zig"},
+		Detail:       "named Zig module not found in build.zig or build.zig.zon",
+	})
 	return false
 }
 
-func (b *builder) followModuleRef(p *project, file string, im model.ImportRef, ref moduleRef, alreadyScanned bool, enqueue func(*project, string)) bool {
+func (b *builder) followModuleRef(p *project, file string, im model.ImportRef, ref moduleRef, enqueue func(*project, string)) bool {
 	if ref.localFile != "" {
 		if target, ok := resolveRelPath(p.dir, ref.localFile); ok && b.t.Has(target) {
 			b.setRole(target, model.RoleSource)
@@ -677,25 +700,23 @@ func (b *builder) followModuleRef(p *project, file string, im model.ImportRef, r
 	}
 	if ref.depName != "" {
 		if depDir, ok := p.depMap[ref.depName]; ok {
-			return b.followDepModule(p, file, im, depDir, ref.depMod, alreadyScanned, enqueue)
+			return b.followDepModule(p, file, im, depDir, ref.depMod, enqueue)
 		}
 		if p.zm != nil && p.zm.externalDeps[ref.depName] {
 			b.edge(file, sharedNode(p.dir), model.EdgeImplicit, im.Spec)
 			return true
 		}
 	}
-	if !alreadyScanned {
-		b.a.Unresolved = append(b.a.Unresolved, model.Unresolved{
-			File: file, Spec: im.Spec, Line: im.Line, Class: model.UnresolvedUnknown,
-			ScopeTier: model.TierModule, ScopeDir: p.dir,
-			TriggerGlobs: []string{"**/*.zig"},
-			Detail:       "module target in build.zig could not be resolved",
-		})
-	}
+	b.addUnresolved(model.Unresolved{
+		File: file, Spec: im.Spec, Line: im.Line, Class: model.UnresolvedUnknown,
+		ScopeTier: model.TierModule, ScopeDir: p.dir,
+		TriggerGlobs: []string{"**/*.zig"},
+		Detail:       "module target in build.zig could not be resolved",
+	})
 	return false
 }
 
-func (b *builder) followDepModule(p *project, file string, im model.ImportRef, depDir, modName string, alreadyScanned bool, enqueue func(*project, string)) bool {
+func (b *builder) followDepModule(p *project, file string, im model.ImportRef, depDir, modName string, enqueue func(*project, string)) bool {
 	q := b.projects[depDir]
 	if q == nil {
 		return false

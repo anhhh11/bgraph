@@ -1,6 +1,7 @@
 package zig
 
 import (
+	"path"
 	"strings"
 
 	zigscan "github.com/qxbao/bgraph/internal/scan/zig"
@@ -402,18 +403,24 @@ func parseBuildZig(src []byte) *buildManifest {
 				}
 
 			case "addCSourceFile":
-				if len(args) >= 1 {
-					open := findTopStructOpen(args[0])
-					if open >= 0 {
-						if end := matchingBrace(args[0], open); end > open {
-							fs := parseStructFields(args[0], open, end)
-							if fToks, ok := fs["file"]; ok {
-								if p := extractPathExpr(fToks); p != "" {
-									m.cSourceFiles = append(m.cSourceFiles, p)
-								}
+				if len(args) < 1 {
+					m.opaque = "computed addCSourceFile in build.zig"
+					continue
+				}
+				parsed := false
+				if open := findTopStructOpen(args[0]); open >= 0 {
+					if end := matchingBrace(args[0], open); end > open {
+						fs := parseStructFields(args[0], open, end)
+						if fToks, ok := fs["file"]; ok {
+							if p := extractPathExpr(fToks); p != "" {
+								m.cSourceFiles = append(m.cSourceFiles, p)
+								parsed = true
 							}
 						}
 					}
+				}
+				if !parsed && m.opaque == "" {
+					m.opaque = "computed addCSourceFile in build.zig"
 				}
 				if receiverVar != "" {
 					if idx, ok := varTestIdx[receiverVar]; ok {
@@ -422,6 +429,11 @@ func parseBuildZig(src []byte) *buildManifest {
 				}
 
 			case "addCSourceFiles":
+				if files, ok := parseCSourceFilesArgs(args); ok {
+					m.cSourceFiles = append(m.cSourceFiles, files...)
+				} else if m.opaque == "" {
+					m.opaque = "computed addCSourceFiles in build.zig"
+				}
 				if receiverVar != "" {
 					if idx, ok := varTestIdx[receiverVar]; ok {
 						m.tests[idx].needsBuild = true
@@ -454,13 +466,8 @@ func parseBuildZig(src []byte) *buildManifest {
 					stepName := stepNameOf[receiverVar]
 					if stepName != "" {
 						arg := trimExpr(args[0])
-						// `&run_tests.step`
-						if len(arg) >= 3 && arg[0].Text == "&" && arg[1].Kind == zigscan.Word && arg[2].Text == "." {
-							if idx, ok := runOfTest[arg[1].Text]; ok {
-								stepTests[stepName] = append(stepTests[stepName], idx)
-							}
-						} else if rIdx := findMethodCall(arg, "addRunArtifact"); rIdx >= 0 && rIdx+1 < len(arg) && arg[rIdx+1].Text == "(" {
-							// `&b.addRunArtifact(tests).step`
+						// `&b.addRunArtifact(tests).step` or `&run_tests.step`
+						if rIdx := findMethodCall(arg, "addRunArtifact"); rIdx >= 0 && rIdx+1 < len(arg) && arg[rIdx+1].Text == "(" {
 							if rEnd := matchingParen(arg, rIdx+1); rEnd > rIdx+2 {
 								inner := trimExpr(arg[rIdx+2 : rEnd])
 								if len(inner) == 1 && inner[0].Kind == zigscan.Word {
@@ -469,6 +476,10 @@ func parseBuildZig(src []byte) *buildManifest {
 									}
 								}
 							}
+						} else if len(arg) >= 3 && arg[0].Text == "&" && arg[1].Kind == zigscan.Word && arg[2].Text == "." {
+							if idx, ok := runOfTest[arg[1].Text]; ok {
+								stepTests[stepName] = append(stepTests[stepName], idx)
+							}
 						}
 					}
 				}
@@ -476,26 +487,120 @@ func parseBuildZig(src []byte) *buildManifest {
 		}
 	}
 
-	// Assign dedicated step names: if a non-"test" step runs exactly one test target, attach that step name.
-	for stepName, idxs := range stepTests {
-		if stepName == "test" {
-			continue
+	// Assign custom step names deterministically:
+	// - every target wired only to a non-"test" step gets that step (even when 2+ targets share it, e.g. `test-integration`);
+	// - a single-target dedicated step also overrides the default "test" step so `zig build <step>` narrows to it.
+	wiredToDefault := map[int]bool{}
+	for _, idx := range stepTests["test"] {
+		wiredToDefault[idx] = true
+	}
+	stepNames := make([]string, 0, len(stepTests))
+	for s := range stepTests {
+		if s != "test" {
+			stepNames = append(stepNames, s)
 		}
-		if len(idxs) == 1 {
-			m.tests[idxs[0]].step = stepName
+	}
+	sortStrings(stepNames)
+	for _, stepName := range stepNames {
+		idxs := stepTests[stepName]
+		for _, idx := range idxs {
+			if !wiredToDefault[idx] || len(idxs) == 1 {
+				if m.tests[idx].step == "" {
+					m.tests[idx].step = stepName
+				}
+			}
 		}
 	}
 
-	// Fail closed if a "test" step exists or build.zig delegates to local helper files without static addTest targets.
-	if m.opaque == "" && len(m.tests) == 0 {
-		if m.hasTestStep {
+	// Fail closed when build.zig imports local helper .zig files (they may register additional tests/modules)
+	// or declares a test step with no statically resolved addTest targets.
+	if m.opaque == "" {
+		if len(m.localImports) > 0 {
+			m.opaque = "build.zig imports helper " + m.localImports[0]
+		} else if m.hasTestStep && len(m.tests) == 0 {
 			m.opaque = "test step in build.zig has no statically resolved addTest target"
-		} else if len(m.localImports) > 0 {
-			m.opaque = "build.zig imports helper " + m.localImports[0] + " without statically resolved addTest targets"
 		}
 	}
 
 	return m
+}
+
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// parseCSourceFilesArgs parses Zig's addCSourceFiles(.{ .root = b.path("..."), .files = &.{ "a.c", "b.c" } })
+// (and legacy addCSourceFiles(&.{ "a.c" }, flags)). Returns ok=false on any non-literal root or file element.
+func parseCSourceFilesArgs(args [][]zigscan.Token) ([]string, bool) {
+	if len(args) == 0 {
+		return nil, false
+	}
+	// Modern Zig 0.12+ options struct form: `.{ .root = ..., .files = &.{ ... }, .flags = ... }`.
+	if open := findTopStructOpen(args[0]); open >= 0 {
+		if end := matchingBrace(args[0], open); end > open {
+			fs := parseStructFields(args[0], open, end)
+			if filesToks, hasFiles := fs["files"]; hasFiles {
+				root := ""
+				if rootToks, hasRoot := fs["root"]; hasRoot {
+					root = extractPathExpr(rootToks)
+					if root == "" {
+						return nil, false
+					}
+				}
+				files, ok := extractStringList(filesToks)
+				if !ok || len(files) == 0 {
+					return nil, false
+				}
+				if root != "" {
+					for i, f := range files {
+						files[i] = path.Join(root, f)
+					}
+				}
+				return files, true
+			}
+		}
+	}
+	// Legacy Zig 0.11 form: `addCSourceFiles(&.{ "a.c", "b.c" }, flags)`.
+	if files, ok := extractStringList(args[0]); ok && len(files) > 0 {
+		return files, true
+	}
+	return nil, false
+}
+
+// extractStringList extracts string literals from `&.{ "a", "b" }`, `.{ "a", "b" }`, or `&[_][]const u8{ "a", "b" }`.
+func extractStringList(toks []zigscan.Token) ([]string, bool) {
+	toks = trimExpr(toks)
+	open := -1
+	for i := 0; i < len(toks); i++ {
+		if toks[i].Kind == zigscan.Punct && toks[i].Text == "{" {
+			open = i
+			break
+		}
+	}
+	if open < 0 {
+		return nil, false
+	}
+	end := matchingBrace(toks, open)
+	if end < 0 {
+		return nil, false
+	}
+	var out []string
+	for _, elem := range splitTopArgs(toks[open+1 : end]) {
+		elem = trimExpr(elem)
+		if len(elem) == 0 {
+			continue
+		}
+		s := extractString(elem)
+		if s == "" {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+	return out, true
 }
 
 func findTopStructOpen(toks []zigscan.Token) int {

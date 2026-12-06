@@ -154,3 +154,123 @@ pub fn build(b: *std.Build) void {
 		t.Fatalf("semantic build.zig edit: ws=%+v ok=%v", ws, ok)
 	}
 }
+
+func TestOpaqueWholeHelperImportAndComputedCSources(t *testing.T) {
+	// 1. Helper @import alongside a static addTest must still mark the project opaque with Whole: true.
+	trHelper := tree.NewMapTree(map[string]string{
+		"build.zig": `const std = @import("std");
+const helpers = @import("./build_tests.zig");
+pub fn build(b: *std.Build) void {
+    _ = b.addTest(.{ .root_source_file = b.path("src/unit_test.zig") });
+    helpers.addIntegrationTests(b);
+}
+`,
+		"build_tests.zig":   `pub fn addIntegrationTests(_: anytype) void {}`,
+		"src/unit_test.zig": `test "unit" {}`,
+	})
+	a, err := New().Analyze(context.Background(), trHelper, scancache.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Tests) != 1 || a.Tests[0].ID != UnitID(".", "") || !a.Tests[0].Whole {
+		t.Fatalf("helper @import should yield opaque Whole unit, got %+v", a.Tests)
+	}
+
+	// 2. Non-literal addCSourceFiles must fail closed as opaque Whole unit.
+	trDynC := tree.NewMapTree(map[string]string{
+		"build.zig": `const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const t = b.addTest(.{ .root_source_file = b.path("src/a_test.zig") });
+    t.addCSourceFiles(.{ .root = b.path("csrc"), .files = getFiles() });
+}
+`,
+		"src/a_test.zig": `test "a" {}`,
+		"csrc/foo.c":     `int foo(void) { return 1; }`,
+	})
+	a2, err := New().Analyze(context.Background(), trDynC, scancache.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a2.Tests) != 1 || a2.Tests[0].ID != UnitID(".", "") || !a2.Tests[0].Whole {
+		t.Fatalf("dynamic addCSourceFiles should yield opaque Whole unit, got %+v", a2.Tests)
+	}
+}
+
+func TestPerTargetModuleUnresolvedNotSuppressed(t *testing.T) {
+	// Target 1 binds "foo" cleanly (setting b.scanned[src/shared.zig]=true);
+	// Target 2 shares src/shared.zig without binding "foo" → must still emit Unresolved for "foo".
+	tr := tree.NewMapTree(map[string]string{
+		"build.zig": `const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const foo = b.createModule(.{ .root_source_file = b.path("src/foo.zig") });
+    const t1 = b.addTest(.{ .root_source_file = b.path("src/t1.zig") });
+    t1.root_module.addImport("foo", foo);
+    const t2 = b.addTest(.{ .root_source_file = b.path("src/t2.zig") });
+    _ = t2;
+}
+`,
+		"src/foo.zig":    `pub const x = 1;`,
+		"src/shared.zig": `const foo = @import("foo"); pub const y = foo.x;`,
+		"src/t1.zig":     `const s = @import("./shared.zig"); test "t1" { _ = s; }`,
+		"src/t2.zig":     `const s = @import("./shared.zig"); test "t2" { _ = s; }`,
+	})
+	a, err := New().Analyze(context.Background(), tr, scancache.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, u := range a.Unresolved {
+		if u.File == "src/shared.zig" && u.Spec == "foo" && u.Class == model.UnresolvedUnknown {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected Unresolved for unbound module foo in Target 2, got %+v", a.Unresolved)
+	}
+}
+
+func TestMultiTargetCustomStepAndLiteralAddCSourceFiles(t *testing.T) {
+	tr := tree.NewMapTree(map[string]string{
+		"build.zig": `const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const t1 = b.addTest(.{ .root_source_file = b.path("src/int1_test.zig") });
+    t1.addCSourceFiles(.{
+        .root = b.path("csrc"),
+        .files = &.{ "a.c", "sub/b.c" },
+        .flags = &.{ "-Wall" },
+    });
+    const t2 = b.addTest(.{ .root_source_file = b.path("src/int2_test.zig") });
+    const step_int = b.step("test-integration", "Run integration tests");
+    step_int.dependOn(&b.addRunArtifact(t1).step);
+    step_int.dependOn(&b.addRunArtifact(t2).step);
+}
+`,
+		"src/int1_test.zig": `test "int1" {}`,
+		"src/int2_test.zig": `test "int2" {}`,
+		"csrc/a.c":          `int a(void) { return 1; }`,
+		"csrc/sub/b.c":      `int b(void) { return 2; }`,
+	})
+	a, err := New().Analyze(context.Background(), tr, scancache.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Tests) != 2 {
+		t.Fatalf("tests = %+v, want 2", a.Tests)
+	}
+	for _, u := range a.Tests {
+		if u.Runner != RunnerZigBuild || u.Package != "test-integration" {
+			t.Errorf("unit %s: runner=%q package=%q, want %q / test-integration", u.ID, u.Runner, u.Package, RunnerZigBuild)
+		}
+	}
+	hasEdge := func(to string) bool {
+		for _, e := range a.Edges {
+			if e.From == sharedNode(".") && e.To == to {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasEdge("csrc/a.c") || !hasEdge("csrc/sub/b.c") {
+		t.Errorf("expected sharedNode edges to csrc/a.c and csrc/sub/b.c, edges=%+v", a.Edges)
+	}
+}
