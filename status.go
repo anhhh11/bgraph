@@ -13,7 +13,6 @@ import (
 
 	"github.com/qxbao/bgraph/internal/dynamic"
 	"github.com/qxbao/bgraph/internal/eco"
-	"github.com/qxbao/bgraph/internal/model"
 	"github.com/qxbao/bgraph/internal/rules"
 )
 
@@ -24,28 +23,6 @@ var SupportedEcosystems = []string{"node", "rust", "python", "dotnet", "jvm", "g
 // or "" when u is already a diagnostic on bgraph.toml itself.
 func SuggestRule(u UnresolvedImport) string {
 	return rules.Suggest(u)
-}
-
-// UnresolvedAt analyzes rev ("" for the working tree; otherwise a git revision) and returns the resolved commit OID
-// ("" for the working tree) and every unresolved import in stable ecosystem order.
-func (ix *Index) UnresolvedAt(ctx context.Context, rev string) (string, []model.Unresolved, error) {
-	resolved := ""
-	if rev != "" {
-		oid, err := ix.repo.RevParse(ctx, rev)
-		if err != nil {
-			return "", nil, err
-		}
-		resolved = oid
-	}
-	an, err := ix.analyzeRev(ctx, resolved)
-	if err != nil {
-		return "", nil, err
-	}
-	out := []model.Unresolved{}
-	for _, a := range an.Analyses {
-		out = append(out, a.Unresolved...)
-	}
-	return resolved, out, nil
 }
 
 // RepoConfigStatus describes the active bgraph.toml configuration (tracked or local).

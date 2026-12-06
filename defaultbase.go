@@ -27,14 +27,21 @@ func (ix *Index) StateDir() string { return ix.stateDir }
 
 // Unresolved analyzes the working tree and returns every unresolved import (with its widening scope), in a stable order by ecosystem.
 func (ix *Index) Unresolved(ctx context.Context) ([]model.Unresolved, error) {
-	return ix.UnresolvedAt(ctx, "")
+	_, list, err := ix.UnresolvedAt(ctx, "")
+	return list, err
 }
 
-// UnresolvedAt analyzes rev ("" for the working tree, otherwise the commit tree of rev) and returns every unresolved import
-// (with its widening scope), in a stable order by ecosystem.
-func (ix *Index) UnresolvedAt(ctx context.Context, rev string) ([]model.Unresolved, error) {
+// UnresolvedAt analyzes rev ("" for the working tree; otherwise a git revision) and returns the resolved commit OID
+// ("" for the working tree) and every unresolved import (with its widening scope), in a stable order by ecosystem.
+func (ix *Index) UnresolvedAt(ctx context.Context, rev string) (string, []model.Unresolved, error) {
 	st, err := ix.AnalyzeRev(ctx, rev)
-	return st.Unresolved, err
+	if err != nil {
+		return "", nil, err
+	}
+	if st.Unresolved == nil {
+		return st.Rev, []model.Unresolved{}, nil
+	}
+	return st.Rev, st.Unresolved, nil
 }
 
 // AnalysisStats are statistics of a tree analysis.

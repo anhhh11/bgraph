@@ -214,7 +214,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			st.Files, st.Edges, st.Units, len(st.Unresolved), st.Elapsed.Round(1e6))
 		return 0
 	case "unresolved":
-		list, err := ix.UnresolvedAt(ctx, rev)
+		_, list, err := ix.UnresolvedAt(ctx, rev)
 		if err != nil {
 			return fail(err)
 		}

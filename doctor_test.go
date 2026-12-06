@@ -52,13 +52,13 @@ func TestIndexDoctorShallowAndAnalyzeRev(t *testing.T) {
 	if st1.Rev != c1 || st1.Files != 3 || st1.Units != 1 || len(st1.Unresolved) != 0 {
 		t.Errorf("AnalyzeRev(c1) = %+v", st1)
 	}
-	unresNow, err := ix.UnresolvedAt(ctx, "")
-	if err != nil || len(unresNow) != 1 {
-		t.Errorf("UnresolvedAt('') = %v, %v", unresNow, err)
+	revNow, unresNow, err := ix.UnresolvedAt(ctx, "")
+	if err != nil || revNow != "" || len(unresNow) != 1 {
+		t.Errorf("UnresolvedAt('') = %q, %v, %v", revNow, unresNow, err)
 	}
-	unresC1, err := ix.UnresolvedAt(ctx, c1)
-	if err != nil || len(unresC1) != 0 {
-		t.Errorf("UnresolvedAt(c1) = %v, %v", unresC1, err)
+	revC1, unresC1, err := ix.UnresolvedAt(ctx, c1)
+	if err != nil || revC1 != c1 || len(unresC1) != 0 {
+		t.Errorf("UnresolvedAt(c1) = %q, %v, %v", revC1, unresC1, err)
 	}
 
 	// Shallow clone check in Index.Doctor.
