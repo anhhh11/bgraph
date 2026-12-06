@@ -144,7 +144,11 @@ var neutralFlags = map[string][]string{
 	"gradle": {"-q", "--quiet", "--info", "--debug", "--console=", "--no-daemon", "--daemon", "--parallel", "--offline", "--stacktrace",
 		"-s", "--warning-mode=", "--max-workers="},
 	"dotnet": {"--nologo", "-v=", "--verbosity=", "--logger=", "-l=", "--no-restore", "--no-build", "--blame", "--results-directory="},
-	"cargo":  {"-q", "--quiet", "-v", "-vv", "--verbose", "--color=", "--jobs=", "-j=", "--offline", "--frozen", "--locked", "--no-fail-fast", "--timings", "--timings="},
+	"cargo": {"-q", "--quiet", "-v", "-vv", "--verbose", "--color=", "--jobs=", "-j=", "--offline", "--frozen", "--locked", "--no-fail-fast", "--timings", "--timings="},
+	"dart": {"-r=", "--reporter=", "--file-reporter=", "-j=", "--concurrency=", "--color", "--no-color",
+		"--chain-stack-traces", "--no-chain-stack-traces", "--fail-fast", "--timeout="},
+	"flutter": {"-r=", "--reporter=", "--file-reporter=", "-j=", "--concurrency=", "--color", "--no-color",
+		"--suppress-analytics", "--no-pub"},
 }
 
 // neutral reports whether argument a of runner run is a neutral flag, and whether it takes the next argument as its value.

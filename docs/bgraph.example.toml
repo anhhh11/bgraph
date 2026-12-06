@@ -243,6 +243,10 @@ reason = "The test environment loads these services lazily through ordinary Ruby
 #                      docs/dynamic-layer.md §13) executed a changed concrete function; the target is still compiled
 #                      (`--no-run` when none is kept). Only when every changed file is a modified .rs file whose changes
 #                      lie inside eligible concrete function bodies, a test file or an unreferenced documentation file.
+#   dart / flutter   : Dart and Flutter executables for `bgraph record --eco dart`, package fingerprints and `dart analyze`
+#                      compile validation ("dart" / "flutter" on PATH by default; docs/dynamic-layer.md §14). Narrows
+#                      selected Dart and Flutter test files (excluding whole-package and integration_test units) using
+#                      per-test-file VM/LCOV coverage, a runtime-I/O audit, a body guard and `dart analyze`. Off by default.
 #   trust_native_env : native extension modules installed in the environment (not CPython's own) do not make a
 #                      record incomplete; their versions are part of the fingerprint. Default false. (Node: the
 #                      toolchain addons of docs/dynamic-layer.md §8.3 are accepted without it.)
@@ -258,6 +262,8 @@ reason = "The test environment loads these services lazily through ordinary Ruby
 # php = "php"
 # go = "go"
 # cargo = "cargo"
+# dart = "dart"
+# flutter = "flutter"
 # trust_native_env = false
 
 # ---------------------------------------------------------------------------------------------------------------------

@@ -269,9 +269,9 @@ default branch, see [`ci/record-github-actions.yml`](ci/record-github-actions.ym
 ## `record`
 
 ```text
-bgraph record [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust] [--units GLOB] [--jobs N] [--timeout D] [--allow-dirty]
+bgraph record [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust|dart] [--units GLOB] [--jobs N] [--timeout D] [--allow-dirty]
               [--resume] [--out FILE] [--build-args ARGS] [--keep-logs] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE]
-              [--cargo EXE] [--trust-native-env] [--json] [--quiet]
+              [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--json] [--quiet]
 ```
 
 Runs test units with a dependency collector and stores the records of the [dynamic layer](dynamic-layer.md).
@@ -280,7 +280,7 @@ Runs test units with a dependency collector and stores the records of the [dynam
 |---|---|---|
 | `--eco` | `[dynamic_layer] ecosystems`, else every ecosystem with test units | record one ecosystem |
 | `--units GLOB` | all | only units matching the glob (PHP: the project unit `<dir>::php` or its test files `<dir>::php#<file>`; Go: the package `go:<dir>` or its functions `go:<dir>#<Name>`; Rust: the target `<pkgdir>::<kind>[:<name>]` or its functions `<unit>#<name>`) |
-| `--jobs N` | Python, Ruby, PHP, Go and Rust: half the CPUs; Node: a quarter; JVM and .NET: min(4, CPUs/2) parallel test JVMs or test hosts | parallelism |
+| `--jobs N` | Python, Ruby, PHP, Go, Rust and Dart: half the CPUs; Node: a quarter; JVM and .NET: min(4, CPUs/2) parallel test JVMs or test hosts | parallelism |
 | `--timeout D` | `10m` | per unit (per build for JVM, per test host for .NET); a unit that times out gets an incomplete record |
 | `--allow-dirty` | off | record a working tree that differs from `HEAD` |
 | `--resume` | off | Python, Node, Ruby, PHP, Go and Rust: do not run again the units or test functions whose stored record (state directory, or `--out FILE`) is still current: same environment and collector, passed, every dependency unchanged (and, for Go and Rust, the same source files in each compiled directory; PHP records tainted with shared-state writes are re-run). Incomplete records count: running them again gives the same verdict. PHP projects are still listed; Go packages and Rust targets are still built and listed |
@@ -308,6 +308,11 @@ target (`lib`, `bin`, `test`) into a temporary `--target-dir` and runs each test
 merging profiles with `llvm-profdata` and exporting line coverage with `llvm-cov` (`rustup component add llvm-tools-preview`),
 see [dynamic layer §13.4](dynamic-layer.md#134-collector).
 
+Dart / Flutter (`--eco dart`) runs each narrowable test file alone with `dart test --coverage` (VM JSON) or
+`flutter test --coverage` (LCOV) and `--reporter json`, auditing recorded repository dependencies for untraceable runtime I/O
+(`dart:io`, `dart:ffi`, `dart:isolate`, `dart:mirrors`, Flutter asset/golden APIs), see
+[dynamic layer §14.4](dynamic-layer.md#144-collector).
+
 The summary lists the commit, units, recorded, complete (and passed), incomplete, failed, the store, elapsed time, the native
 toolchain addons accepted (Node), the units reused by `--resume` and the incomplete reasons. Exit code `0` even when some
 units failed or are incomplete.
@@ -325,14 +330,14 @@ cache, restore the newest records on pull requests.
 
 ```text
 bgraph dynamic import [--root DIR] FILE
-bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--trust-native-env] [--json]
+bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust|dart] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--json]
 ```
 
 - `import` merges a records file (from `record --out`) into the store, for example records made by CI on the main branch.
 - `status` reports, per ecosystem, the store, whether `[dynamic_layer]` enables it, the number of records and recorded
   units, records of the current environment, records usable at `HEAD` (and why the others are not) and the incomplete
-  reasons. Without `--eco` it reports Python, Node, JVM, .NET, Ruby, PHP, Go and Rust when they have records, test units or
-  are enabled in `bgraph.toml`; with `--json`, an object for `--eco`, else an array.
+  reasons. Without `--eco` it reports Python, Node, JVM, .NET, Ruby, PHP, Go, Rust and Dart when they have records, test
+  units or are enabled in `bgraph.toml`; with `--json`, an object for `--eco`, else an array.
 
 ## `mcp`
 

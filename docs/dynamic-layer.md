@@ -15,6 +15,7 @@ what it may remove, when it refuses, what a record is, and what each collector o
 | PHP | test files inside a selected Composer / PHPUnit project, per changed file or changed function | Xdebug line coverage, a `file://` stream wrapper proxy and a function monitor, prepended through `PHP_INI_SCAN_DIR` in every PHP process of one test file | implemented ([11](#11-php-per-test-file-narrowing)) |
 | Go | top-level test functions inside a selected package, per changed function | Go coverage (`-cover`, atomic counters) of the repository's packages, one fresh process per test function, process starts counted | implemented ([12](#12-go-per-test-function-narrowing)) |
 | Rust | test functions inside a selected Cargo target (`lib`, `bin`, `test`), per changed function | LLVM source-based coverage (`-C instrument-coverage`, `llvm-profdata`, `llvm-cov`), one fresh process per test function | implemented ([13](#13-rust-per-test-function-narrowing)) |
+| Dart / Flutter | selected test files (widened and precise), per changed file or function/method body | Dart VM coverage (`dart test --coverage`, VM JSON) and Flutter LCOV (`flutter test --coverage`), one isolated process tree per test file, static runtime-I/O audit, and `dart analyze` head compile validation | implemented ([14](#14-dart-and-flutter-per-test-file-narrowing)) |
 
 Section numbers are stable: code comments refer to them.
 
@@ -36,6 +37,7 @@ Section numbers are stable: code comments refer to them.
 - [11. PHP: per-test-file narrowing](#11-php-per-test-file-narrowing)
 - [12. Go: per-test-function narrowing](#12-go-per-test-function-narrowing)
 - [13. Rust: per-test-function narrowing](#13-rust-per-test-function-narrowing)
+- [14. Dart and Flutter: per-test-file narrowing](#14-dart-and-flutter-per-test-file-narrowing)
 
 ## Goal and non-goal
 
@@ -46,21 +48,21 @@ net: a unit the static graph reaches through ordinary edges is never removed.
 Selected = S_precise ∪ { t ∈ S_widened \ S_precise : not (record(t) usable AND Dep(t) ∩ Changed = ∅) }
 ```
 
-(The JVM and .NET class layers, the Ruby method layer, the PHP test-file layer, the Go test-function layer and the Rust
-test-function layer are the exceptions: they narrow precise units, see [9.1](#91-what-is-narrowed),
-[10.1](#101-what-is-narrowed), [11.1](#111-what-is-narrowed), [12.1](#121-what-is-narrowed) and
-[13.1](#131-what-is-narrowed).)
+(The JVM and .NET class layers, the Ruby method layer, the PHP test-file layer, the Go test-function layer, the Rust
+test-function layer and the Dart/Flutter test-file layer are the exceptions: they narrow precise units, see
+[9.1](#91-what-is-narrowed), [10.1](#101-what-is-narrowed), [11.1](#111-what-is-narrowed), [12.1](#121-what-is-narrowed),
+[13.1](#131-what-is-narrowed) and [14.1](#141-what-is-narrowed).)
 
 Enabling it:
 
 ```toml
 [dynamic_layer]
-ecosystems = ["python"]          # "python", "node", "jvm", "dotnet", "ruby", "php", "go", "rust"
+ecosystems = ["python"]          # "python", "node", "jvm", "dotnet", "ruby", "php", "go", "rust", "dart"
 ```
 
 `--dynamic` turns the layer on for every supported ecosystem for one run; `--dynamic=false` turns it off even when
 `bgraph.toml` enables it. Library callers use `Change.Dynamic` (`DynamicOn` / `DynamicOff` / default) and
-`Options.Python`, `Options.Node`, `Options.Ruby`, `Options.PHP`, `Options.Go`, `Options.Cargo`, `Options.TrustNativeEnv`. See [Configuration](configuration.md#dynamic_layer).
+`Options.Python`, `Options.Node`, `Options.Ruby`, `Options.PHP`, `Options.Go`, `Options.Cargo`, `Options.Dart`, `Options.Flutter`, `Options.TrustNativeEnv`. See [Configuration](configuration.md#dynamic_layer).
 
 The layer has passed mutation and replay checks (see [7](#7-evaluation) and [Evaluation](evaluation.md#dynamic-layer))
 but not a release gate: enable it per ecosystem after evaluating it on your repository, for example with
@@ -1728,3 +1730,133 @@ a note.
 - Source positions obtained without executing a line below the shift (the line-shift rule checks executed lines).
 - Isolated per-function recording does not observe cross-test global state shared within a multi-test process run (as in
   every dynamic layer).
+
+## 14. Dart and Flutter: per-test-file narrowing
+
+Dart and Flutter test files compile and run independently, and the static layer already tracks static `import`/`export`/`part`
+edges precisely. Over-selection occurs both when a test file is selected by a widening (`unreferenced_file`, `dynamic_import`,
+`unknown_import`) and when many test files import a shared library file (such as a barrel or core module) where only one
+function or method body changed. The Dart dynamic layer narrows selected Dart and Flutter test files using per-test-file VM
+coverage records, guarded by a runtime-I/O audit, a fail-closed function/method body guard, a line-shift guard, and real
+`dart analyze` compile validation. It is **off by default**.
+
+### 14.1 What is narrowed
+
+Every selected Dart (`dart test`) and Flutter (`flutter test`) test file unit, both widened and precise, except:
+
+- whole-package units (`<dart-all-tests:DIR>`, when `dart_test.yaml` is not literal);
+- Flutter `integration_test/` units (which require a device or emulator and depend on native host-app inputs);
+- `always_run` units (previously failed or new test files);
+- any test file that changed itself.
+
+A narrowed test file is removed only when its complete, passing, current record proves that none of the changed files was
+loaded (for widened units and modified test files) or executed in a changed function/method span (for body-only library
+changes). Any refusal keeps the static selection with a `dynamic_skipped` warning.
+
+### 14.2 Guards
+
+Per selection; any refusal keeps the static selection with a `dynamic_skipped` warning:
+
+1. The selection is not `full`, and no widening is `full`, `global_input`, or a Dart `manifest_changed`, `lock_changed`,
+   `test_config_changed` or `user_rule` widening.
+2. Every changed file has status `M` with an unchanged regular-file mode (`100644` or `100755`), is not a symbolic link or
+   read through one, is not in the global table, not claimed (`pubspec.yaml`, `pubspec_overrides.yaml`, `pubspec.lock`,
+   `dart_test.yaml`, `build.yaml`, `build.*.yaml`, `l10n.yaml`, `melos.yaml`), and not named by a `[[config]]`, `[[dynamic]]`
+   or `[[rule]]` entry of `bgraph.toml`.
+3. Each changed file is one of:
+   - **Dart library code** (`.dart`, role source at base and head, excluding generated names `*.g.dart`, `*.freezed.dart`,
+     `*.mocks.dart`, `*.gr.dart`, `*.config.dart`, `*.pb*.dart`…, `hook/build.dart`, `hook/link.dart` and
+     `flutter_test_config.dart`): must pass the **body guard** (below); otherwise the selection is refused;
+   - **a Dart test file** (`.dart`, role test at base and head): judged at file level (`KindFile`) — the changed test file
+     itself and any unit that loaded it are kept, while unaffected widened units may be narrowed;
+   - **documentation**: an unreferenced documentation or harmless file with no role (`KindDoc`).
+
+   Non-`.dart` files (Flutter assets, goldens, JSON/YAML fixtures, native Android/iOS/desktop sources), additions, deletions
+   and renames always refuse.
+4. **Body guard** (lexical, fail-closed, using `internal/scan/dart`'s lexer at base and head):
+   - Always refuses generated Dart files, `part` / `part of` / `import augment` / `augment` directives, unbalanced brackets
+     or braces, and any file the lexer marks uncertain.
+   - Accepts edits strictly inside multi-line `{ ... }` bodies (lines strictly between the opening `{` line and closing `}`
+     line) of outermost named top-level functions and class/mixin/extension/enum methods (including getters, setters,
+     operators, and non-`const` constructors).
+   - Keeps everything else in the **skeleton** (which must be token-identical, with exact byte-level comparison of raw string
+     literals including `$ident` interpolations and `\u`/`\x` escapes): directives, annotations, `const` / `static const` /
+     `final` / `var` / `late` declarations and fields, `typedef`, type headers, function/method signatures and default
+     parameter values, constructor initializer lists, expression-bodied (`=>`) members, one-line `{ ... }` bodies, `@pragma`
+     annotated functions, and the opening `{` and closing `}` lines themselves.
+5. **Compile check** (`dart analyze --format=machine --no-fatal-warnings`): every changed library file
+   accepted by the body guard is verified byte-for-byte against the working tree and checked with the configured `dart`
+   executable. Dart compiles and type-checks an entire library before executing any importing test, so any `ERROR|`
+   diagnostic (syntax error, undefined identifier, type error — even in an unexecuted function body), disk/head mismatch, or
+   analyzer failure refuses narrowing.
+6. **Instrumented check**, per unit: when a unit's record lists a changed library file in `Deps` without a `line_cov` table
+   (for example, a test helper under `test/` omitted by Flutter LCOV, or a conditional/deferred static import not loaded on
+   the VM), or when `line_cov` has zero instrumentable lines inside a changed function's base span `[From, To]`, the unit is
+   kept.
+7. **Line shift**, per unit: if any hunk of the Myers line diff of a changed library file (comment and blank-line hunks
+   included) changes line count — or the diff is approximate (edit distance over 1,000) — every unit that executed any line
+   at or below the first moved base line (`line >= first`) in that file is kept.
+
+### 14.3 Records
+
+Collector ID `dart-vm-cov-1`; unit = the repo-relative test file path. Records use the shared `line_cov` field
+(`"<executed ranges>|<unexecuted instrumentable ranges>"`) and require no new schema fields:
+
+- `deps`: every tracked repository file mapped from coverage (`file://`, `package:<name>/...` via
+  `.dart_tool/package_config.json`, or LCOV `SF:`) plus the unit's own test file and any statically imported repo `.dart`
+  files omitted by coverage (added without a `line_cov` entry so changes to them stay fail-closed), keyed by git blob OID;
+- `line_cov`: per covered tracked `.dart` file, the executed and unexecuted-but-instrumentable line ranges from VM coverage.
+
+Store, import, export and `bgraph dynamic status --eco dart` use `<state dir>/dynamic/dart.jsonl`.
+
+### 14.4 Collector
+
+`bgraph record --eco dart [--units GLOB] [--jobs N] [--timeout D] [--resume] [--dart EXE] [--flutter EXE]` runs each
+narrowable test file in its own isolated process tree (`Setpgid` + negative-PID kill on Unix, `taskkill /T /F` on Windows,
+`WaitDelay = 10s`) from its package directory:
+
+- **Dart packages**: `<dart> test --coverage=<tmp> --reporter json [runner_args...] <file>`, parsing VM coverage JSON
+  (`*.json`) and the JSONL test reporter.
+- **Flutter packages**: `<flutter> test --coverage --coverage-path=<tmp>/lcov.info --coverage-package=.* --reporter json [runner_args...] <file>`,
+  parsing LCOV and the JSONL test reporter.
+
+Because Dart VM coverage observes executed Dart source lines and does not intercept filesystem, process, native, isolate, or
+Flutter asset I/O, **every recorded dependency is audited statically** and the record is marked **incomplete** whenever any
+recorded `.dart` file in `deps`:
+
+- imports `dart:io`, `dart:cli`, or filesystem/process/golden wrapper packages (`package:file/`, `package:io/`,
+  `package:process/`, `package:test_process/`, `package:cli_util/`, `package:universal_io/`, `package:cross_file/`,
+  `package:flutter_goldens/`), uses an escaped import URI, or calls `Process.run` / `runSync` / `start` / `TestProcess.start`;
+- imports `dart:ffi` or `package:ffi/`;
+- imports `dart:isolate` or invokes `Isolate.spawnUri`, `loadUri`, `spawnHybridUri`, or `spawnHybridCode`;
+- imports `dart:mirrors`;
+- references Flutter asset or golden APIs (`rootBundle`, `AssetBundle`, `PlatformAssetBundle`, `NetworkAssetBundle`,
+  `DefaultAssetBundle`, `matchesGoldenFile`, `goldenFileComparator`, `LocalFileComparator`);
+- produces an uncertain lexical scan.
+
+A record is also **incomplete** on timeout, crash/runner error, non-VM test platform (`chrome`, `firefox`, `node`…), zero
+executed tests, missing JSON reporter completion, executed untracked repository file (outside `.dart_tool/`), or missing
+canary (unit's own test file not executed in VM JSON, or suite not matched in Flutter LCOV). A failing run gets `pass = false`
+and never narrows.
+
+### 14.5 Environment fingerprint
+
+Per package directory and runner, `sha256` of: the collector ID (`dart-vm-cov-1`), OS and architecture, `dart --version`
+(and `flutter --version --suppress-analytics` for Flutter packages, cached by executable path, modification time and size),
+`DART_VM_OPTIONS` when set, every installed package from `.dart_tool/package_config.json` (walking up to workspace roots),
+and the content keys of `dart_test.yaml`, `l10n.yaml`, `melos.yaml`, `pubspec_overrides.yaml`, `build.yaml` and
+`build.<name>.yaml` in the tree. Packages without `.dart_tool/package_config.json` on disk have no fingerprint and are not
+narrowed.
+
+### 14.6 Residual risks (accepted)
+
+- **Transitive external packages doing unobserved I/O**: the runtime-I/O audit inspects repository `.dart` files in `deps`,
+  not third-party packages under `.pub-cache`; a test calling an un-allowlisted external wrapper that reads arbitrary
+  repository files without importing `dart:io` in repository code is not detected automatically.
+- **Line shifts for unexecuted code**: the line-shift rule checks executed lines only (`StackTrace` of code that ran), not
+  source positions queried reflectively on uncalled code.
+- **Shared state across tests**: isolated per-file recording does not capture order-dependent state left behind when suites
+  share a process or external filesystem directory.
+- **Historical non-worktree selections**: `CompileCheck` verifies head files on disk match `headTree` byte-for-byte; when
+  evaluating a historical commit (`--head <commit>`) whose files differ from the working tree, `CompileCheck` refuses
+  narrowing fail-closed.

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/qxbao/bgraph/internal/dynamic"
+	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/dotnetdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
 	"github.com/qxbao/bgraph/internal/dynamic/jvmdyn"
@@ -646,6 +647,20 @@ func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File,
 				d.RecordIssue = why
 			} else {
 				d.RecordReady = true
+			}
+		}
+	case dartdyn.Eco:
+		exe, err := ix.dartExe(rf)
+		if err != nil {
+			d.ProbeError = err.Error()
+		} else {
+			d.Executable = exe
+			if probe, err := ix.dartProbes.GetDart(pctx, exe); err != nil {
+				d.ProbeError = err.Error()
+			} else {
+				d.ProbeOK = true
+				d.RecordReady = true
+				d.ProbeDetail = strings.TrimSpace(probe.Version)
 			}
 		}
 	}
