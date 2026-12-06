@@ -446,13 +446,28 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 			choose(u, strings.Join(reach.Chain(f), " ; "), exact)
 		}
 	}
+	unitFiles := map[string]bool{}
+	for _, u := range units {
+		for _, f := range u.Files {
+			unitFiles[f] = true
+		}
+	}
 	// Scope widening (module/package): every test unit in the scope.
-	for _, w := range s.sel.Widening {
+	orphanWidened := map[int]bool{}
+	for i, w := range s.sel.Widening {
 		if w.Tier != model.TierModule && w.Tier != model.TierPackage {
 			continue
 		}
 		if isUnresolvedReason(w.Reason) {
-			continue // already handled via a seed: only the dependents of the file containing the import are affected
+			// Unresolved imports are handled via seeds: only the dependents of the file containing the import are affected.
+			// Fail-closed guard: if a module/package-scoped Unresolved is attached to a config, manifest, lock, or
+			// untagged/virtual node (not a source/data/test file) with no dependents in the graph (and not itself a test
+			// unit), fall back to widening its scope so an unattached config/module error can never fail open.
+			role := g.Role(w.Path)
+			if role == model.RoleSource || role == model.RoleData || role == model.RoleTest || g.HasDependents(w.Path) || unitFiles[w.Path] {
+				continue
+			}
+			orphanWidened[i] = true
 		}
 		for _, u := range units {
 			if w.Eco != "" && u.Eco != w.Eco {
@@ -522,10 +537,10 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	s.sel.Scope = model.TierNone
 	if len(s.sel.Tests) > 0 {
 		s.sel.Scope = model.TierGraph
-		for _, w := range s.sel.Widening {
+		for i, w := range s.sel.Widening {
 			// Unresolved imports are handled via seeds (the file containing the import counts as changed, then walk backwards): the selection is still computed
 			// from the graph, so the scope is not raised; the widening is still listed in Widening for explanation.
-			if isUnresolvedReason(w.Reason) && w.Tier != model.TierFull {
+			if isUnresolvedReason(w.Reason) && w.Tier != model.TierFull && !orphanWidened[i] {
 				continue
 			}
 			s.sel.Scope = model.Max(s.sel.Scope, w.Tier)
