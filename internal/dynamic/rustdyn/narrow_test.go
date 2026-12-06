@@ -142,6 +142,17 @@ func TestReadsOwnSources(t *testing.T) {
 			}
 		})
 	}
+
+	// Cross-crate workspace .rs read from crates/b referencing ../a/src/lib.rs or crates/a/src/lib.rs.
+	for _, lit := range []string{"../a/src/lib.rs", "crates/a/src/lib.rs"} {
+		ws := memTree(map[string]string{
+			"crates/a/src/lib.rs":   "pub fn x() -> i32 { 1 }\n",
+			"crates/b/tests/api.rs": "pub fn check() { let _ = \"" + lit + "\"; }\n",
+		})
+		if why := ReadsOwnSources(ws, "crates/b", []string{"crates/b/tests/api.rs"}); why == "" {
+			t.Fatalf("expected ReadsOwnSources hit for cross-crate literal %q", lit)
+		}
+	}
 }
 
 func TestRecordOfFaultInjection(t *testing.T) {

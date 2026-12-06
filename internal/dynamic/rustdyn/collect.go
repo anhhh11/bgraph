@@ -53,6 +53,7 @@ type Target struct {
 	TargetRoot string   // target's root .rs file (abs, forward slashes; canary)
 	Dirs       []string // repo directories holding compiled .rs files (abs, forward slashes)
 	Outside    []string // path dependencies outside the repository
+	Incomplete []string // target-level incomplete reasons (e.g. missing .d dep-info for compiled repo artifacts)
 	bin        string
 	Elapsed    time.Duration
 }
@@ -189,7 +190,11 @@ func resolveDepPath(dep, depBase, manifestDir, root string) string {
 	return slash(filepath.Join(root, rel))
 }
 
-func buildTarget(ctx context.Context, opt RunOptions, targetDir string, tg *Target) {
+func isPathPackageID(id string) bool {
+	return strings.HasPrefix(id, "path+") || strings.Contains(id, "(path+")
+}
+
+func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile string, tg *Target) {
 	t0 := time.Now()
 	defer func() { tg.Elapsed = time.Since(t0) }()
 
@@ -211,7 +216,9 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir string, tg *Targ
 	pkgAbs := opt.abs(u.Dir)
 	cmd := exec.CommandContext(ctx, opt.Cargo, args...)
 	cmd.Dir = pkgAbs
-	cmd.Env = withCoverageRustflags(rustEnv(opt.Env))
+	// Redirect LLVM_PROFILE_FILE into a temporary scratch dir so instrumented build scripts and proc-macros run during
+	// `cargo test --no-run` never drop default_*.profraw files into the repository working tree.
+	cmd.Env = append(withCoverageRustflags(rustEnv(opt.Env)), "LLVM_PROFILE_FILE="+discardProfile)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	setProcessGroup(cmd)
@@ -278,7 +285,7 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir string, tg *Targ
 			matched = a
 		}
 		if a.ManifestPath != "" && !inRepo(a.ManifestPath) {
-			if strings.HasPrefix(a.PackageID, "path+") {
+			if isPathPackageID(a.PackageID) {
 				tg.Outside = append(tg.Outside, "builds path dependency outside the repository: "+slash(a.ManifestPath))
 			}
 			continue
@@ -298,12 +305,14 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir string, tg *Targ
 		if a.ManifestPath != "" {
 			manifestDir = slash(filepath.Dir(a.ManifestPath))
 		}
+		foundDep := false
 		for _, ap := range artPaths {
 			for _, cand := range depInfoCandidates(ap) {
 				b, err := os.ReadFile(cand)
 				if err != nil {
 					continue
 				}
+				foundDep = true
 				deps := ParseDepInfo(b)
 				base := inferDepBase(a.TargetSrc, deps)
 				for _, d := range deps {
@@ -314,6 +323,9 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir string, tg *Targ
 				}
 				break // one dep-info file per artifact output
 			}
+		}
+		if len(artPaths) > 0 && !foundDep && !slices.Contains(a.TargetKinds, "custom-build") {
+			tg.Incomplete = append(tg.Incomplete, fmt.Sprintf("missing dep-info (.d) for compiled artifact %s (%s)", a.TargetName, slash(a.ManifestPath)))
 		}
 	}
 	if matched == nil {
@@ -338,13 +350,15 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir string, tg *Targ
 	sort.Strings(tg.Files)
 	sort.Strings(tg.Dirs)
 	tg.Outside = dedupe(tg.Outside)
+	tg.Incomplete = dedupe(tg.Incomplete)
 
-	// List tests in the compiled binary.
+	// List tests in the compiled binary (with LLVM_PROFILE_FILE pointed to the temporary scratch dir so the instrumented
+	// binary's atexit profile dump never writes default_*.profraw into pkgAbs).
 	lctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	lcmd := exec.CommandContext(lctx, tg.bin, "--list", "--format=terse")
 	lcmd.Dir = pkgAbs
-	lcmd.Env = testProcessEnv(opt.Env, pkgAbs, u.Package, "")
+	lcmd.Env = testProcessEnv(opt.Env, pkgAbs, u.Package, discardProfile)
 	var lout, lerr bytes.Buffer
 	lcmd.Stdout, lcmd.Stderr = &lout, &lerr
 	setProcessGroup(lcmd)
@@ -405,12 +419,17 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]*Target, []Ou
 		opt.Timeout = 10 * time.Minute
 	}
 	targetDir := filepath.Join(dir, "target")
+	scratchDir := filepath.Join(dir, "scratch")
+	if err := os.MkdirAll(scratchDir, 0o755); err != nil {
+		return nil, nil, err
+	}
+	discardProfile := filepath.Join(scratchDir, "discard-%p-%m.profraw")
 	targets := make([]*Target, len(units))
 	for i, u := range units {
 		targets[i] = &Target{Unit: u}
 	}
 	// Cargo locks targetDir internally; sharing targetDir across targets avoids rebuilding workspace & crates.io dependencies.
-	parallel(ctx, jobs, len(units), func(i int) { buildTarget(ctx, opt, targetDir, targets[i]) })
+	parallel(ctx, jobs, len(units), func(i int) { buildTarget(ctx, opt, targetDir, discardProfile, targets[i]) })
 	if err := ctx.Err(); err != nil {
 		return targets, nil, err
 	}
@@ -509,7 +528,8 @@ func runTest(ctx context.Context, opt RunOptions, profDir string, tg *Target, na
 	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()
 	o.Tail = tb.String()
-	v := ParseTestOutput(fullOut.String(), name)
+	// Include o.Tail so tests printing >256 KiB (e.g. under --nocapture) do not lose libtest's trailing verdict line.
+	v := ParseTestOutput(fullOut.String()+"\n"+o.Tail, name)
 	o.Ran, o.Ignored, o.NoTests = v.Ran, v.Ignored, v.NoTests
 	if rctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 		o.TimedOut = true

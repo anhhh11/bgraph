@@ -74,6 +74,14 @@ pub mod math {
 	if why != "" || !shift || first != 1 || len(spans) != 0 {
 		t.Fatalf("header plain comment shift: spans=%+v shift=%v first=%d why=%q", spans, shift, first, why)
 	}
+
+	// 5. Braced const generic in return type + const item with braces: body edit accepted while signature stays in skeleton.
+	constBase := "pub const X: Buf<{ 4 }> = Buf { n: 4 };\npub fn make_buf() -> Buf<{ 4 }> {\n    Buf::new()\n}\n"
+	constHead := strings.Replace(constBase, "Buf::new()", "Buf::default()", 1)
+	spans, shift, _, why = BodyGuard("src/lib.rs", []byte(constBase), []byte(constHead))
+	if why != "" || shift || len(spans) != 1 || spans[0].What != "make_buf" || spans[0].From != 2 || spans[0].To != 4 {
+		t.Fatalf("const generic return type body edit: spans=%+v shift=%v why=%q", spans, shift, why)
+	}
 }
 
 func TestBodyGuardLexerEdgeCases(t *testing.T) {
@@ -130,6 +138,13 @@ func TestBodyGuardRefusals(t *testing.T) {
 		{"nested cfg in body", "pub fn f() -> i32 { #[cfg(unix)] { 1 } }", "pub fn f() -> i32 { #[cfg(unix)] { 2 } }"},
 		{"nested include_str in body", "pub fn f() -> &'static str { include_str!(\"a.txt\") }", "pub fn f() -> &'static str { include_str!(\"b.txt\") }"},
 		{"nested macro_rules in body", "pub fn f() -> i32 { macro_rules! k { () => { 1 }; } k!() }", "pub fn f() -> i32 { macro_rules! k { () => { 2 }; } k!() }"},
+		{"nested global_asm in body", "pub fn f() { core::arch::global_asm!(\"nop\"); }", "pub fn f() { core::arch::global_asm!(\"ret\"); }"},
+		{"nested naked_asm in body", "pub fn f() { core::arch::naked_asm!(\"ret\"); }", "pub fn f() { core::arch::naked_asm!(\"nop\"); }"},
+		{"braced const generic return type edit", "pub fn make_buf() -> Buf<{ 4 }> {\n    Buf::new()\n}", "pub fn make_buf() -> Buf<{ 8 }> {\n    Buf::new()\n}"},
+		{"const generic expr with lt in return type", "pub fn make_buf() -> Buf<{ 1 < 2 }> {\n    Buf::new()\n}", "pub fn make_buf() -> Buf<{ 2 < 1 }> {\n    Buf::new()\n}"},
+		{"fn pointer arrow inside generics", "pub fn call<F: Fn() -> i32>(f: F) -> i32 {\n    f()\n}", "pub fn call<F: Fn() -> i32>(f: F) -> i32 {\n    f() + 1\n}"},
+		{"nested impl trait return type", "pub fn make() -> Result<impl Copy, ()> {\n    Ok(1)\n}", "pub fn make() -> Result<impl Copy, ()> {\n    Ok(2)\n}"},
+		{"const item with struct brace edit", "pub const X: Buf<{ 4 }> = Buf { a: 1 };\npub fn f() -> i32 { 1 }", "pub const X: Buf<{ 4 }> = Buf { a: 2 };\npub fn f() -> i32 { 1 }"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -142,14 +157,22 @@ func TestBodyGuardRefusals(t *testing.T) {
 
 func TestSpawnCalls(t *testing.T) {
 	src := `use std::process::Command;
+use std::process::Command as Cmd;
 // Command::new("ignored in comment")
 pub fn safe() -> i32 { 1 }
 pub fn run_git() {
     let _ = Command::new("git").status();
 }
+pub fn run_alias() {
+    let _ = Cmd::new("sh").status();
+}
 pub fn run_bin() {
     let p = env!("CARGO_BIN_EXE_mycli");
     let _ = p;
+}
+pub fn run_assert_cmd() {
+    let _ = cargo_bin!("mycli");
+    let _ = assert_cmd::cargo::cargo_bin("mycli");
 }
 pub fn run_libc() {
     unsafe { libc::execvp(std::ptr::null(), std::ptr::null()); }
@@ -159,17 +182,26 @@ pub fn run_libc() {
 	if !ok {
 		t.Fatal("SpawnCalls failed to lex")
 	}
-	if got[2] != "" {
+	if got[3] != "" {
 		t.Errorf("comment falsely flagged: %v", got)
 	}
-	if got[5] != "Command::new" {
-		t.Errorf("line 5: got %q, want Command::new", got[5])
+	if got[6] != "Command::new" {
+		t.Errorf("line 6: got %q, want Command::new", got[6])
 	}
-	if got[8] != "CARGO_BIN_EXE_" {
-		t.Errorf("line 8: got %q, want CARGO_BIN_EXE_", got[8])
+	if got[9] != "Cmd::new" {
+		t.Errorf("line 9: got %q, want Cmd::new", got[9])
 	}
-	if got[12] != "libc::execvp" {
-		t.Errorf("line 12: got %q, want libc::execvp", got[12])
+	if got[12] != "CARGO_BIN_EXE_" {
+		t.Errorf("line 12: got %q, want CARGO_BIN_EXE_", got[12])
+	}
+	if got[16] != "cargo_bin!" {
+		t.Errorf("line 16: got %q, want cargo_bin!", got[16])
+	}
+	if got[17] != "::cargo_bin" {
+		t.Errorf("line 17: got %q, want ::cargo_bin", got[17])
+	}
+	if got[20] != "libc::execvp" {
+		t.Errorf("line 20: got %q, want libc::execvp", got[20])
 	}
 	if _, ok := SpawnCalls([]byte("pub fn bad() { \"unclosed }")); ok {
 		t.Error("unlexable source must return ok=false")

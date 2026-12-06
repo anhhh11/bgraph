@@ -546,20 +546,35 @@ func hasUnsafeInnerAttr(toks []rsTok, match []int, lo, hi int) bool {
 	return false
 }
 
-// skipAngle skips a balanced `< ... >` generic parameter list starting at toks[i] == '<', returning the index after `>` and
-// whether it contains any type or const generic parameter (as opposed to lifetime-only `<'a, 'b: 'a>`).
-func skipGenerics(toks []rsTok, i, hi int) (next int, hasTypeOrConst bool, ok bool) {
+// skipGenerics skips a balanced `< ... >` generic argument/parameter list starting at toks[i] == '<', returning the index
+// after `>` and whether it contains any type or const generic parameter (as opposed to lifetime-only `<'a, 'b: 'a>`).
+// Balanced (), [] and {} groups inside `<...>` (e.g. const generic expressions `<{ 1 < 2 }>`, `<[u8; 4]>`) are jumped via
+// match, `->` and `=>` are not mistaken for closing `>`, and a top-level `;` aborts cleanly with ok=false.
+func skipGenerics(toks []rsTok, match []int, i, hi int) (next int, hasTypeOrConst bool, ok bool) {
 	if i >= hi || !isPunct(toks[i], "<") {
 		return i, false, false
 	}
 	depth := 0
 	for j := i; j < hi; j++ {
 		t := toks[j]
+		if depth > 0 && (isPunct(t, "(") || isPunct(t, "[") || isPunct(t, "{")) {
+			hasTypeOrConst = true
+			j = match[j]
+			continue
+		}
+		if depth > 0 && isPunct(t, ";") {
+			return i, true, false
+		}
 		if isPunct(t, "<") {
 			depth++
 			continue
 		}
 		if isPunct(t, ">") {
+			// Do not close generics on `->` (function pointer / Fn trait return type) or `=>`.
+			if j > i && (isPunct(toks[j-1], "-") || isPunct(toks[j-1], "=")) {
+				hasTypeOrConst = true
+				continue
+			}
 			depth--
 			if depth == 0 {
 				return j + 1, hasTypeOrConst, true
@@ -585,7 +600,7 @@ func safeBody(toks []rsTok) bool {
 			switch t.text {
 			case "const", "static", "impl", "trait", "mod", "extern", "macro_rules":
 				return false
-			case "include", "include_str", "include_bytes", "env", "option_env", "compile_error":
+			case "include", "include_str", "include_bytes", "env", "option_env", "compile_error", "global_asm", "naked_asm":
 				if i+1 < len(toks) && isPunct(toks[i+1], "!") {
 					return false
 				}
@@ -599,8 +614,11 @@ func safeBody(toks []rsTok) bool {
 }
 
 // skipItem advances past one item starting at i (after attributes and visibility) to the token immediately following its
-// terminating `;` or top-level `{ ... }`.
+// terminating `;` or top-level `{ ... }`. Items that always terminate with `;` (`const`, `static`, `type`, `use`) jump over
+// balanced `{...}` expressions/groups (such as `const X: Buf<{ 4 }> = Buf { a: 1 };` or `use std::{fs, io};`) until `;`.
 func skipItem(toks []rsTok, match []int, i, hi int) int {
+	semiOnly := i < hi && toks[i].kind == tkIdent &&
+		(toks[i].text == "const" || toks[i].text == "static" || toks[i].text == "type" || toks[i].text == "use")
 	for i < hi {
 		t := toks[i]
 		if isPunct(t, ";") {
@@ -608,11 +626,21 @@ func skipItem(toks []rsTok, match []int, i, hi int) int {
 		}
 		if isPunct(t, "{") {
 			end := match[i]
+			if semiOnly {
+				i = end + 1
+				continue
+			}
 			return end + 1
 		}
 		if isPunct(t, "(") || isPunct(t, "[") {
 			i = match[i] + 1
 			continue
+		}
+		if !semiOnly && isPunct(t, "<") {
+			if next, _, ok := skipGenerics(toks, match, i, hi); ok {
+				i = next
+				continue
+			}
 		}
 		i++
 	}
@@ -695,7 +723,7 @@ func (p *parsedRs) walkItems(toks []rsTok, match []int, lo, hi int, prefix strin
 			implGeneric := false
 			if j < hi && isPunct(toks[j], "<") {
 				var ok bool
-				j, implGeneric, ok = skipGenerics(toks, j, hi)
+				j, implGeneric, ok = skipGenerics(toks, match, j, hi)
 				if !ok {
 					implGeneric = true
 				}
@@ -719,13 +747,15 @@ func (p *parsedRs) walkItems(toks []rsTok, match []int, lo, hi int, prefix strin
 					hasWhere = true
 				}
 				if isPunct(toks[k], "<") {
-					nk, tg, ok := skipGenerics(toks, k, hi)
-					if !ok || tg {
+					nk, tg, ok := skipGenerics(toks, match, k, hi)
+					if !ok {
+						brace = -1
+						break
+					}
+					if tg {
 						implGeneric = true
 					}
-					if ok {
-						k = nk - 1
-					}
+					k = nk - 1
 				}
 			}
 			if brace < 0 {
@@ -776,7 +806,7 @@ func (p *parsedRs) walkItems(toks []rsTok, match []int, lo, hi int, prefix strin
 			fnGeneric := false
 			if k < hi && isPunct(toks[k], "<") {
 				var ok bool
-				k, fnGeneric, ok = skipGenerics(toks, k, hi)
+				k, fnGeneric, ok = skipGenerics(toks, match, k, hi)
 				if !ok {
 					fnGeneric = true
 				}
@@ -810,12 +840,17 @@ func (p *parsedRs) walkItems(toks []rsTok, match []int, lo, hi int, prefix strin
 					m = match[m]
 					continue
 				}
+				if isPunct(toks[m], "<") {
+					nm, _, ok := skipGenerics(toks, match, m, hi)
+					if !ok {
+						brace = -1
+						break
+					}
+					m = nm - 1
+					continue
+				}
 				if isIdent(toks[m], "where") {
 					hasWhere = true
-				}
-				// `-> impl Trait` exposes an opaque type inferred from the body: changing the body can change callers' types.
-				if isIdent(toks[m], "impl") {
-					fnGeneric = true
 				}
 			}
 			if brace < 0 {
@@ -823,6 +858,14 @@ func (p *parsedRs) walkItems(toks []rsTok, match []int, lo, hi int, prefix strin
 				p.emit(toks, itemStart, next)
 				i = next
 				continue
+			}
+			// `-> impl Trait` (including nested forms like `Result<impl Display, E>` or `(impl Copy, i32)`) exposes an opaque
+			// return type inferred from the body: changing the body can change callers' types.
+			for m := k; m < brace; m++ {
+				if isIdent(toks[m], "impl") {
+					fnGeneric = true
+					break
+				}
 			}
 			end := match[brace]
 			bodySlice := toks[brace+1 : end]
@@ -931,13 +974,20 @@ func BodyGuard(name string, base, head []byte) (spans []Span, shift bool, first 
 	return spans, false, 0, ""
 }
 
-// SpawnCalls scans Rust source for process-spawning API calls (Command::new, Command::cargo_bin, CARGO_BIN_EXE_, duct::cmd,
-// libc::exec*/fork/posix_spawn/system) and returns a map of 1-based line → description. Because libstd is precompiled without
-// LLVM coverage counters, RecordOf uses this against each test's executed lines to mark subprocess-spawning tests incomplete.
+// SpawnCalls scans Rust source for process-spawning API calls (Command::new, aliased `Command as Alias`::new,
+// Command::cargo_bin, assert_cmd `cargo_bin!` / `::cargo_bin`, CARGO_BIN_EXE_, duct::cmd, libc::exec*/fork/posix_spawn/system)
+// and returns a map of 1-based line → description. Because libstd is precompiled without LLVM coverage counters, RecordOf uses
+// this against each test's executed lines to mark subprocess-spawning tests incomplete.
 func SpawnCalls(src []byte) (map[int]string, bool) {
 	toks, _, reason := lexRust(src)
 	if reason != "" {
 		return nil, false
+	}
+	cmdAliases := map[string]bool{"Command": true}
+	for i := 0; i+2 < len(toks); i++ {
+		if isIdent(toks[i], "Command") && isIdent(toks[i+1], "as") && toks[i+2].kind == tkIdent {
+			cmdAliases[toks[i+2].text] = true
+		}
 	}
 	out := map[int]string{}
 	add := func(line int, what string) {
@@ -954,12 +1004,20 @@ func SpawnCalls(src []byte) (map[int]string, bool) {
 		if t.kind != tkIdent {
 			continue
 		}
-		// `Command::new`, `Command::cargo_bin`
-		if t.text == "Command" && i+3 < len(toks) && isPunct(toks[i+1], ":") && isPunct(toks[i+2], ":") && toks[i+3].kind == tkIdent {
+		// `Command::new`, `Command::cargo_bin` (including aliases via `use ...::Command as Cmd;`)
+		if cmdAliases[t.text] && i+3 < len(toks) && isPunct(toks[i+1], ":") && isPunct(toks[i+2], ":") && toks[i+3].kind == tkIdent {
 			method := toks[i+3].text
 			if method == "new" || method == "cargo_bin" {
-				add(t.line, "Command::"+method)
-				add(toks[i+3].line, "Command::"+method)
+				add(t.line, t.text+"::"+method)
+				add(toks[i+3].line, t.text+"::"+method)
+			}
+		}
+		// `assert_cmd` 2.x `cargo_bin!("...")` or `::cargo_bin("...")` without `Command::`
+		if t.text == "cargo_bin" {
+			if i+1 < len(toks) && isPunct(toks[i+1], "!") {
+				add(t.line, "cargo_bin!")
+			} else if i >= 2 && isPunct(toks[i-1], ":") && isPunct(toks[i-2], ":") {
+				add(t.line, "::cargo_bin")
 			}
 		}
 		// `duct::cmd`

@@ -350,8 +350,8 @@ func ReadsOwnSources(t tree.Tree, pkgDir string, files []string) string {
 			case strings.HasSuffix(s, ".rs") && s != "" && !strings.HasPrefix(s, "/"):
 				cand := path.Join(pkgDir, s)
 				candRel := path.Join(path.Dir(f), s)
-				if (t.Has(cand) && eco.Within(cand, pkgDir)) || (t.Has(candRel) && eco.Within(candRel, pkgDir)) {
-					return fmt.Sprintf("%s:%d: string literal %q names a Rust file of the package", f, tk.line, v)
+				if t.Has(cand) || t.Has(candRel) || t.Has(s) {
+					return fmt.Sprintf("%s:%d: string literal %q names a Rust file of the repository", f, tk.line, v)
 				}
 			}
 		}

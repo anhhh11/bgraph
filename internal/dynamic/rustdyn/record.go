@@ -187,6 +187,7 @@ func RecordOf(o Outcome, t tree.Tree, root, env, commit string, now time.Time, d
 	compiled := map[string]bool{}
 	if tg := o.Target; tg != nil {
 		why = append(why, tg.Outside...)
+		why = append(why, tg.Incomplete...)
 		for _, a := range tg.Files {
 			rel := m.rel(a)
 			f, ok := m.tracked(rel)
@@ -310,6 +311,7 @@ func ListRecordOf(tg *Target, t tree.Tree, root, env, commit string, now time.Ti
 		why = append(why, "no test function listed")
 	}
 	why = append(why, tg.Outside...)
+	why = append(why, tg.Incomplete...)
 
 	m := newMapper(root, t)
 	for _, a := range tg.Files {

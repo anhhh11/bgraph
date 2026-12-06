@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -138,6 +139,11 @@ func runFakeTool(role string, args []string) int {
 			}
 		}
 		if slices.Contains(args, "--list") {
+			// Verify --list receives a temporary LLVM_PROFILE_FILE so instrumented binaries never drop default_*.profraw in pkgAbs.
+			if lp := os.Getenv("LLVM_PROFILE_FILE"); lp == "" {
+				fmt.Fprintln(os.Stderr, "missing LLVM_PROFILE_FILE on --list")
+				return 1
+			}
 			tg := spec.Targets[targetKey]
 			if tg.ListFail {
 				fmt.Fprintln(os.Stderr, "list failed")
@@ -169,10 +175,14 @@ func runFakeTool(role string, args []string) int {
 }
 
 func runFakeCargoTest(spec fakeRustSpec, args []string) int {
-	// Verify `-C instrument-coverage` was injected into CARGO_ENCODED_RUSTFLAGS.
+	// Verify `-C instrument-coverage` was injected into CARGO_ENCODED_RUSTFLAGS and LLVM_PROFILE_FILE is redirected out of repo.
 	enc := os.Getenv("CARGO_ENCODED_RUSTFLAGS")
 	if !strings.Contains(enc, "instrument-coverage") {
 		fmt.Fprintln(os.Stderr, "missing -C instrument-coverage in CARGO_ENCODED_RUSTFLAGS")
+		return 1
+	}
+	if os.Getenv("LLVM_PROFILE_FILE") == "" {
+		fmt.Fprintln(os.Stderr, "missing LLVM_PROFILE_FILE during cargo test --no-run")
 		return 1
 	}
 	var targetDir, pkg, kind, name string
@@ -561,5 +571,152 @@ func TestCollectTimeoutsAndToolErrors(t *testing.T) {
 	}, []Unit{{ID: ".::lib", Dir: ".", Package: "demo", Kind: rust.KindLib}})
 	if err != nil || len(outs3) != 0 || len(tgs3) != 1 || !strings.Contains(tgs3[0].Err, "custom test harness") {
 		t.Fatalf("expected custom harness error, got err=%v tgs=%+v outs=%+v", err, tgs3, outs3)
+	}
+}
+
+func TestCollectMissingDepInfoLegacyPathIDAndLargeOutput(t *testing.T) {
+	root := t.TempDir()
+	toml := filepath.Join(root, "Cargo.toml")
+	lib := filepath.Join(root, "src", "lib.rs")
+	_ = os.MkdirAll(filepath.Dir(lib), 0o755)
+	_ = os.WriteFile(toml, []byte("[package]\nname = \"demo\"\n"), 0o644)
+	_ = os.WriteFile(lib, []byte("pub fn f() -> i32 {\n    1\n}\n"), 0o644)
+
+	covOK, _ := json.Marshal(map[string]any{
+		"type": "llvm.coverage.json.export",
+		"data": []any{map[string]any{"files": []any{
+			map[string]any{"filename": lib, "segments": [][]any{{1, 1, 1, true, true, false}, {3, 2, 0, false, false, false}}},
+		}}},
+	})
+	tr := memTree(map[string]string{
+		"Cargo.toml": "[package]\nname = \"demo\"\n",
+		"src/lib.rs": "pub fn f() -> i32 {\n    1\n}\n",
+	})
+
+	// 1. Missing .d dep-info for an in-repo non-custom-build artifact + pre-1.77 external path package_id must mark records incomplete.
+	specMissing := fakeRustSpec{
+		Targets: map[string]fakeTargetSpec{
+			"demo::lib": {
+				Artifacts: []fakeArtifact{
+					{PackageID: "ext 0.1.0 (path+file:///outside/ext)", ManifestPath: "/outside/ext/Cargo.toml", TargetKind: []string{"lib"}, TargetName: "ext", TargetSrc: "/outside/ext/src/lib.rs"},
+					{PackageID: "demo 0.1.0 (path+file://" + root + ")", ManifestPath: toml, TargetKind: []string{"lib"}, TargetName: "demo", TargetSrc: lib, ProfileTest: true, RelFilenames: []string{"demo-999"}, HasExe: true},
+				},
+				ListOutput: "t_one: test\n",
+			},
+		},
+		Tests: map[string]fakeTestSpec{
+			"t_one": {Output: "running 1 test\ntest t_one ... ok\n", WriteProfraw: true, CovJSON: string(covOK)},
+		},
+	}
+	cargo1, specFile1 := setupFakeToolchain(t, specMissing, true)
+	extra1 := []string{"BGRAPH_FAKE_RUST_SPEC=" + specFile1}
+	probe1, err := RunProbe(context.Background(), cargo1, root, extra1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgs1, outs1, err := Collect(context.Background(), RunOptions{
+		Cargo: cargo1, Probe: probe1, Root: root, TmpDir: t.TempDir(), Timeout: 10 * time.Second, Jobs: 1, Env: extra1,
+	}, []Unit{{ID: ".::lib", Dir: ".", Package: "demo", Kind: rust.KindLib}})
+	if err != nil || len(outs1) != 1 || len(tgs1) != 1 {
+		t.Fatalf("collect: err=%v tgs=%+v outs=%+v", err, tgs1, outs1)
+	}
+	r1 := RecordOf(outs1[0], tr, root, "env", "head", time.Now(), nil)
+	if r1.Complete || !strings.Contains(r1.Incomplete, "missing dep-info (.d)") || !strings.Contains(r1.Incomplete, "outside the repository") {
+		t.Fatalf("expected missing dep-info and legacy path+ outside incomplete reasons, got %+v", r1)
+	}
+	l1 := ListRecordOf(tgs1[0], tr, root, "env", "head", time.Now(), nil)
+	if l1.Complete || !strings.Contains(l1.Incomplete, "missing dep-info (.d)") || !strings.Contains(l1.Incomplete, "outside the repository") {
+		t.Fatalf("list record must also reflect missing dep-info and outside dep, got %+v", l1)
+	}
+
+	// 2. Test emitting >256 KiB before libtest's trailing verdict line keeps its verdict via o.Tail.
+	noisyOut := strings.Repeat("log line padding 0123456789abcdef\n", 9000) + "running 1 test\ntest t_noisy ... ok\n"
+	specNoisy := fakeRustSpec{
+		Targets: map[string]fakeTargetSpec{
+			"demo::lib": {
+				DepFiles: map[string]string{"demo-1.d": "demo-1.d: src/lib.rs\n"},
+				Artifacts: []fakeArtifact{
+					{PackageID: "path+file://" + root, ManifestPath: toml, TargetKind: []string{"lib"}, TargetName: "demo", TargetSrc: lib, ProfileTest: true, RelFilenames: []string{"demo-1"}, HasExe: true},
+				},
+				ListOutput: "t_noisy: test\n",
+			},
+		},
+		Tests: map[string]fakeTestSpec{
+			"t_noisy": {Output: noisyOut, WriteProfraw: true, CovJSON: string(covOK)},
+		},
+	}
+	cargo2, specFile2 := setupFakeToolchain(t, specNoisy, true)
+	extra2 := []string{"BGRAPH_FAKE_RUST_SPEC=" + specFile2}
+	probe2, _ := RunProbe(context.Background(), cargo2, root, extra2)
+	_, outs2, err := Collect(context.Background(), RunOptions{
+		Cargo: cargo2, Probe: probe2, Root: root, TmpDir: t.TempDir(), Timeout: 10 * time.Second, Jobs: 1, Env: extra2,
+	}, []Unit{{ID: ".::lib", Dir: ".", Package: "demo", Kind: rust.KindLib}})
+	if err != nil || len(outs2) != 1 || !outs2[0].Ran {
+		t.Fatalf("expected Ran=true after >256 KiB stdout, got err=%v outs=%+v", err, outs2)
+	}
+	r2 := RecordOf(outs2[0], tr, root, "env", "head", time.Now(), nil)
+	if !r2.Complete || !r2.Pass {
+		t.Fatalf("noisy test must produce complete passing record, got %+v", r2)
+	}
+}
+
+// TestRealRustcInstrumentCoverageNoRepoPollution compiles a real `-C instrument-coverage` Rust test binary (skipped when rustc
+// is absent) and verifies that running `--list --format=terse` with testProcessEnv(..., discardProfile) writes zero .profraw
+// files into the repository working directory.
+func TestRealRustcInstrumentCoverageNoRepoPollution(t *testing.T) {
+	rustc, err := exec.LookPath("rustc")
+	if err != nil {
+		t.Skip("no rustc on PATH")
+	}
+	repoDir := t.TempDir()
+	tmpDir := t.TempDir()
+	scratchDir := filepath.Join(tmpDir, "scratch")
+	if err := os.MkdirAll(scratchDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(repoDir, "lib.rs")
+	if err := os.WriteFile(src, []byte("pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[test] fn t_add() { assert_eq!(add(1, 2), 3); }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(tmpDir, "real-testbin"+exeSuffix())
+	build := exec.Command(rustc, "--test", "-C", "instrument-coverage", src, "-o", bin)
+	build.Dir = repoDir
+	build.Env = append(rustEnv(nil), "LLVM_PROFILE_FILE="+filepath.Join(scratchDir, "build-%p-%m.profraw"))
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("rustc --test -C instrument-coverage: %v\n%s", err, out)
+	}
+	discard := filepath.Join(scratchDir, "discard-%p-%m.profraw")
+	list := exec.Command(bin, "--list", "--format=terse")
+	list.Dir = repoDir
+	list.Env = testProcessEnv(nil, repoDir, "demo", discard)
+	out, err := list.CombinedOutput()
+	if err != nil {
+		t.Fatalf("--list failed: %v\n%s", err, out)
+	}
+	names, err := ParseTestList(string(out))
+	if err != nil || !slices.Equal(names, []string{"t_add"}) {
+		t.Fatalf("ParseTestList = %v, %v", names, err)
+	}
+	ents, err := os.ReadDir(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if strings.HasSuffix(e.Name(), ".profraw") {
+			t.Fatalf("repo working directory polluted with %s", e.Name())
+		}
+	}
+	scratchEnts, err := os.ReadDir(scratchDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundScratch := false
+	for _, e := range scratchEnts {
+		if strings.HasPrefix(e.Name(), "discard-") && strings.HasSuffix(e.Name(), ".profraw") {
+			foundScratch = true
+		}
+	}
+	if !foundScratch {
+		t.Fatalf("expected discard-*.profraw in scratch dir, found %v", scratchEnts)
 	}
 }

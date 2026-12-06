@@ -467,7 +467,8 @@ func reasonKey(why string) string {
 		"compiles untracked repository file ", "a covered file is not among the compiled files: ", "go tool covdata textfmt: ",
 		"builds module ", "builds with a go.work outside the repository: ", "go list: ", "go test -c: ", "-test.list: ",
 		"malformed coverage profile line ", "executed process-spawning call ", "llvm-profdata merge: ", "llvm-cov export: ",
-		"cargo test --no-run: ", "--list: ", "builds path dependency outside the repository: ", "cannot inspect executed file "} {
+		"cargo test --no-run: ", "--list: ", "builds path dependency outside the repository: ", "cannot inspect executed file ",
+		"missing dep-info (.d) for compiled artifact "} {
 		if strings.HasPrefix(why, pre) {
 			return strings.TrimSpace(pre)
 		}
