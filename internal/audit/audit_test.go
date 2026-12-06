@@ -204,3 +204,68 @@ func TestGoJSONEdgeCases(t *testing.T) {
 		t.Errorf("passing: %+v, %v", r, err)
 	}
 }
+
+func TestTRX(t *testing.T) {
+	r := parseFile(t, "vstest.trx", "auto")
+	if r.Format != FormatTRX || r.Total != 6 || len(r.Failures) != 3 {
+		t.Fatalf("got format=%s total=%d failures=%+v", r.Format, r.Total, r.Failures)
+	}
+	f0 := r.Failures[0]
+	if f0.Classname != "App.Auth.Tests.TokenTests+Nested" || f0.Case != "RejectsExpiredToken" ||
+		f0.Test != "App.Auth.Tests.TokenTests+Nested.RejectsExpiredToken" || f0.Message != "Assert.False() Failure" ||
+		f0.Storage != `C:\repo\tests\App.Auth.Tests\bin\Debug\net8.0\App.Auth.Tests.dll` {
+		t.Errorf("f0: %+v", f0)
+	}
+	f1 := r.Failures[1]
+	if f1.Classname != "App.Auth.Tests.SerializerTests`1" || f1.Case != "HandlesGeneric (row 2)" ||
+		f1.Message != "Expected 42, got 0" || f1.Storage != `C:\repo\artifacts\bin\App.Auth.Tests\debug\App.Auth.Tests.dll` {
+		t.Errorf("f1: %+v", f1)
+	}
+	f2 := r.Failures[2]
+	if f2.Classname != "App.Legacy.Tests.OldSuite" || f2.Case != "LegacyCheck" || f2.Message != "Test exceeded 5000ms" {
+		t.Errorf("f2: %+v", f2)
+	}
+
+	// Aborted host without a failed UnitTestResult is still reported as a failure, never silently clean.
+	aborted := `<?xml version="1.0"?><TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">` +
+		`<TestDefinitions><UnitTest id="1" storage="/repo/tests/A.Tests/bin/A.Tests.dll"><TestMethod className="A.Tests.T" name="X"/></UnitTest></TestDefinitions>` +
+		`<Results><UnitTestResult testId="1" outcome="Passed"/></Results>` +
+		`<ResultSummary outcome="Aborted"><Counters aborted="1"/><RunInfos><RunInfo outcome="Error"><Text>The active test run was aborted. Reason: Test host process crashed</Text></RunInfo></RunInfos></ResultSummary>` +
+		`</TestRun>`
+	ra, err := ParseBytes([]byte(aborted), "auto")
+	if err != nil || ra.Format != FormatTRX || len(ra.Failures) != 1 || ra.Failures[0].Test != "(test run aborted)" ||
+		ra.Failures[0].Storage != "/repo/tests/A.Tests/bin/A.Tests.dll" {
+		t.Fatalf("aborted: %+v, %v", ra, err)
+	}
+
+	// Non-test XML (e.g. Cobertura coverage) must be rejected rather than parsed as 0 failures.
+	for _, mode := range []string{"auto", "junit", "trx"} {
+		if _, err := ParseBytes([]byte(`<?xml version="1.0"?><coverage line-rate="0.5"/>`), mode); err == nil {
+			t.Errorf("mode %s accepted <coverage/> XML", mode)
+		}
+	}
+}
+
+func TestJUnitPHPClassAndSuiteFailure(t *testing.T) {
+	xml := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="Tests\Feature\UserTest" file="/repo/tests/Feature/UserTest.php">
+    <testcase name="testLogin" class="Tests\Feature\UserTest" classname="Tests.Feature.UserTest" file="/repo/tests/Feature/UserTest.php">
+      <failure message="401 unauthorized"/>
+    </testcase>
+  </testsuite>
+  <testsuite name="com.example.BrokenBeforeAllTest">
+    <error message="static init boom"/>
+  </testsuite>
+</testsuites>`
+	r, err := ParseBytes([]byte(xml), "auto")
+	if err != nil || len(r.Failures) != 2 {
+		t.Fatalf("got %+v, %v", r, err)
+	}
+	if r.Failures[0].Classname != `Tests\Feature\UserTest` || r.Failures[0].Case != "testLogin" {
+		t.Errorf("php case: %+v", r.Failures[0])
+	}
+	if r.Failures[1].Classname != "com.example.BrokenBeforeAllTest" || r.Failures[1].Message != "static init boom" {
+		t.Errorf("suite error: %+v", r.Failures[1])
+	}
+}

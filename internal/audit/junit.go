@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"strings"
 )
 
 type xmlProblem struct {
@@ -15,6 +16,7 @@ type xmlProblem struct {
 type xmlCase struct {
 	Name      string       `xml:"name,attr"`
 	Classname string       `xml:"classname,attr"`
+	Class     string       `xml:"class,attr"`
 	File      string       `xml:"file,attr"`
 	Failures  []xmlProblem `xml:"failure"`
 	Errors    []xmlProblem `xml:"error"`
@@ -22,10 +24,13 @@ type xmlCase struct {
 
 // xmlSuite decodes both <testsuites> and <testsuite> roots (a <testsuites> has only nested suites).
 type xmlSuite struct {
-	Name   string     `xml:"name,attr"`
-	File   string     `xml:"file,attr"`
-	Suites []xmlSuite `xml:"testsuite"`
-	Cases  []xmlCase  `xml:"testcase"`
+	XMLName  xml.Name     `xml:""`
+	Name     string       `xml:"name,attr"`
+	File     string       `xml:"file,attr"`
+	Suites   []xmlSuite   `xml:"testsuite"`
+	Cases    []xmlCase    `xml:"testcase"`
+	Failures []xmlProblem `xml:"failure"`
+	Errors   []xmlProblem `xml:"error"`
 }
 
 func parseJUnit(data []byte) (Result, error) {
@@ -34,18 +39,23 @@ func parseJUnit(data []byte) (Result, error) {
 	if err := dec.Decode(&root); err != nil && err != io.EOF {
 		return Result{}, fmt.Errorf("junit: %w", err)
 	}
+	if root.XMLName.Local != "testsuite" && root.XMLName.Local != "testsuites" {
+		return Result{}, fmt.Errorf("junit: unexpected root element <%s> (want <testsuite> or <testsuites>)", root.XMLName.Local)
+	}
 	var r Result
 	walkSuite(root, &r)
 	return r, nil
 }
 
 func walkSuite(s xmlSuite, r *Result) {
+	failedCases := 0
 	for _, c := range s.Cases {
 		r.Total++
 		probs := append(append([]xmlProblem(nil), c.Failures...), c.Errors...)
 		if len(probs) == 0 {
 			continue // passed or skipped
 		}
+		failedCases++
 		msg := probs[0].Message
 		if msg == "" {
 			msg = probs[0].Text
@@ -54,8 +64,37 @@ func walkSuite(s xmlSuite, r *Result) {
 		if c.Classname != "" && c.Name != "" {
 			name = c.Classname + " > " + c.Name
 		}
-		r.Failures = append(r.Failures, Failure{Test: name, Message: clip(msg),
-			Candidates: nonEmpty(c.File, s.File, c.Classname, s.Name)})
+		cls := c.Classname
+		if strings.Contains(c.Class, `\`) {
+			// PHPUnit writes class="Tests\FooTest" alongside dotted classname="Tests.FooTest".
+			cls = c.Class
+		} else if cls == "" {
+			cls = c.Class
+		}
+		r.Failures = append(r.Failures, Failure{
+			Test:       name,
+			Message:    clip(msg),
+			Candidates: nonEmpty(c.File, s.File, c.Classname, s.Name),
+			Classname:  cls,
+			Suite:      s.Name,
+			Case:       c.Name,
+		})
+	}
+	// A suite that failed before running any testcase (e.g. @BeforeAll / static init crash reported on <testsuite>).
+	if failedCases == 0 && len(s.Suites) == 0 {
+		if probs := append(append([]xmlProblem(nil), s.Failures...), s.Errors...); len(probs) > 0 {
+			msg := probs[0].Message
+			if msg == "" {
+				msg = probs[0].Text
+			}
+			r.Failures = append(r.Failures, Failure{
+				Test:       firstNonEmpty(s.Name, "(test suite failed)"),
+				Message:    clip(msg),
+				Candidates: nonEmpty(s.File, s.Name),
+				Classname:  s.Name,
+				Suite:      s.Name,
+			})
+		}
 	}
 	for _, sub := range s.Suites {
 		// A nested suite without its own file attribute inherits the parent's.
