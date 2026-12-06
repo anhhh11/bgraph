@@ -124,10 +124,15 @@ func Open(ctx context.Context, root string, opt Options) (*Index, error) {
 		dir := opt.StateDir
 		if dir == "" {
 			dir, err = scancache.DefaultDir(r.Root)
+			if err != nil {
+				ix.cache.Warn("scancache: cannot locate default cache directory, using in-memory cache: %v", err)
+			}
 		}
 		if err == nil && dir != "" {
-			if c, err := scancache.Open(dir); err == nil {
+			if c, oerr := scancache.Open(dir); oerr == nil {
 				ix.cache = c
+			} else {
+				ix.cache.Warn("scancache: cannot open cache directory %s, using in-memory cache: %v", dir, oerr)
 			}
 			ix.memo.dir = dir
 			ix.stateDir = dir
@@ -228,17 +233,45 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 	for _, e := range Ecosystems(rf) {
 		in.Ecos = append(in.Ecos, memoEco{Ecosystem: e, m: &ix.memo, rules: rulesKey})
 	}
-	// Scan the cache-missing parts of both trees in parallel (unchanged files hit the cache by blob OID and are not read).
-	// Files excluded by bgraph.toml [index] exclude are never scanned.
-	if err := ix.cache.Prefetch(ctx, in.HeadTree, withoutExcluded(in.HeadTree.Files(), rf), 0); err != nil {
-		return Selection{}, err
-	}
-	if err := ix.cache.Prefetch(ctx, bt, withoutExcluded(bt.Files(), rf), 0); err != nil {
-		return Selection{}, err
+	// Scan the cache-missing parts of both trees in parallel only when selection will run tree analysis
+	// (unchanged files hit the cache by blob OID and are not read; files excluded by [index] exclude or belonging
+	// to already-cached commit-tree analyses are skipped).
+	if selector.NeedsAnalysis(in) {
+		if err := ix.prefetchTree(ctx, in.HeadTree, rf, in.Ecos, rulesKey); err != nil {
+			return Selection{}, err
+		}
+		if err := ix.prefetchTree(ctx, bt, rf, in.Ecos, rulesKey); err != nil {
+			return Selection{}, err
+		}
 	}
 	res := selector.Run(ctx, in)
+	ix.memo.prune()
 	ix.cache.Flush()
 	return ix.applyDynamic(ctx, ch, in, res), nil
+}
+
+// prefetchTree prefetches cache-missing files of t, skipping commit-tree files whose ecosystem analyses are already cached in memo/disk.
+func (ix *Index) prefetchTree(ctx context.Context, t tree.Tree, rf *rules.File, ecos []eco.Ecosystem, rulesKey string) error {
+	if ct, ok := t.(*gitx.CommitTree); ok {
+		cached := ix.memo.cachedEcos(ct, ecos, rulesKey)
+		if len(cached) == len(ecos) {
+			return nil
+		}
+		if len(cached) > 0 {
+			files := withoutExcluded(ct.Files(), rf)
+			var need []string
+			for _, p := range files {
+				if scancache.NeedsPrefetch(p, cached) {
+					need = append(need, p)
+				}
+			}
+			if len(need) == 0 {
+				return nil
+			}
+			return ix.cache.Prefetch(ctx, ct, need, 0)
+		}
+	}
+	return ix.cache.Prefetch(ctx, t, withoutExcluded(t.Files(), rf), 0)
 }
 
 // Ecosystems are the supported ecosystems; with bgraph.toml [index] exclude they analyze the trees without the excluded files.

@@ -45,13 +45,15 @@ func (ix *Index) analyzeRev(ctx context.Context, rev string) (*analyzed, error) 
 	if err != nil {
 		return nil, err
 	}
-	// Files excluded by bgraph.toml [index] exclude are never scanned.
-	if err := ix.cache.Prefetch(ctx, t, withoutExcluded(t.Files(), rf), 0); err != nil {
+	ecos := Ecosystems(rf)
+	// Files excluded by bgraph.toml [index] exclude or belonging to already-cached commit analyses are never prefetched.
+	if err := ix.prefetchTree(ctx, t, rf, ecos, rulesKey); err != nil {
 		return nil, err
 	}
 	defer ix.cache.Flush()
+	defer ix.memo.prune()
 	out := &analyzed{Tree: t, Rules: rf}
-	for _, e := range Ecosystems(rf) {
+	for _, e := range ecos {
 		a, err := memoEco{Ecosystem: e, m: &ix.memo, rules: rulesKey}.Analyze(ctx, t, ix.cache)
 		if err != nil {
 			return nil, err
