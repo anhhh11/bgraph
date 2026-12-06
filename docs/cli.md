@@ -253,7 +253,7 @@ Runs test units with a dependency collector and stores the records of the [dynam
 | `--jobs N` | Python, Ruby, PHP and Go: half the CPUs; Node: a quarter; JVM and .NET: min(4, CPUs/2) parallel test JVMs or test hosts | parallelism |
 | `--timeout D` | `10m` | per unit (per build for JVM, per test host for .NET); a unit that times out gets an incomplete record |
 | `--allow-dirty` | off | record a working tree that differs from `HEAD` |
-| `--resume` | off | Go: do not run again the test functions whose stored record (state directory, or `--out FILE`) is still current: same environment and collector, passed, every dependency unchanged and the same `.go` files in each package directory of its build. Incomplete records count: running them again gives the same verdict. Packages are still built and listed |
+| `--resume` | off | Python, Node, Ruby, PHP and Go: do not run again the units whose stored record (state directory, or `--out FILE`) is still current: same environment and collector, passed, every dependency unchanged (and, for Go, the same `.go` files in each package directory of its build; PHP records tainted with shared-state writes are re-run). Incomplete records count: running them again gives the same verdict. PHP projects are still listed; Go packages are still built and listed |
 | `--out FILE` | the state directory | write the records to a JSONL file instead (import elsewhere with `bgraph dynamic import`) |
 | `--build-args ARGS` | – | JVM: extra Maven/Gradle arguments; .NET: extra `dotnet restore/build/test` arguments (e.g. `-c Release`); space-separated |
 | `--keep-logs` | off | JVM: keep the collector logs |
@@ -274,12 +274,12 @@ from the package directory, with `GOCOVERDIR` set; `GOFLAGS` applies to the buil
 with `--build-args` are not used at selection time), see [dynamic layer §12.4](dynamic-layer.md#124-collector).
 
 The summary lists the commit, units, recorded, complete (and passed), incomplete, failed, the store, elapsed time, the native
-toolchain addons accepted (Node), the functions reused by `--resume` and the incomplete reasons. Exit code `0` even when some
+toolchain addons accepted (Node), the units reused by `--resume` and the incomplete reasons. Exit code `0` even when some
 units failed or are incomplete.
 
 Interrupted (Ctrl+C, or a cancelled context through the library's `Index.Record`), the recording stores the records it made
-before exiting with code `1`: those of the ecosystems that finished and, for Go, of the test functions that finished (and
-their packages' function lists), not of the ones the interruption killed. `--resume` then runs only what is left.
+before exiting with code `1`: those of the ecosystems and units that finished (and, for Go, finished packages' function
+lists), not of the ones the interruption killed. `--resume` then runs only what is left.
 
 In GitHub Actions, the `qxbao/bgraph` action runs it with `mode: record` (the `records` input is the `--out` file; `args`
 go to `bgraph record`), and its other modes import a `records` file before running. See

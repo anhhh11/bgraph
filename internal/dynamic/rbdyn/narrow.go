@@ -31,6 +31,8 @@ type Changed struct {
 	Path    string
 	Kind    Kind
 	Members []Span // KindMethods: the changed methods (base line spans)
+	Shift   bool   // KindMethods: some diff hunk changes line count (or is approximate)
+	First   int    // KindMethods: first base line (1-based) whose number may move
 	Note    string // KindFile: why (a test file, or the body guard's refusal of a support file)
 }
 
@@ -100,10 +102,10 @@ func Guard(sel model.Selection, changes []dynamic.Change, base, head tree.Tree) 
 					why = "cannot read both versions"
 					break
 				}
-				spans, bw := BodyGuard(c.Path, b, h)
+				spans, shift, first, bw := BodyGuard(c.Path, b, h)
 				switch {
 				case bw == "":
-					out = append(out, Changed{Path: c.Path, Kind: KindMethods, Members: spans})
+					out = append(out, Changed{Path: c.Path, Kind: KindMethods, Members: spans, Shift: shift, First: first})
 				case testDir(c.Path):
 					out = append(out, Changed{Path: c.Path, Kind: KindFile, Note: "test support refused by the body guard: " + bw})
 				default:
@@ -177,8 +179,8 @@ func keepReason(rec dynamic.Record, changed []Changed) string {
 		if slices.Contains(rec.Reads, c.Path) {
 			return "read the changed file " + c.Path + " as data"
 		}
-		if len(c.Members) == 0 {
-			continue // comments or layout only, in a file loaded as code
+		if len(c.Members) == 0 && !c.Shift {
+			continue // same-line comments or layout only, in a file loaded as code
 		}
 		tbl, ok := rec.Methods[c.Path]
 		if !ok {
@@ -201,6 +203,13 @@ func keepReason(rec dynamic.Record, changed []Changed) string {
 			}
 			if ran {
 				return fmt.Sprintf("executed the changed %s (%s:%d)", s.What, c.Path, s.From)
+			}
+		}
+		if c.Shift {
+			for _, m := range ms {
+				if m.Count > 0 && m.End >= c.First {
+					return fmt.Sprintf("executed method at %s:%d-%d, at or below the first moved line %d: the change shifts its line numbers", c.Path, m.Start, m.End, c.First)
+				}
 			}
 		}
 	}

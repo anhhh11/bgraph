@@ -33,7 +33,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	jobs := fs.Int("jobs", 0, "units run in parallel (default: half the CPUs for Python, a quarter for Node; jvm and dotnet: parallel test JVMs or test hosts, default min(4, CPUs/2))")
 	timeout := fs.Duration("timeout", 10*time.Minute, "per-unit timeout (a unit that times out gets an incomplete record)")
 	allowDirty := fs.Bool("allow-dirty", false, "record a working tree that differs from HEAD")
-	resume := fs.Bool("resume", false, "go: do not run again the test functions whose stored record is still current (same environment, passed, dependencies unchanged); an interrupted recording stores what finished, so --resume continues it")
+	resume := fs.Bool("resume", false, "python, node, ruby, php, go: do not run again the units whose stored record is still current (same environment, passed, dependencies unchanged); an interrupted recording stores what finished, so --resume continues it")
 	out := fs.String("out", "", "write the records to this JSONL file instead of the state directory (import elsewhere with `bgraph dynamic import`)")
 	quiet := fs.Bool("quiet", false, "no per-unit progress")
 	asJSON := fs.Bool("json", false, "print the summary in JSON")

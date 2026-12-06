@@ -425,52 +425,68 @@ func (f *rbFile) outerMethods() []*method {
 
 // BodyGuard returns "" when every change from base to head of Ruby file p lies strictly inside the body of a method defined by
 // `def ... end` (or only touches comments and layout); otherwise the reason (one line, starting with p). members are the
-// changed methods (base line spans), once each.
-func BodyGuard(p string, base, head []byte) (members []Span, why string) {
+// changed methods (base line spans), once each. shift and first report whether any line number may move and the 1-based base
+// line of the first unbalanced (or approximate) diff hunk.
+func BodyGuard(p string, base, head []byte) (members []Span, shift bool, first int, why string) {
 	if bytes.Equal(base, head) {
-		return nil, ""
+		return nil, false, 0, ""
 	}
 	fb, w := parseRuby(base)
 	if w != "" {
-		return nil, p + ": base: " + w
+		return nil, false, 0, p + ": base: " + w
 	}
 	fh, w := parseRuby(head)
 	if w != "" {
-		return nil, p + ": head: " + w
+		return nil, false, 0, p + ": head: " + w
 	}
 	if !bytes.Equal(fb.data, fh.data) {
-		return nil, p + ": the __END__ data section changed (DATA is read when the file runs)"
+		return nil, false, 0, p + ": the __END__ data section changed (DATA is read when the file runs)"
 	}
 	if strings.Join(fb.magic, "\n") != strings.Join(fh.magic, "\n") {
-		return nil, p + ": a magic comment or the shebang changed (it applies to the whole file)"
+		return nil, false, 0, p + ": a magic comment or the shebang changed (it applies to the whole file)"
 	}
 	sb, sh := fb.skeleton(), fh.skeleton()
 	for i := 0; i < len(sb) || i < len(sh); i++ {
 		switch {
 		case i >= len(sb):
-			return nil, fmt.Sprintf("%s:%d: code outside method bodies added (class or module level code, a signature or a def/end line)", p, sh[i])
+			return nil, false, 0, fmt.Sprintf("%s:%d: code outside method bodies added (class or module level code, a signature or a def/end line)", p, sh[i])
 		case i >= len(sh):
-			return nil, fmt.Sprintf("%s:%d: code outside method bodies removed (class or module level code, a signature or a def/end line)", p, sb[i])
+			return nil, false, 0, fmt.Sprintf("%s:%d: code outside method bodies removed (class or module level code, a signature or a def/end line)", p, sb[i])
 		case fb.keys[sb[i]] != fh.keys[sh[i]]:
-			return nil, fmt.Sprintf("%s:%d: code outside method bodies changed (class or module level code, a signature, a default value, a def/end line or a heredoc starting outside a method)", p, sb[i])
+			return nil, false, 0, fmt.Sprintf("%s:%d: code outside method bodies changed (class or module level code, a signature, a default value, a def/end line or a heredoc starting outside a method)", p, sb[i])
 		}
 	}
 	mb, mh := fb.outerMethods(), fh.outerMethods()
 	if len(mb) != len(mh) {
-		return nil, fmt.Sprintf("%s: %d methods at the base, %d at the head", p, len(mb), len(mh))
+		return nil, false, 0, fmt.Sprintf("%s: %d methods at the base, %d at the head", p, len(mb), len(mh))
 	}
 	for i, b := range mb {
 		h := mh[i]
 		if b.id != h.id {
-			return nil, fmt.Sprintf("%s:%d: method %s became %s", p, b.start, b.id, h.id)
+			return nil, false, 0, fmt.Sprintf("%s:%d: method %s became %s", p, b.start, b.id, h.id)
 		}
 		if strings.Join(fb.body(b), "\n") == strings.Join(fh.body(h), "\n") {
 			continue
 		}
 		if b.nested || h.nested {
-			return nil, fmt.Sprintf("%s:%d: the changed method %s contains a def (an inner def runs when the outer method runs)", p, b.start, b.disp)
+			return nil, false, 0, fmt.Sprintf("%s:%d: the changed method %s contains a def (an inner def runs when the outer method runs)", p, b.start, b.disp)
 		}
 		members = append(members, Span{From: b.start, To: b.end, What: "method " + b.disp})
 	}
-	return members, ""
+	shift, first = lineShift(base, head)
+	return members, shift, first, ""
+}
+
+// lineShift reports whether the change moves any unchanged line of the file to another line number, and the first base line
+// (1-based) from which lines may have moved: the start of the first hunk whose base and head line counts differ (comment and
+// blank-line hunks included). An approximate diff (edit distance over 1,000) is treated conservatively as a shift from its
+// first line.
+func lineShift(base, head []byte) (bool, int) {
+	hunks, exact := diffHunks(strings.Split(string(base), "\n"), strings.Split(string(head), "\n"))
+	for _, h := range hunks {
+		if h.b1-h.b0 != h.h1-h.h0 || !exact {
+			return true, h.b0 + 1
+		}
+	}
+	return false, 0
 }

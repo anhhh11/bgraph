@@ -946,7 +946,8 @@ Per selection; any refusal keeps the static selection with a `dynamic_skipped` w
    base `def` line and `end` line (how `Coverage` names it). Consequently:
    - accepted: changes inside the body of an instance method, `def self.x` / `def obj.x`, a method inside
      `class << self`, a method defined in a block (`Class.new do … end`), its `rescue` / `else` / `ensure` clauses,
-     heredocs and `eval` strings inside the body; changes to comments and blank lines anywhere (free);
+     heredocs and `eval` strings inside the body; changes to comments and blank lines anywhere (same-line edits are
+     free; line-shifting edits still apply rule 7 below);
    - refused: any change to class- or module-level code (constants, `attr_*`, `include`, `private`, `alias`,
      `alias_method`, `define_method` and other DSL blocks, `require`), to a signature, a default value, a `def` or `end`
      line, a one-line method (`def x; 1; end`), an endless method (`def x = …`), `BEGIN` / `END` blocks, a heredoc whose
@@ -965,6 +966,10 @@ Per selection; any refusal keeps the static selection with a `dynamic_skipped` w
    table for it (the file was loaded before the collector started, for example by `bundler/setup` evaluating a gemspec),
    or the table has no entry for a changed member's `def` and `end` lines (a method defined by `eval`, a coverage gap),
    the change cannot be judged and the unit is kept.
+7. **Line shift**, per unit: if some hunk of the line diff of a changed file (comment and blank-line hunks included) has
+   a different number of base and head lines — or the diff is approximate (edit distance over 1,000) — every unit that
+   executed a method of that file ending at or after the first such hunk (`m.End >= first && m.Count > 0`) is kept
+   (`__LINE__`, `caller` / backtrace line numbers and `Method#source_location` of executed methods would differ).
 
 ### 10.3 Records
 
@@ -1036,9 +1041,8 @@ why. A lockfile change in the diff is refused by [10.2](#102-guards) anyway.
 
 ### 10.6 Residual risks (accepted)
 
-- Line numbers shift below an edited method: behaviour that depends on `__LINE__`, `caller` / backtrace line numbers or
-  `Method#source_location` of library code is not modeled; neither is reading a method's source through
-  `RubyVM::AbstractSyntaxTree` without a hooked file read.
+- `Method#source_location` of uncalled methods below a line shift (the line-shift rule looks at executed methods only),
+  and reading a method's source through `RubyVM::AbstractSyntaxTree` without a hooked file read.
 - Global state shared by test files that run in the same process (as for the static layer).
 - Code reached through `TracePoint`, `ObjectSpace`, `method_missing` or `send` is covered as long as it runs a method
   defined by `def` (`Coverage` counts it); methods defined by `define_method` or `class_eval` strings are refused by the

@@ -140,13 +140,86 @@ func TestNarrowMethods(t *testing.T) {
 	if s.IndexStats["narrowed"] != 2 || !strings.Contains(s.Narrowed[0].Reason, "lib/cart.rb:2") {
 		t.Errorf("stats %v reason %q", s.IndexStats, s.Narrowed[0].Reason)
 	}
-	// Comment only: everything removed, scope none.
-	head = with(map[string]string{"lib/cart.rb": "# a comment\n" + cartRb})
+	// Same-line comment only (no line shift): everything removed, scope none.
+	head = with(map[string]string{"lib/cart.rb": strings.Replace(cartRb, "class Cart", "class Cart # a comment", 1)})
 	s, _ = run(t, head, recs, "env", sel("lib/cart.rb"), change("lib/cart.rb", model.RoleSource))
 	expect(t, s, nil, units)
 	if s.Scope != model.TierNone {
 		t.Errorf("scope %s", s.Scope)
 	}
+}
+
+func TestNarrowLineShift(t *testing.T) {
+	base := with(nil)
+	recs := records(base, "env")
+	ch := change("lib/cart.rb", model.RoleSource)
+
+	t.Run("line added in first method keeps executed method below", func(t *testing.T) {
+		// Adding a line inside Cart#total (lines 2-4) shifts Cart#count (lines 6-8).
+		// count_test executed 6-8 -> kept; price_test ran no method of cart.rb -> removed.
+		head := with(map[string]string{"lib/cart.rb": strings.Replace(cartRb, "    1\n", "    x = 1\n    x\n", 1)})
+		s, why := run(t, head, recs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, []string{"test/cart_test.rb", "test/count_test.rb"}, []string{"test/price_test.rb"})
+		if !strings.Contains(s.Tests[1].Dynamic, "shifts its line numbers") {
+			t.Errorf("count_test note %q, want line-shift reason", s.Tests[1].Dynamic)
+		}
+	})
+
+	t.Run("line added in second method removes executed method above", func(t *testing.T) {
+		// Adding a line inside Cart#count (lines 6-8) only shifts lines >= 7; Cart#total (2-4) is above it.
+		head := with(map[string]string{"lib/cart.rb": strings.Replace(cartRb, "    2\n", "    y = 2\n    y\n", 1)})
+		s, why := run(t, head, recs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, []string{"test/count_test.rb"}, []string{"test/cart_test.rb", "test/price_test.rb"})
+	})
+
+	t.Run("lines moved with same line count keeps shifted method", func(t *testing.T) {
+		// Comment inserted above total() and blank line removed below total(): same line count, total() moved down.
+		shifted := strings.Replace(strings.Replace(cartRb, "class Cart\n", "class Cart\n  # note\n", 1), "  end\n\n  def count", "  end\n  def count", 1)
+		head := with(map[string]string{"lib/cart.rb": shifted})
+		s, why := run(t, head, recs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, []string{"test/cart_test.rb", "test/count_test.rb"}, []string{"test/price_test.rb"})
+	})
+
+	t.Run("comment prepended at top keeps executed methods and removes unexecuted", func(t *testing.T) {
+		head := with(map[string]string{"lib/cart.rb": "# header comment\n" + cartRb})
+		s, why := run(t, head, recs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, []string{"test/cart_test.rb", "test/count_test.rb"}, []string{"test/price_test.rb"})
+	})
+
+	t.Run("trailing comment below all methods removes everything", func(t *testing.T) {
+		head := with(map[string]string{"lib/cart.rb": cartRb + "# trailing\n"})
+		s, why := run(t, head, recs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, nil, units)
+		if s.Scope != model.TierNone {
+			t.Errorf("scope %s, want none", s.Scope)
+		}
+	})
+
+	t.Run("shifting comment without method table keeps unit", func(t *testing.T) {
+		rs := records(base, "env")
+		delete(rs[2].Methods, "lib/cart.rb")
+		head := with(map[string]string{"lib/cart.rb": "# header comment\n" + cartRb})
+		s, why := run(t, head, rs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, units, nil)
+	})
 }
 
 func TestNarrowKeeps(t *testing.T) {
