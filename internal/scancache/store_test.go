@@ -525,3 +525,40 @@ func TestLinkTargetsPersist(t *testing.T) {
 		t.Fatalf("store: %q %v", tg, ok)
 	}
 }
+
+func TestWarnAndNeedsPrefetch(t *testing.T) {
+	c := New()
+	c.Warn("scancache: fallback %s", "mem")
+	ws := c.Warnings()
+	if len(ws) != 1 || ws[0] != "scancache: fallback mem" {
+		t.Fatalf("warnings = %v", ws)
+	}
+
+	cached := map[string]bool{"go": true, "node": true, "php": true}
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"README.md", false},
+		{"pkg/a.go", false},
+		{"src/a.ts", false},
+		{"src/App.vue", false},
+		{"src/a.py", true},
+		{"src/lib.rs", true},
+		{"spec/a.rb", true},
+		{"Sources/a.swift", true},
+		{"lib/a.dart", true},
+		{"src/a.cpp", true},
+		{"src/a.php", false},
+		{"src/shared.inc", true}, // php is cached, cpp is not
+	}
+	for _, tc := range cases {
+		if got := NeedsPrefetch(tc.path, cached); got != tc.want {
+			t.Errorf("NeedsPrefetch(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+	cached["cpp"] = true
+	if NeedsPrefetch("src/shared.inc", cached) {
+		t.Error("NeedsPrefetch(.inc) = true when both php and cpp are cached")
+	}
+}

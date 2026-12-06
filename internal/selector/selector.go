@@ -110,6 +110,28 @@ func Run(ctx context.Context, in Input) Result {
 	return res
 }
 
+// NeedsAnalysis reports whether Run(in) will analyze BaseTree and HeadTree (false on early exits: empty change set,
+// broken bgraph.toml, missing BaseTree, or a diff exceeding the effective max_changed threshold). Callers use it to
+// skip tree prefetching when the selection will exit immediately.
+func NeedsAnalysis(in Input) bool {
+	changed := normalize(in.Changed)
+	if len(changed) == 0 || in.RulesErr != nil || in.BaseTree == nil {
+		return false
+	}
+	return len(changed) <= effectiveMaxChanged(in)
+}
+
+func effectiveMaxChanged(in Input) int {
+	maxChanged := in.MaxChanged
+	if maxChanged <= 0 && in.Rules != nil && in.Rules.Options.MaxChanged > 0 {
+		maxChanged = in.Rules.Options.MaxChanged
+	}
+	if maxChanged <= 0 {
+		maxChanged = DefaultMaxChanged
+	}
+	return maxChanged
+}
+
 func run(ctx context.Context, in Input, res *Result) model.Selection {
 	s := &state{in: in}
 	s.sel = model.Selection{Base: in.Base, Head: in.Head, Scope: model.TierNone, Changed: []string{}}
@@ -126,13 +148,7 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	if in.BaseTree == nil {
 		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonNoBase, Detail: "no base tree"})
 	}
-	maxChanged := in.MaxChanged
-	if maxChanged <= 0 && in.Rules != nil && in.Rules.Options.MaxChanged > 0 {
-		maxChanged = in.Rules.Options.MaxChanged
-	}
-	if maxChanged <= 0 {
-		maxChanged = DefaultMaxChanged
-	}
+	maxChanged := effectiveMaxChanged(in)
 	if len(changed) > maxChanged {
 		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonDiffTooLarge,
 			Detail: fmt.Sprintf("%d changed files > threshold %d", len(changed), maxChanged)})

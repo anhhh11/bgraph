@@ -115,6 +115,13 @@ func (c *Cache) Warnings() []string {
 	return append([]string(nil), c.warnings...)
 }
 
+// Warn records a non-fatal warning about the durable store (safe for concurrent use).
+func (c *Cache) Warn(format string, a ...any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.warn(format, a...)
+}
+
 // warn records a warning; call while holding c.mu (or before c is shared).
 func (c *Cache) warn(format string, a ...any) {
 	c.warnings = append(c.warnings, fmt.Sprintf(format, a...))
@@ -155,6 +162,37 @@ func lang(p string) string {
 		return "rb"
 	}
 	return ""
+}
+
+// NeedsPrefetch reports whether file p has a scanner whose owning ecosystem is not yet in cachedEcos.
+// Callers use it to skip prefetching commit-tree files whose ecosystem analysis is already cached.
+func NeedsPrefetch(p string, cachedEcos map[string]bool) bool {
+	switch lang(p) {
+	case "":
+		return false
+	case "js", "sfc":
+		return !cachedEcos["node"]
+	case "rs":
+		return !cachedEcos["rust"]
+	case "py":
+		return !cachedEcos["python"]
+	case "go":
+		return !cachedEcos["go"]
+	case "rb":
+		return !cachedEcos["ruby"]
+	case "php":
+		return !cachedEcos["php"]
+	case "cpp":
+		return !cachedEcos["cpp"]
+	case "swift":
+		return !cachedEcos["swift"]
+	case "dart":
+		return !cachedEcos["dart"]
+	case "inc":
+		return !cachedEcos["php"] || !cachedEcos["cpp"]
+	default:
+		return true
+	}
 }
 
 // phpInclude reports whether an .inc file holds PHP code: PHP is only parsed

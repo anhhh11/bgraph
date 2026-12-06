@@ -2,11 +2,13 @@ package selector_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/eco/python"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/rules"
 	"github.com/qxbao/bgraph/internal/scancache"
 	"github.com/qxbao/bgraph/internal/selector"
 	"github.com/qxbao/bgraph/internal/tree"
@@ -96,5 +98,38 @@ func TestChangedSeedsAliases(t *testing.T) {
 	}
 	if !seeds["pkg/a.py"] || !seeds["alias/a.py"] {
 		t.Errorf("changed seeds %v (tests %+v)", res.ChangedSeeds, res.Selection.Tests)
+	}
+}
+
+func TestNeedsAnalysis(t *testing.T) {
+	bt := tree.NewMapTree(map[string]string{"a.go": "package a\n"})
+	ch1 := []selector.Changed{{Path: "a.go", Status: 'M'}}
+	ch2 := []selector.Changed{{Path: "a.go", Status: 'M'}, {Path: "b.go", Status: 'M'}}
+	chDup := []selector.Changed{{Path: "a.go", Status: 'M'}, {Path: "./a.go", Status: 'M'}}
+
+	if selector.NeedsAnalysis(selector.Input{BaseTree: bt}) {
+		t.Error("empty changed must not need analysis")
+	}
+	if selector.NeedsAnalysis(selector.Input{BaseTree: bt, Changed: ch1, RulesErr: errors.New("bad toml")}) {
+		t.Error("RulesErr must not need analysis")
+	}
+	if selector.NeedsAnalysis(selector.Input{Changed: ch1}) {
+		t.Error("nil BaseTree must not need analysis")
+	}
+	if selector.NeedsAnalysis(selector.Input{BaseTree: bt, Changed: ch2, MaxChanged: 1}) {
+		t.Error("oversized diff (Input.MaxChanged) must not need analysis")
+	}
+	rf, err := rules.Parse("bgraph.toml", []byte("[options]\nmax_changed = 1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selector.NeedsAnalysis(selector.Input{BaseTree: bt, Changed: ch2, Rules: rf}) {
+		t.Error("oversized diff (Rules.Options.MaxChanged) must not need analysis")
+	}
+	if !selector.NeedsAnalysis(selector.Input{BaseTree: bt, Changed: chDup, Rules: rf}) {
+		t.Error("deduped single changed path within max_changed should need analysis")
+	}
+	if !selector.NeedsAnalysis(selector.Input{BaseTree: bt, Changed: ch1}) {
+		t.Error("normal change should need analysis")
 	}
 }
