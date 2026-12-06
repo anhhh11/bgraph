@@ -504,25 +504,25 @@ func (ix *virtualAuditIndex) nearestJVMUnits(file string) []model.TestUnit {
 func (ix *virtualAuditIndex) locateJVMClassFiles(topCls string) []string {
 	pkg, cls := splitDotLast(topCls)
 	pkgPath := strings.ReplaceAll(pkg, ".", "/")
-	var hits []string
+	var stemHits []string
 	for _, p := range ix.jvmStems[cls] {
 		d := path.Dir(p)
 		if pkgPath == "" || d == pkgPath || strings.HasSuffix(d, "/"+pkgPath) {
-			hits = append(hits, p)
+			stemHits = append(stemHits, p)
 		}
 	}
-	if testHits := preferJVMTestPaths(hits); len(testHits) > 0 {
+	if testHits := preferJVMTestPaths(stemHits); len(testHits) > 0 {
 		return testHits
-	}
-	if len(hits) > 0 {
-		return hits
 	}
 	ix.ensureJVMTypes()
-	hits = ix.jvmTypes[topCls]
-	if testHits := preferJVMTestPaths(hits); len(testHits) > 0 {
+	typeHits := ix.jvmTypes[topCls]
+	if testHits := preferJVMTestPaths(typeHits); len(testHits) > 0 {
 		return testHits
 	}
-	return hits
+	if len(typeHits) > 0 {
+		return typeHits
+	}
+	return stemHits
 }
 
 func (ix *virtualAuditIndex) ensureJVMTypes() {
@@ -571,12 +571,19 @@ func parseJVMTopClass(f audit.Failure) string {
 
 func parseGradleTaskProject(s string) (string, bool) {
 	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, ":") || strings.Count(s, ":") < 2 || strings.ContainsAny(s, " \t/\\") {
+	if !strings.HasPrefix(s, ":") || strings.ContainsAny(s, " \t/\\") {
 		return "", false
 	}
 	i := strings.LastIndexByte(s, ':')
-	if i <= 0 {
-		return ":", true
+	task := s[i+1:]
+	if task == "" {
+		return "", false
+	}
+	if i == 0 {
+		if strings.HasSuffix(strings.ToLower(task), "test") {
+			return ":", true
+		}
+		return "", false
 	}
 	return s[:i], true
 }
@@ -851,35 +858,70 @@ func (ix *virtualAuditIndex) resolveRust(f audit.Failure, resDir string) ([]unit
 		}
 	}
 
-	// 3. cargo nextest binary-ID in classname, testsuite name or candidates.
-	for _, cand := range nonEmptyUnique(append([]string{f.Classname, f.Suite}, f.Candidates...)...) {
+	// 3. cargo nextest binary-ID in classname (or qualified testsuite name "<crate>::<target>").
+	nextestCands := nonEmptyUnique(f.Classname)
+	if strings.Contains(f.Suite, "::") {
+		nextestCands = nonEmptyUnique(append(nextestCands, f.Suite)...)
+	}
+	for _, cand := range nextestCands {
 		if ms := ix.matchNextestBinaryID(cand); len(ms) > 0 {
 			return ms, false
 		}
 	}
 
 	// 4. Function name lookup across .rs files (cargo2junit / libtest XML where classname is module path).
-	leaf := rustLeafFn(firstNonEmptyStr(f.Case, f.Test))
-	if leaf == "" {
-		return nil, false
-	}
-	ix.ensureRustFns()
-	files := ix.rustFns[leaf]
-	ms := ix.rustOwnerMatches(files)
-	if len(ms) > 1 {
-		qual := strings.ToLower(strings.ReplaceAll(f.Classname+"::"+f.Test, "-", "_"))
-		var narrowed []unitMatch
-		for _, m := range ms {
-			crate := strings.ToLower(strings.ReplaceAll(m.unit.Package, "-", "_"))
-			if crate != "" && strings.Contains(qual, crate) {
-				narrowed = append(narrowed, m)
+	if leaf := rustLeafFn(firstNonEmptyStr(f.Case, f.Test)); leaf != "" {
+		ix.ensureRustFns()
+		files := ix.rustFns[leaf]
+		ms := ix.rustOwnerMatches(files)
+		if len(ms) > 1 {
+			qual := strings.ToLower(strings.ReplaceAll(f.Classname+"::"+f.Suite+"::"+f.Test, "-", "_"))
+			var narrowed []unitMatch
+			for _, m := range ms {
+				crate := strings.ToLower(strings.ReplaceAll(m.unit.Package, "-", "_"))
+				if crate != "" && strings.Contains(qual, crate) {
+					narrowed = append(narrowed, m)
+				}
+			}
+			if len(narrowed) > 0 {
+				ms = narrowed
 			}
 		}
-		if len(narrowed) > 0 {
-			ms = narrowed
+		if len(ms) > 0 {
+			return ms, false
 		}
 	}
-	return ms, false
+
+	// 5. Bare <testsuite name="<crate>"> fallback: never assume ::lib alone when the crate also has bin/test targets.
+	if suite := strings.TrimSpace(f.Suite); suite != "" && !strings.Contains(suite, "::") {
+		if f.Classname == "" {
+			if ms := ix.rustCrateExecUnits(suite); len(ms) == 1 {
+				return ms, false
+			} else if len(ms) > 1 {
+				return ms, false
+			}
+		} else if ms := ix.rustCrateExecUnits(suite); len(ms) > 0 {
+			return ms, false
+		}
+	}
+	return nil, false
+}
+
+func (ix *virtualAuditIndex) rustCrateExecUnits(pkg string) []unitMatch {
+	var execUnits, allUnits []unitMatch
+	for _, u := range ix.rustUnits {
+		if u.Package == "" || u.Package != pkg {
+			continue
+		}
+		allUnits = append(allUnits, unitMatch{unit: u})
+		if _, kind, _, ok := rust.ParseUnitID(u.ID); ok && (kind == rust.KindLib || kind == rust.KindBin || kind == rust.KindTest) {
+			execUnits = append(execUnits, unitMatch{unit: u})
+		}
+	}
+	if len(execUnits) > 0 {
+		return execUnits
+	}
+	return allUnits
 }
 
 func (ix *virtualAuditIndex) matchNextestBinaryID(id string) []unitMatch {
@@ -1255,27 +1297,38 @@ func hasWinDrive(p string) bool {
 // ---------------------------------------------------------------------------------------------------------------------------
 // Go JUnit (gotestsum / go-junit-report)
 
+const goPkgLevelClass = "(package)"
+
 func (ix *virtualAuditIndex) resolveGoJUnit(f audit.Failure, resDir string) ([]unitMatch, bool) {
 	if len(ix.goUnits) == 0 {
 		return nil, false
 	}
 	topFn := ""
-	if f.Case != "" && f.Case != "(package failed)" {
-		topFn, _, _ = strings.Cut(strings.TrimSpace(f.Case), "/")
-	}
-	for _, pkg := range nonEmptyUnique(f.Classname, f.Suite) {
-		if us := ix.goByPkg[pkg]; len(us) > 0 {
-			ms := make([]unitMatch, len(us))
-			for i, u := range us {
-				ms[i] = unitMatch{unit: u, class: topFn}
-			}
-			return ms, false
-		}
+	trimmedCase := strings.TrimSpace(f.Case)
+	switch trimmedCase {
+	case "":
+	case "(package failed)", "TestMain":
+		topFn = goPkgLevelClass
+	default:
+		topFn, _, _ = strings.Cut(trimmedCase, "/")
 	}
 	m := ix.mapper(ix.goFiles, ix.goProjects, resDir)
 	file, out := m.Map(f.Candidates)
 	if out == audit.Ambiguous {
 		return nil, true
+	}
+	for _, pkg := range nonEmptyUnique(f.Classname, f.Suite) {
+		if us := ix.goByPkg[pkg]; len(us) > 0 {
+			cls := topFn
+			if cls == "" && trimmedCase == "" && out != audit.Mapped {
+				cls = goPkgLevelClass
+			}
+			ms := make([]unitMatch, len(us))
+			for i, u := range us {
+				ms[i] = unitMatch{unit: u, file: file, class: cls}
+			}
+			return ms, false
+		}
 	}
 	if out == audit.Mapped {
 		dir := path.Dir(file)
@@ -1434,6 +1487,14 @@ func (ix *virtualAuditIndex) evaluateMatch(m unitMatch, sel Selection, unitEco m
 		return verdictUncertain, ""
 
 	case golang.Name:
+		if m.class == goPkgLevelClass {
+			// A package-level failure (build, vet, TestMain, init) is not a removed function: the narrowed package still builds and runs TestMain.
+			return verdictCovered, ""
+		}
+		if len(st.Classes) == 0 {
+			return verdictMissed, narrowedSubReason(sel.Narrowed, st.Unit+"#"+m.class,
+				"selected package, but all its test functions were removed by the dynamic layer")
+		}
 		if m.class == "" {
 			return verdictUncertain, ""
 		}

@@ -271,6 +271,32 @@ edition = "2021"
 			t.Errorf("missed[%d] unit = %q, want %q (all=%v)", i, gotUnits[i], wantUnits[i], gotUnits)
 		}
 	}
+
+	// Regression: when crates/beta::lib IS selected and crates/beta::bin:fx-beta is NOT selected, a cargo2junit/libtest
+	// failure in main.rs inside <testsuite name="fx-beta"> must resolve via ensureRustFns to crates/beta::bin:fx-beta (Missed),
+	// never short-circuiting on bare f.Suite = "fx-beta" to ::lib.
+	an, err := ix.analyzeRev(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selLibOnly := Selection{
+		Scope:   TierGraph,
+		Changed: []string{"crates/beta/src/lib.rs"},
+		Tests: []SelectedTest{
+			{Unit: "crates/beta::lib", Project: "crates/beta", Runner: "cargo"},
+		},
+	}
+	binJUnit := `<testsuite name="fx-beta"><testcase classname="fx_beta::cli" name="beta_cli"><failure/></testcase></testsuite>`
+	repBin := ix.auditSelection(selLibOnly, false, 7, an, []AuditResult{mustParseAudit(t, binJUnit, "junit")})
+	if repBin.Clean || len(repBin.Missed) != 1 || repBin.Missed[0].Unit != "crates/beta::bin:fx-beta" || len(repBin.Unmapped) != 0 {
+		t.Fatalf("expected Missed on crates/beta::bin:fx-beta when only ::lib is selected, got %+v", repBin)
+	}
+	// Unknown macro-generated fn inside <testsuite name="fx-beta"> when crate is partially selected must be Unmapped (not Covered).
+	macroJUnit := `<testsuite name="fx-beta"><testcase classname="fx_beta::gen" name="generated_case"><failure/></testcase></testsuite>`
+	repMacro := ix.auditSelection(selLibOnly, false, 7, an, []AuditResult{mustParseAudit(t, macroJUnit, "junit")})
+	if len(repMacro.Missed) != 0 || len(repMacro.Unmapped) != 1 {
+		t.Fatalf("expected Unmapped for unknown fn in partially selected crate, got %+v", repMacro)
+	}
 }
 
 func TestAuditSwiftTargets(t *testing.T) {
@@ -434,7 +460,12 @@ func TestAuditDynamicClassFilterAndAmbiguity(t *testing.T) {
     <testcase file="php/tests/RemovedTest.php" name="testRemoved"><failure/></testcase>
     <testcase classname="example.com/gofx/pkg" name="TestKept/sub"><failure/></testcase>
     <testcase classname="example.com/gofx/pkg" name="TestRemoved/sub"><failure/></testcase>
+    <testcase classname="example.com/gofx/pkg" name="(package failed)"><failure/></testcase>
+    <testcase classname="example.com/gofx/pkg" name="TestMain"><failure/></testcase>
     <testcase classname="com.dup.SharedTest" name="ambigMixed"><failure/></testcase>
+  </testsuite>
+  <testsuite name="example.com/gofx/pkg">
+    <error message="package build failed"/>
   </testsuite>
 </testsuites>`
 	trx := `<?xml version="1.0" encoding="utf-8"?>
@@ -453,7 +484,7 @@ func TestAuditDynamicClassFilterAndAmbiguity(t *testing.T) {
 		mustParseAudit(t, junit, "auto"),
 		mustParseAudit(t, trx, "auto"),
 	})
-	if rep.Clean || rep.Failed != 9 || len(rep.Missed) != 4 || len(rep.Unmapped) != 1 {
+	if rep.Clean || rep.Failed != 12 || len(rep.Missed) != 4 || len(rep.Unmapped) != 1 {
 		t.Fatalf("unexpected ClassFilter report: failed=%d missed=%+v unmapped=%+v", rep.Failed, rep.Missed, rep.Unmapped)
 	}
 	for _, wantSub := range []string{"jvmdyn", "phpdyn", "godyn", "dotnetdyn"} {
@@ -491,5 +522,59 @@ func TestAuditDynamicClassFilterAndAmbiguity(t *testing.T) {
 	})
 	if !repBoth.Clean || len(repBoth.Missed) != 0 || len(repBoth.Unmapped) != 0 {
 		t.Errorf("both selected duplicate units must be Covered, got %+v", repBoth)
+	}
+}
+
+func TestAuditGradleRootAndJVMTypeStemCollision(t *testing.T) {
+	root := initAuditTestRepo(t, map[string]string{
+		"settings.gradle":                      "include('sub')\n",
+		"build.gradle":                         "plugins { id 'java' }\n",
+		"src/main/java/com/root/RootMain.java": "package com.root; public class RootMain {}\n",
+		"src/test/java/com/root/RootTest.java": "package com.root; public class RootTest {}\n",
+		// Subproject where src/main has a stem matching CollisionTest, while the actual test class lives in a multi-class src/test Kotlin file.
+		"sub/build.gradle":                             "plugins { id 'kotlin' }\n",
+		"src/main/java/com/fx/CollisionTest.java":      "package com.fx; public class HelperNotCollision {}\n",
+		"sub/src/test/kotlin/com/fx/MultiTestSuite.kt": "package com.fx\nclass FirstSpec\nclass CollisionTest\n",
+	})
+
+	ctx := context.Background()
+	ix, err := Open(ctx, root, Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	an, err := ix.analyzeRev(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Only subproject is selected; root Gradle project (package ":") is unselected.
+	// Also subproject narrows Classes to FirstSpec (excluding CollisionTest).
+	sel := Selection{
+		Scope:   TierGraph,
+		Changed: []string{"sub/src/main/X.kt"},
+		Tests: []SelectedTest{
+			{Unit: "gradle::sub", Project: "sub", Runner: "gradle", ClassFilter: true, Classes: []string{"com.fx.FirstSpec"}},
+		},
+	}
+	junit := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name=":test">
+    <testcase classname=":test" name="executionError"><failure/></testcase>
+  </testsuite>
+  <testsuite name="com.fx.CollisionTest">
+    <testcase classname="com.fx.CollisionTest" name="checkCollision"><failure/></testcase>
+  </testsuite>
+</testsuites>`
+	rep := ix.auditSelection(sel, false, 2, an, []AuditResult{mustParseAudit(t, junit, "junit")})
+	if rep.Clean || len(rep.Missed) != 2 || len(rep.Unmapped) != 0 {
+		t.Fatalf("expected 2 Missed (root :test and sub CollisionTest), got %+v", rep)
+	}
+	if rep.Missed[0].Unit != "gradle::" {
+		t.Errorf("missed[0] = %+v, want unit gradle::", rep.Missed[0])
+	}
+	if rep.Missed[1].Unit != "gradle::sub" || rep.Missed[1].File != "sub/src/test/kotlin/com/fx/MultiTestSuite.kt" ||
+		!strings.Contains(rep.Missed[1].Reason, "com.fx.CollisionTest") {
+		t.Errorf("missed[1] = %+v, want gradle::sub mapped to sub/src/test/kotlin/com/fx/MultiTestSuite.kt with ClassFilter reason", rep.Missed[1])
 	}
 }

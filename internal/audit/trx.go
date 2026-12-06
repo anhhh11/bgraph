@@ -175,19 +175,22 @@ func trxFailedOutcome(outcome string) bool {
 
 func trxRunFailure(run *trxRun) string {
 	c := run.Summary.Counters
+	badCounters := c.Error+c.Timeout+c.Aborted+c.Disconnected+c.PassedButRunAborted > 0
+	sumOutcome := strings.TrimSpace(run.Summary.Outcome)
+	sumFailed := sumOutcome != "" && !strings.EqualFold(sumOutcome, "Completed") && !strings.EqualFold(sumOutcome, "Passed")
 	for _, ri := range run.Summary.RunInfos {
 		t := strings.ToLower(ri.Text)
-		if strings.EqualFold(ri.Outcome, "Error") || strings.Contains(t, "aborted") || strings.Contains(t, "crashed") {
+		if strings.EqualFold(ri.Outcome, "Error") || ((badCounters || sumFailed) && (strings.Contains(t, "aborted") || strings.Contains(t, "crashed"))) {
 			return ri.Text
 		}
 	}
-	if c.Error+c.Timeout+c.Aborted+c.Disconnected+c.PassedButRunAborted > 0 {
+	if badCounters {
 		return fmt.Sprintf("test host reported %d error(s), %d timeout(s), %d aborted, %d disconnected",
 			c.Error, c.Timeout, c.Aborted+c.PassedButRunAborted, c.Disconnected)
 	}
-	switch strings.TrimSpace(run.Summary.Outcome) {
+	switch sumOutcome {
 	case "Aborted", "Error", "Failed", "Timeout", "Disconnected":
-		return "test run outcome: " + strings.TrimSpace(run.Summary.Outcome)
+		return "test run outcome: " + sumOutcome
 	}
 	return ""
 }

@@ -238,6 +238,18 @@ func TestTRX(t *testing.T) {
 		t.Fatalf("aborted: %+v, %v", ra, err)
 	}
 
+	// A completed passing run with a benign Warning RunInfo mentioning "crashed" or "aborted" must NOT fabricate a failure.
+	benignWarn := `<?xml version="1.0"?><TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">` +
+		`<TestDefinitions><UnitTest id="1"><TestMethod className="A.Tests.T" name="X"/></UnitTest></TestDefinitions>` +
+		`<Results><UnitTestResult testId="1" outcome="Passed"/></Results>` +
+		`<ResultSummary outcome="Completed"><Counters total="1" executed="1" passed="1" error="0" aborted="0"/>` +
+		`<RunInfos><RunInfo outcome="Warning"><Text>Collector note: no test host crashed or aborted</Text></RunInfo></RunInfos></ResultSummary>` +
+		`</TestRun>`
+	rb, err := ParseBytes([]byte(benignWarn), "auto")
+	if err != nil || rb.Format != FormatTRX || rb.Total != 1 || len(rb.Failures) != 0 {
+		t.Fatalf("benign warning should have 0 failures: %+v, %v", rb, err)
+	}
+
 	// Non-test XML (e.g. Cobertura coverage) must be rejected rather than parsed as 0 failures.
 	for _, mode := range []string{"auto", "junit", "trx"} {
 		if _, err := ParseBytes([]byte(`<?xml version="1.0"?><coverage line-rate="0.5"/>`), mode); err == nil {
