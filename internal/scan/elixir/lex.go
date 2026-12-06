@@ -272,8 +272,9 @@ func Lex(src []byte) LexResult {
 				start := i
 				i += 2
 				for i < n && (isIdentCont(src[i]) || src[i] == '@' || src[i] == '.') {
-					// Stop before trailing `.` if not followed by an identifier.
-					if src[i] == '.' && (i+1 >= n || !isAtomStart(src[i+1])) {
+					// Only allow `.` inside an unquoted `:Elixir.Foo.Bar` module atom before capitalized segments,
+					// stopping before method calls like `:Elixir.Foo.bar()` or `:erlang.node()`.
+					if src[i] == '.' && (i+1 >= n || src[i+1] < 'A' || src[i+1] > 'Z') {
 						break
 					}
 					i++
@@ -583,7 +584,25 @@ func skipInterpolation(src []byte, pos, line int) (int, int, bool) {
 		case '}':
 			depth--
 			i++
+		case '~':
+			if i+1 < n && isASCIIAlpha(src[i+1]) {
+				_, next, newLine, ok, _ := lexSigil(src, i, line)
+				if !ok {
+					return next, newLine, false
+				}
+				i, line = next, newLine
+				continue
+			}
+			i++
 		case '"', '\'':
+			if i+2 < n && src[i+1] == c && src[i+2] == c {
+				_, next, newLine, ok := lexHeredoc(src, i, c, line, true)
+				if !ok {
+					return next, newLine, false
+				}
+				i, line = next, newLine
+				continue
+			}
 			_, next, newLine, ok := lexDelimited(src, i, c, c, line, true)
 			if !ok {
 				return next, newLine, false
@@ -619,4 +638,68 @@ func unescapeByte(esc byte) byte {
 	default:
 		return esc
 	}
+}
+
+// HasInterpolation reports whether raw Elixir literal token text contains an unescaped `#{...}` interpolation.
+// Uppercase raw sigils (~S"...", ~R/...) and escaped `\#{...}` return false.
+func HasInterpolation(raw string) bool {
+	if len(raw) < 2 {
+		return false
+	}
+	switch raw[0] {
+	case '"', '\'':
+	case ':':
+		if raw[1] != '"' && raw[1] != '\'' {
+			return false
+		}
+	case '~':
+		if raw[1] < 'a' || raw[1] > 'z' {
+			return false
+		}
+	default:
+		return false
+	}
+	bodyStart, bodyEnd := literalBodyBounds(raw)
+	if bodyStart < 0 || bodyEnd <= bodyStart {
+		return false
+	}
+	body := raw[bodyStart:bodyEnd]
+	for i := 0; i < len(body); i++ {
+		if body[i] == '\\' && i+1 < len(body) {
+			i++
+			continue
+		}
+		if body[i] == '#' && i+1 < len(body) && body[i+1] == '{' {
+			return true
+		}
+	}
+	return false
+}
+
+func literalBodyBounds(raw string) (int, int) {
+	n := len(raw)
+	if n < 2 {
+		return -1, -1
+	}
+	start := 0
+	if raw[0] == ':' {
+		start = 1
+	} else if raw[0] == '~' {
+		start = 2 // lowercase single-letter sigil ~s...
+		for n > start && isIdentCont(raw[n-1]) {
+			n--
+		}
+	}
+	if start >= n {
+		return -1, -1
+	}
+	if (raw[start] == '"' || raw[start] == '\'') && start+6 <= n &&
+		raw[start+1] == raw[start] && raw[start+2] == raw[start] &&
+		raw[n-3] == raw[start] && raw[n-2] == raw[start] && raw[n-1] == raw[start] {
+		return start + 3, n - 3
+	}
+	if start+2 <= n {
+		return start + 1, n - 1
+	}
+	return -1, -1
 }

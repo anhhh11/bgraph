@@ -84,7 +84,7 @@ func Scan(src []byte) model.ScanResult {
 			tk := toks[i]
 			switch tk.Kind {
 			case String, Atom:
-				if interpDepth < 16 && isInterpolatingLiteral(tk) && hasInterpolation(tk.Text) {
+				if interpDepth < 16 && HasInterpolation(tk.Text) {
 					for _, seg := range extractInterpolations(tk.Text) {
 						sub := Lex([]byte(seg.expr))
 						if sub.Uncertain && !res.Uncertain {
@@ -96,8 +96,26 @@ func Scan(src []byte) model.ScanResult {
 							for k := range sub.Tokens {
 								sub.Tokens[k].Line += base
 							}
+							// Isolate lexical stacks so code inside #{...} cannot corrupt enclosing scopes.
+							savedBlocks := slices.Clone(blocks)
+							savedMods := slices.Clone(modStack)
+							savedAliasLen := len(aliasStack)
+							aliasCopy := make(map[string]string, len(curAliases()))
+							for k, v := range curAliases() {
+								aliasCopy[k] = v
+							}
+							aliasStack = append(aliasStack, aliasCopy)
 							scanToks(sub.Tokens, interpDepth+1)
+							blocks = savedBlocks
+							modStack = savedMods
+							aliasStack = aliasStack[:savedAliasLen]
 						}
+					}
+				}
+				if tk.Kind == Atom && !HasInterpolation(tk.Text) && strings.HasPrefix(tk.Decoded, "Elixir.") {
+					mod := strings.TrimPrefix(tk.Decoded, "Elixir.")
+					if mod != "" && !isStdlibModule(mod) {
+						res.Imports = append(res.Imports, model.ImportRef{Kind: model.ImportElixirRef, Spec: mod, Line: tk.Line})
 					}
 				}
 
@@ -121,6 +139,20 @@ func Scan(src []byte) model.ScanResult {
 							aliasStack = append(aliasStack, map[string]string{})
 							blocks = append(blocks, blockModule)
 							i = doIdx
+						} else if doColon := findInlineDoColon(toks, next); doColon >= 0 {
+							bodyStart := doColon + 2
+							bodyEnd := findInlineBodyEnd(toks, bodyStart)
+							savedBlocks := slices.Clone(blocks)
+							savedMods := slices.Clone(modStack)
+							savedAliasLen := len(aliasStack)
+							modStack = append(modStack, full)
+							aliasStack = append(aliasStack, map[string]string{})
+							blocks = nil
+							scanToks(toks[bodyStart:bodyEnd], interpDepth)
+							blocks = savedBlocks
+							modStack = savedMods
+							aliasStack = aliasStack[:savedAliasLen]
+							i = bodyEnd - 1
 						} else {
 							i = next - 1
 						}
@@ -267,11 +299,31 @@ func Scan(src []byte) model.ScanResult {
 					}
 
 				case "apply":
-					if isMethodOrKey(toks, i) {
+					if isMethodOrKey(toks, i) || isDefName(toks, i) {
 						continue
 					}
-					// 3-arity apply(mod, fun, args): if first arg is non-literal (not Alias and not Atom), fail closed.
-					if ref, ok := scanApplyCall(toks, i, resolveAlias); ok {
+					// 3-arity apply(mod, fun, args), paren-free `apply mod, :f, args`, and piped `mod |> apply(:f, args)`.
+					if ref, ok := scanApplyCall(toks, i, i-1, resolveAlias); ok {
+						res.Imports = append(res.Imports, ref)
+					}
+
+				case "unquote":
+					if isMethodOrKey(toks, i) || isDefName(toks, i) {
+						continue
+					}
+					if _, closeIdx, ok := callArgsWithEnd(toks, i); ok {
+						if closeIdx+1 < len(toks) && toks[closeIdx+1].Kind == Punct && toks[closeIdx+1].Text == "." {
+							res.Imports = append(res.Imports, model.ImportRef{
+								Kind: model.ImportElixirDynamic, Spec: "unquote", Dynamic: true, Line: tk.Line,
+							})
+						}
+					}
+
+				case "embed_templates":
+					if isMethodOrKey(toks, i) || isDefName(toks, i) {
+						continue
+					}
+					if ref, ok := scanEmbedTemplates(toks, i); ok {
 						res.Imports = append(res.Imports, ref)
 					}
 				}
@@ -341,9 +393,20 @@ func Scan(src []byte) model.ScanResult {
 						}
 					case "Kernel":
 						if fnName == "apply" {
-							if ref, ok := scanApplyCall(toks, next+1, resolveAlias); ok {
+							if ref, ok := scanApplyCall(toks, next+1, i-1, resolveAlias); ok {
 								res.Imports = append(res.Imports, ref)
 							}
+							i = next + 1
+							continue
+						}
+					case "EEx":
+						switch fnName {
+						case "eval_file":
+							res.Imports = append(res.Imports, scanFileArg(toks, next+1, 0, "EEx.eval_file"))
+							i = next + 1
+							continue
+						case "function_from_file":
+							res.Imports = append(res.Imports, scanFileArg(toks, next+1, 2, "EEx.function_from_file"))
 							i = next + 1
 							continue
 						}
@@ -366,23 +429,6 @@ func Scan(src []byte) model.ScanResult {
 type interpSeg struct {
 	expr    string
 	lineOff int
-}
-
-func isInterpolatingLiteral(tk Token) bool {
-	s := tk.Text
-	if len(s) < 2 {
-		return false
-	}
-	if tk.Kind == Atom {
-		return s[0] == ':' && (s[1] == '"' || s[1] == '\'')
-	}
-	switch s[0] {
-	case '"', '\'':
-		return true
-	case '~':
-		return s[1] >= 'a' && s[1] <= 'z'
-	}
-	return false
 }
 
 func extractInterpolations(raw string) []interpSeg {
@@ -421,33 +467,82 @@ func extractInterpolations(raw string) []interpSeg {
 	return out
 }
 
-func literalBodyBounds(raw string) (int, int) {
-	n := len(raw)
-	if n < 2 {
-		return -1, -1
-	}
-	start := 0
-	if raw[0] == ':' {
-		start = 1
-	} else if raw[0] == '~' {
-		start = 2 // lowercase single-letter sigil ~s...
-		// Strip trailing sigil modifiers (e.g. ~s(...)a).
-		for n > start && isIdentCont(raw[n-1]) {
-			n--
+func findInlineDoColon(toks []Token, from int) int {
+	depth := 0
+	for i := from; i < len(toks); i++ {
+		tk := toks[i]
+		if tk.Kind == Punct {
+			switch tk.Text {
+			case "(", "[", "{":
+				depth++
+			case ")", "]", "}":
+				if depth > 0 {
+					depth--
+				}
+			}
+			continue
+		}
+		if tk.Kind == Newline {
+			if depth > 0 || (i > from && toks[i-1].Kind == Punct && toks[i-1].Text == ",") {
+				continue
+			}
+			return -1
+		}
+		if depth == 0 && tk.Kind == Word && tk.Text == "do" && i+1 < len(toks) && toks[i+1].Kind == Punct && toks[i+1].Text == ":" {
+			return i
 		}
 	}
-	if start >= n {
-		return -1, -1
+	return -1
+}
+
+func findInlineBodyEnd(toks []Token, start int) int {
+	i := start
+	for i < len(toks) && toks[i].Kind == Newline {
+		i++
 	}
-	if (raw[start] == '"' || raw[start] == '\'') && start+6 <= n &&
-		raw[start+1] == raw[start] && raw[start+2] == raw[start] &&
-		raw[n-3] == raw[start] && raw[n-2] == raw[start] && raw[n-1] == raw[start] {
-		return start + 3, n - 3
+	if i >= len(toks) {
+		return len(toks)
 	}
-	if start+2 <= n {
-		return start + 1, n - 1
+	if toks[i].Kind == Punct && toks[i].Text == "(" {
+		depth := 1
+		for j := i + 1; j < len(toks); j++ {
+			if toks[j].Kind == Punct {
+				switch toks[j].Text {
+				case "(":
+					depth++
+				case ")":
+					depth--
+					if depth == 0 {
+						return j + 1
+					}
+				}
+			}
+		}
+		return len(toks)
 	}
-	return -1, -1
+	depth := 0
+	for j := i; j < len(toks); j++ {
+		tk := toks[j]
+		if tk.Kind == Punct {
+			switch tk.Text {
+			case "(", "[", "{":
+				depth++
+			case ")", "]", "}":
+				if depth == 0 {
+					return j
+				}
+				depth--
+			case ";":
+				if depth == 0 {
+					return j
+				}
+			}
+		}
+		if depth == 0 && (tk.Kind == Newline || (tk.Kind == Word && tk.Text == "end")) {
+			return j
+		}
+	}
+	return len(toks)
 }
 
 func isMethodOrKey(toks []Token, i int) bool {
@@ -458,6 +553,10 @@ func isMethodOrKey(toks []Token, i int) bool {
 		return true
 	}
 	return false
+}
+
+func isDefName(toks []Token, i int) bool {
+	return i > 0 && toks[i-1].Kind == Word && (toks[i-1].Text == "def" || toks[i-1].Text == "defp" || toks[i-1].Text == "defmacro" || toks[i-1].Text == "defmacrop")
 }
 
 func skipSpaceTokens(toks []Token, i int) int {
@@ -854,13 +953,159 @@ func scanModuleConcat(toks []Token, fnIdx int, spec string, resolve func(string)
 	return model.ImportRef{Kind: model.ImportElixirRef, Spec: strings.Join(parts, "."), Line: line}
 }
 
-func scanApplyCall(toks []Token, fnIdx int, resolve func(string) string) (model.ImportRef, bool) {
+func scanFileArg(toks []Token, fnIdx, argIdx int, spec string) model.ImportRef {
 	line := toks[fnIdx].Line
-	args, ok := callArgs(toks, fnIdx)
-	if !ok || len(args) != 3 {
+	args, ok := callOrBareArgs(toks, fnIdx)
+	if !ok || len(args) <= argIdx {
+		return model.ImportRef{Kind: model.ImportElixirResource, Spec: spec, Dynamic: true, Line: line}
+	}
+	if p, suffix, endIdx, valid := scanStaticPathExpr(args[argIdx], 0); valid && endIdx == len(args[argIdx]) {
+		return model.ImportRef{Kind: model.ImportElixirResource, Spec: p, Suffix: suffix, Line: line}
+	}
+	return model.ImportRef{Kind: model.ImportElixirResource, Spec: spec, Dynamic: true, Line: line}
+}
+
+func scanEmbedTemplates(toks []Token, fnIdx int) (model.ImportRef, bool) {
+	line := toks[fnIdx].Line
+	args, ok := callOrBareArgs(toks, fnIdx)
+	if !ok || len(args) == 0 {
 		return model.ImportRef{}, false
 	}
-	// Static module alias: `apply(MyApp.Foo, :bar, [1])`.
+	if len(args[0]) != 1 || args[0][0].Kind != String || HasInterpolation(args[0][0].Text) || args[0][0].Decoded == "" {
+		return model.ImportRef{Kind: model.ImportElixirResource, Spec: "embed_templates", Dynamic: true, Line: line}, true
+	}
+	pat := args[0][0].Decoded
+	// Check optional keyword `root: "..."` in remaining args.
+	for _, a := range args[1:] {
+		for j := 0; j+2 < len(a); j++ {
+			if a[j].Kind == Word && a[j].Text == "root" && a[j+1].Kind == Punct && a[j+1].Text == ":" {
+				v := a[j+2]
+				if v.Kind == String && !HasInterpolation(v.Text) && v.Decoded != "" {
+					pat = strings.TrimSuffix(v.Decoded, "/") + "/" + strings.TrimPrefix(pat, "/")
+				} else {
+					return model.ImportRef{Kind: model.ImportElixirResource, Spec: "embed_templates", Dynamic: true, Line: line}, true
+				}
+			}
+		}
+	}
+	return model.ImportRef{Kind: model.ImportElixirResource, Spec: pat, Suffix: "glob_rel", Line: line}, true
+}
+
+func callOrBareArgs(toks []Token, fnIdx int) ([][]Token, bool) {
+	if args, ok := callArgs(toks, fnIdx); ok {
+		return args, true
+	}
+	return parenFreeArgs(toks, fnIdx)
+}
+
+func parenFreeArgs(toks []Token, fnIdx int) ([][]Token, bool) {
+	start := fnIdx + 1
+	if start >= len(toks) {
+		return nil, false
+	}
+	// Do not interpret newline, operator, or block closer as paren-free arguments.
+	first := toks[start]
+	if first.Kind == Newline || (first.Kind == Punct && first.Text != "[" && first.Text != "{" && first.Text != "%" && first.Text != "(" && first.Text != "&") {
+		return nil, false
+	}
+	if first.Kind == Word && (first.Text == "do" || first.Text == "end" || first.Text == "when" || first.Text == "else" || first.Text == "after" || first.Text == "rescue" || first.Text == "catch") {
+		return nil, false
+	}
+	depth := 0
+	end := len(toks)
+	for j := start; j < len(toks); j++ {
+		tk := toks[j]
+		if tk.Kind == Punct {
+			switch tk.Text {
+			case "(", "[", "{":
+				depth++
+			case ")", "]", "}":
+				if depth == 0 {
+					end = j
+					goto done
+				}
+				depth--
+			case ";", "|>", "->":
+				if depth == 0 {
+					end = j
+					goto done
+				}
+			}
+		}
+		if depth == 0 {
+			if tk.Kind == Newline && (j == start || toks[j-1].Kind != Punct || toks[j-1].Text != ",") {
+				end = j
+				goto done
+			}
+			if tk.Kind == Word && (tk.Text == "do" || tk.Text == "end") {
+				end = j
+				goto done
+			}
+		}
+	}
+done:
+	args := splitTopLevelCommas(toks[start:end])
+	return args, len(args) > 0
+}
+
+func scanApplyCall(toks []Token, fnIdx, beforeCall int, resolve func(string) string) (model.ImportRef, bool) {
+	line := toks[fnIdx].Line
+	args, ok := callOrBareArgs(toks, fnIdx)
+	if !ok {
+		return model.ImportRef{}, false
+	}
+	// Check whether the call is piped (`expr |> apply(:fun, args)` or `expr |> Kernel.apply(:fun, args)`).
+	pIdx := beforeCall
+	for pIdx >= 0 && toks[pIdx].Kind == Newline {
+		pIdx--
+	}
+	piped := pIdx >= 0 && toks[pIdx].Kind == Punct && toks[pIdx].Text == "|>"
+	if piped {
+		if len(args) != 2 {
+			return model.ImportRef{}, false
+		}
+		// Inspect token immediately before `|>`: only static single-chain Alias or non-interpolated Atom is static.
+		lhsEnd := pIdx - 1
+		for lhsEnd >= 0 && toks[lhsEnd].Kind == Newline {
+			lhsEnd--
+		}
+		if lhsEnd >= 0 && toks[lhsEnd].Kind == Atom {
+			if HasInterpolation(toks[lhsEnd].Text) {
+				return model.ImportRef{Kind: model.ImportElixirDynamic, Spec: "apply", Dynamic: true, Line: line}, true
+			}
+			if strings.HasPrefix(toks[lhsEnd].Decoded, "Elixir.") {
+				mod := strings.TrimPrefix(toks[lhsEnd].Decoded, "Elixir.")
+				if mod != "" && !isStdlibModule(mod) {
+					return model.ImportRef{Kind: model.ImportElixirRef, Spec: mod, Line: line}, true
+				}
+			}
+			return model.ImportRef{}, false
+		}
+		if lhsEnd >= 0 && toks[lhsEnd].Kind == Alias {
+			lhsStart := lhsEnd
+			for lhsStart >= 2 && toks[lhsStart-1].Kind == Punct && toks[lhsStart-1].Text == "." &&
+				(toks[lhsStart-2].Kind == Alias || (toks[lhsStart-2].Kind == Word && toks[lhsStart-2].Text == "__MODULE__")) {
+				lhsStart -= 2
+			}
+			if lhsStart == 0 || toks[lhsStart-1].Kind == Newline ||
+				(toks[lhsStart-1].Kind == Punct && (toks[lhsStart-1].Text == "=" || toks[lhsStart-1].Text == "(" || toks[lhsStart-1].Text == "[" || toks[lhsStart-1].Text == "," || toks[lhsStart-1].Text == ";" || toks[lhsStart-1].Text == ":" || toks[lhsStart-1].Text == "->")) ||
+				(toks[lhsStart-1].Kind == Word && (toks[lhsStart-1].Text == "do" || toks[lhsStart-1].Text == "else")) {
+				if m, end, valid := readModChain(toks, lhsStart); valid && end == lhsEnd+1 {
+					full := resolve(m)
+					if full != "" && !isStdlibModule(full) {
+						return model.ImportRef{Kind: model.ImportElixirRef, Spec: full, Line: line}, true
+					}
+					return model.ImportRef{}, false
+				}
+			}
+		}
+		return model.ImportRef{Kind: model.ImportElixirDynamic, Spec: "apply", Dynamic: true, Line: line}, true
+	}
+
+	if len(args) != 3 {
+		return model.ImportRef{}, false
+	}
+	// Static module alias: `apply(MyApp.Foo, :bar, [1])` or `apply MyApp.Foo, :bar, [1]`.
 	if m, end, valid := readModChain(args[0], 0); valid && end == len(args[0]) {
 		full := resolve(m)
 		if full != "" && !isStdlibModule(full) {
@@ -868,8 +1113,18 @@ func scanApplyCall(toks []Token, fnIdx int, resolve func(string) string) (model.
 		}
 		return model.ImportRef{}, false
 	}
-	// Erlang atom module `:erlang`: external stdlib.
+	// Atom first arg: `:Elixir.MyApp.Foo` / `:"Elixir.MyApp.Foo"` is an Elixir module; interpolated atom is dynamic;
+	// plain Erlang atom (`:erlang`, `:lists`) is external stdlib.
 	if len(args[0]) == 1 && args[0][0].Kind == Atom {
+		if HasInterpolation(args[0][0].Text) {
+			return model.ImportRef{Kind: model.ImportElixirDynamic, Spec: "apply", Dynamic: true, Line: line}, true
+		}
+		if strings.HasPrefix(args[0][0].Decoded, "Elixir.") {
+			mod := strings.TrimPrefix(args[0][0].Decoded, "Elixir.")
+			if mod != "" && !isStdlibModule(mod) {
+				return model.ImportRef{Kind: model.ImportElixirRef, Spec: mod, Line: line}, true
+			}
+		}
 		return model.ImportRef{}, false
 	}
 	// Non-literal module argument → fail closed as dynamic dispatch.
@@ -877,7 +1132,7 @@ func scanApplyCall(toks []Token, fnIdx int, resolve func(string) string) (model.
 }
 
 func hasInterpolation(raw string) bool {
-	return strings.Contains(raw, "#{")
+	return HasInterpolation(raw)
 }
 
 func lastSegment(mod string) string {
@@ -888,13 +1143,20 @@ func lastSegment(mod string) string {
 }
 
 var stdlibRoots = []string{
-	"Access", "Agent", "Application", "Atom", "Base", "Behaviour", "Bitwise", "Calendar",
-	"Code", "Collectable", "Date", "DateTime", "Dict", "DynamicSupervisor", "Enum", "Enumerable",
-	"ExUnit", "File", "Float", "Function", "GenEvent", "GenServer", "HashDict", "HashSet",
-	"IO", "Inspect", "Integer", "Kernel", "Keyword", "List", "Logger", "Macro", "Map", "MapSet",
-	"Mix", "Module", "NaiveDateTime", "Node", "OptionParser", "PartitionSupervisor", "Path",
-	"Port", "Process", "Protocol", "Range", "Record", "Regex", "Registry", "RuntimeError",
-	"Set", "Stream", "String", "Supervisor", "System", "Task", "Time", "Tuple", "URI", "Version",
+	"Access", "Agent", "Any", "Application", "ArgumentError", "ArithmeticError", "Atom",
+	"BadArityError", "BadBooleanError", "BadFunctionError", "BadMapError", "BadStructError",
+	"Base", "Behaviour", "BitString", "Bitwise", "Calendar", "CaseClauseError", "Code",
+	"Collectable", "CompileError", "CondClauseError", "Config", "Date", "DateTime", "Dict",
+	"Duration", "DynamicSupervisor", "EEx", "Enum", "Enumerable", "ErlangError", "ExUnit",
+	"Exception", "File", "Float", "Function", "FunctionClauseError", "GenEvent", "GenServer",
+	"HashDict", "HashSet", "IEx", "IO", "Inspect", "Integer", "JSON", "Kernel", "KeyError",
+	"Keyword", "List", "Logger", "Macro", "Map", "MapSet", "MatchError",
+	"MismatchedDelimiterError", "MissingTerminatorError", "Mix", "Module", "NaiveDateTime",
+	"Node", "OptionParser", "PartitionSupervisor", "Path", "Port", "Process", "Protocol",
+	"Range", "Record", "Regex", "Registry", "RuntimeError", "Set", "Stream", "String",
+	"StringIO", "Supervisor", "SyntaxError", "System", "SystemLimitError", "Task", "Time",
+	"TokenMissingError", "TryClauseError", "Tuple", "URI", "UndefinedFunctionError",
+	"UnicodeConversionError", "Version", "WithClauseError",
 }
 
 func isStdlibModule(mod string) bool {

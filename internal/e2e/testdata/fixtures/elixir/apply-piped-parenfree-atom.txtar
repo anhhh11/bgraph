@@ -1,0 +1,47 @@
+Piped apply, paren-free apply, and :Elixir.<Mod> atom references select dependent tests accurately.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: []]
+end
+-- base/lib/helper.ex --
+defmodule Demo.Helper do
+  def run, do: :ok
+end
+-- base/lib/atom_caller.ex --
+defmodule Demo.AtomCaller do
+  def call, do: apply(:"Elixir.Demo.Helper", :run, [])
+end
+-- base/lib/piped_caller.ex --
+defmodule Demo.PipedCaller do
+  def call(mod), do: mod |> apply(:run, [])
+end
+-- base/lib/other.ex --
+defmodule Demo.Other do
+  def v, do: 1
+end
+-- base/test/atom_caller_test.exs --
+defmodule Demo.AtomCallerTest do
+  use ExUnit.Case
+  test "call", do: assert Demo.AtomCaller.call() == :ok
+end
+-- base/test/piped_caller_test.exs --
+defmodule Demo.PipedCallerTest do
+  use ExUnit.Case
+  test "piped", do: assert Demo.PipedCaller.call(Demo.Helper) == :ok
+end
+-- base/test/other_test.exs --
+defmodule Demo.OtherTest do
+  use ExUnit.Case
+  test "v", do: assert Demo.Other.v() == 1
+end
+-- head/lib/helper.ex --
+defmodule Demo.Helper do
+  def run, do: :ok2
+end
+-- want --
+scope graph
+widen dynamic_import
+select test/atom_caller_test.exs
+select test/piped_caller_test.exs
+noselect test/other_test.exs

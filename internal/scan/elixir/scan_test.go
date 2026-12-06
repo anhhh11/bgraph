@@ -2,6 +2,7 @@ package elixir
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -256,5 +257,150 @@ end
 	}
 	if hasSpec("Demo.UppercaseSigilIgnored") {
 		t.Errorf("uppercase ~S sigil should not interpolate: %+v", got.Imports)
+	}
+}
+
+func TestStdlibRootsSorted(t *testing.T) {
+	if !slices.IsSorted(stdlibRoots) {
+		t.Fatalf("stdlibRoots is not sorted: %v", stdlibRoots)
+	}
+	for _, mod := range []string{"Any", "BitString", "Config", "EEx", "Exception", "ArgumentError", "KeyError", "UndefinedFunctionError", "WithClauseError"} {
+		if !isStdlibModule(mod) {
+			t.Errorf("expected %q to be recognized as stdlib", mod)
+		}
+	}
+}
+
+func TestScanApplyFormsElixirAtomsAndUnquote(t *testing.T) {
+	src := `
+defmodule Demo.Dispatch do
+  def apply(a, b, c), do: {a, b, c}
+
+  def paren_free(mod), do: apply mod, :run, []
+  def kernel_paren_free(mod), do: Kernel.apply mod, :run, []
+  def piped_dyn(mod), do: mod |> apply(:run, [])
+  def piped_kernel(mod), do: mod |> Kernel.apply(:run, [])
+  def piped_static, do: Demo.Worker |> apply(:run, [])
+  def atom_elixir, do: apply(:"Elixir.Demo.HelperA", :run, [])
+  def bare_atom_elixir, do: apply(:Elixir.Demo.HelperB, :run, [])
+  def direct_atom_call, do: :Elixir.Demo.DirectAtom.go()
+  def interp_atom(x), do: apply(:"Elixir.Demo.#{x}", :run, [])
+  def erlang_atom, do: apply(:erlang, :node, [])
+  defmacro call_unquoted(mod) do
+    quote do
+      unquote(mod).run(1)
+    end
+  end
+end
+`
+	got := Scan([]byte(src))
+	if got.Uncertain {
+		t.Fatalf("unexpected uncertain: %s", got.UncertainReason)
+	}
+	count := func(kind model.ImportKind, spec string, dyn bool) int {
+		n := 0
+		for _, r := range got.Imports {
+			if r.Kind == kind && r.Spec == spec && r.Dynamic == dyn {
+				n++
+			}
+		}
+		return n
+	}
+	if n := count(model.ImportElixirDynamic, "apply", true); n != 5 {
+		t.Errorf("dynamic apply count = %d, want 5 (paren_free, kernel_paren_free, piped_dyn, piped_kernel, interp_atom); imports=%+v", n, got.Imports)
+	}
+	if n := count(model.ImportElixirDynamic, "unquote", true); n != 1 {
+		t.Errorf("dynamic unquote count = %d, want 1; imports=%+v", n, got.Imports)
+	}
+	for _, spec := range []string{"Demo.Worker", "Demo.HelperA", "Demo.HelperB", "Demo.DirectAtom"} {
+		if count(model.ImportElixirRef, spec, false) == 0 {
+			t.Errorf("missing static Elixir ref %q in %+v", spec, got.Imports)
+		}
+	}
+}
+
+func TestScanInlineDefmoduleScopeAndInterpolationSafety(t *testing.T) {
+	src := `
+defmodule Outer do
+  alias MyApp.Real, as: X
+  defmodule Inner, do: (alias MyApp.Fake, as: X; X.from_inner())
+  def run do
+    _ = "#{alias MyApp.Leaked, as: X; ~s(brace}inside); """
+    heredoc
+    """; X.from_interp()}"
+    X.from_outer()
+  end
+end
+`
+	got := Scan([]byte(src))
+	if got.Uncertain {
+		t.Fatalf("unexpected uncertain: %s", got.UncertainReason)
+	}
+	if HasInterpolation(`~S"#{x}"`) {
+		t.Error("HasInterpolation must be false for uppercase ~S sigil")
+	}
+	if HasInterpolation(`"escaped \#{x}"`) {
+		t.Error("HasInterpolation must be false for escaped \\#{x}")
+	}
+	if !HasInterpolation(`"real #{x}"`) || !HasInterpolation(`~s(real #{x})`) {
+		t.Error("HasInterpolation must be true for interpolating string and lowercase sigil")
+	}
+	var refs []string
+	for _, r := range got.Imports {
+		if r.Kind == model.ImportElixirRef {
+			refs = append(refs, r.Spec)
+		}
+	}
+	for _, want := range []string{"MyApp.Fake", "MyApp.Leaked", "MyApp.Real"} {
+		if !slices.Contains(refs, want) {
+			t.Errorf("missing expected scoped ref %q in %v", want, refs)
+		}
+	}
+	// Last ref (`X.from_outer()`) must resolve to MyApp.Real (neither Inner nor interpolation leaked X).
+	if len(refs) == 0 || refs[len(refs)-1] != "MyApp.Real" {
+		t.Fatalf("last ref = %v, want MyApp.Real (outer alias must not be corrupted)", refs)
+	}
+}
+
+func TestScanEExAndEmbedTemplates(t *testing.T) {
+	src := `
+defmodule Demo.PageHTML do
+  EEx.function_from_file(:def, :render, Path.join(__DIR__, "page.html.eex"), [:x])
+  embed_templates "page_html/*"
+  embed_templates "layouts/*", root: "templates"
+
+  def dyn(p) do
+    EEx.eval_file("priv/static.eex", [])
+    EEx.eval_file(p, [])
+    embed_templates p
+  end
+end
+`
+	got := Scan([]byte(src))
+	if got.Uncertain {
+		t.Fatalf("unexpected uncertain: %s", got.UncertainReason)
+	}
+	has := func(spec, suffix string, dyn bool) bool {
+		for _, r := range got.Imports {
+			if r.Kind == model.ImportElixirResource && r.Spec == spec && r.Suffix == suffix && r.Dynamic == dyn {
+				return true
+			}
+		}
+		return false
+	}
+	for _, w := range []struct {
+		spec, suffix string
+		dyn          bool
+	}{
+		{"page.html.eex", "rel", false},
+		{"page_html/*", "glob_rel", false},
+		{"templates/layouts/*", "glob_rel", false},
+		{"priv/static.eex", "root", false},
+		{"EEx.eval_file", "", true},
+		{"embed_templates", "", true},
+	} {
+		if !has(w.spec, w.suffix, w.dyn) {
+			t.Errorf("missing resource (%q, suffix=%q, dyn=%v) in %+v", w.spec, w.suffix, w.dyn, got.Imports)
+		}
 	}
 }

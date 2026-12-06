@@ -37,6 +37,7 @@ import (
 	"strings"
 
 	"github.com/qxbao/bgraph/internal/eco"
+	"github.com/qxbao/bgraph/internal/glob"
 	"github.com/qxbao/bgraph/internal/model"
 	"github.com/qxbao/bgraph/internal/tree"
 )
@@ -70,14 +71,12 @@ type builder struct {
 	r  *repo
 	a  *eco.Analysis
 
-	foreign map[string]bool // dirs holding another ecosystem's manifest
-	exDirs  map[string]bool // dirs having an .ex/.exs file below them
-
 	scans      map[string]model.ScanResult
 	modFiles   map[string]map[string][]string // projDir → module → files
 	protoImpls map[string]map[string][]string // projDir → protocol → defimpl files
 	forImpls   map[string]map[string][]string // projDir → target module → defimpl files
 	roots      map[string]map[string]bool     // projDir → top-level module namespace segments
+	prefixes   map[string]map[string]bool     // projDir → strict dotted prefixes of defined modules
 
 	seenEdge map[edgeKey]bool
 	seenUnr  map[string]bool
@@ -96,13 +95,12 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 		sc:         sc,
 		r:          r,
 		a:          a,
-		foreign:    map[string]bool{},
-		exDirs:     map[string]bool{},
 		scans:      map[string]model.ScanResult{},
 		modFiles:   map[string]map[string][]string{},
 		protoImpls: map[string]map[string][]string{},
 		forImpls:   map[string]map[string][]string{},
 		roots:      map[string]map[string]bool{},
+		prefixes:   map[string]map[string]bool{},
 		seenEdge:   map[edgeKey]bool{},
 		seenUnr:    map[string]bool{},
 	}
@@ -115,12 +113,13 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 		b.protoImpls[d] = map[string][]string{}
 		b.forImpls[d] = map[string][]string{}
 		b.roots[d] = map[string]bool{}
+		b.prefixes[d] = map[string]bool{}
 		if p.app != "" {
 			b.roots[d][camelCase(p.app)] = true
 		}
 	}
 
-	// Pass 1: discover foreign subtrees, partition .ex/.exs files by nearest Mix project, and assign roles.
+	// Pass 1: partition .ex/.exs files by nearest Mix project and assign roles.
 	projFiles := map[string][]string{}
 	var orphanFiles []string
 	var nonElixirFiles []string
@@ -131,16 +130,7 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 		}
 		base := path.Base(f)
 		dir := path.Dir(f)
-		if foreignManifests[base] || strings.HasSuffix(base, ".csproj") || strings.HasSuffix(base, ".fsproj") {
-			b.foreign[dir] = true
-		}
 		if isElixirFile(f) {
-			for d := dir; !b.exDirs[d]; d = path.Dir(d) {
-				b.exDirs[d] = true
-				if d == "." || d == "" || d == "/" {
-					break
-				}
-			}
 			p := r.nearest(dir)
 			if p == nil {
 				orphanFiles = append(orphanFiles, f)
@@ -173,10 +163,13 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 			continue
 		}
 		p := r.nearest(dir)
-		if p == nil || !b.inElixir(f, p.dir) {
+		if p == nil || !r.inElixir(f, p.dir) {
 			continue
 		}
-		if isTemplateExt(f) || inTestDir(f, p) {
+		switch {
+		case isErlangSrc(f, p):
+			a.Roles[f] = model.RoleSource
+		case isTemplateExt(f) || inPrivDir(f, p) || inTestDir(f, p):
 			a.Roles[f] = model.RoleData
 		}
 	}
@@ -198,6 +191,14 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 					root, _, _ := strings.Cut(m, ".")
 					if root != "" {
 						b.roots[d][root] = true
+					}
+					for idx := strings.IndexByte(m, '.'); idx >= 0; {
+						b.prefixes[d][m[:idx]] = true
+						next := strings.IndexByte(m[idx+1:], '.')
+						if next < 0 {
+							break
+						}
+						idx += 1 + next
 					}
 				}
 				for _, im := range sr.Elixir.Impls {
@@ -232,13 +233,17 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 	// Also emit edges/unresolveds for orphan .ex/.exs files (outside every Mix project) in case a test loads them.
 	if len(orphanFiles) > 0 {
 		allRoots := map[string]bool{}
+		allPrefixes := map[string]bool{}
 		for _, d := range dirs {
 			for rt := range b.roots[d] {
 				allRoots[rt] = true
 			}
+			for pf := range b.prefixes[d] {
+				allPrefixes[pf] = true
+			}
 		}
 		for _, f := range orphanFiles {
-			b.emitFileEdges(f, ".", ".", dirs, allRoots, true)
+			b.emitFileEdges(f, ".", ".", dirs, allRoots, allPrefixes, true)
 		}
 	}
 
@@ -259,12 +264,16 @@ func (b *builder) buildProject(p *project, files []string) {
 	visible := b.r.visibleProjects(p)
 	scopeDir := b.scopeDirFor(p, visible)
 
-	// Build union of known in-repo root namespaces and check whether any visible project has external deps.
+	// Build union of known in-repo root namespaces / prefixes and check whether any visible project has external deps.
 	visRoots := map[string]bool{}
+	visPrefixes := map[string]bool{}
 	anyExtDeps := false
 	for _, vd := range visible {
 		for rt := range b.roots[vd] {
 			visRoots[rt] = true
+		}
+		for pf := range b.prefixes[vd] {
+			visPrefixes[pf] = true
 		}
 		if vp := b.r.projs[vd]; vp != nil && vp.hasExternalDeps {
 			anyExtDeps = true
@@ -324,11 +333,11 @@ func (b *builder) buildProject(p *project, files []string) {
 
 	// Emit module, protocol, resource, and dynamic edges for every Elixir file in p.
 	for _, f := range files {
-		b.emitFileEdges(f, p.dir, scopeDir, visible, visRoots, anyExtDeps)
+		b.emitFileEdges(f, p.dir, scopeDir, visible, visRoots, visPrefixes, anyExtDeps)
 	}
 }
 
-func (b *builder) emitFileEdges(f, projDir, scopeDir string, visible []string, visRoots map[string]bool, anyExtDeps bool) {
+func (b *builder) emitFileEdges(f, projDir, scopeDir string, visible []string, visRoots, visPrefixes map[string]bool, anyExtDeps bool) {
 	sr := b.scans[f]
 	if sr.Uncertain {
 		b.unresolved(model.Unresolved{
@@ -360,9 +369,18 @@ func (b *builder) emitFileEdges(f, projDir, scopeDir string, visible []string, v
 				continue
 			}
 			resolved := b.linkModule(f, ref.Spec, ref.Line, visible)
-			if !resolved && ref.Kind == model.ImportElixirUse {
+			if !resolved {
+				// Pure namespace prefix aliases (`alias Demo.Core` when `Demo.Core.Math` exists) bind only a lexical
+				// prefix and do not require `Demo.Core` to be a module itself.
+				if ref.Kind == model.ImportElixirAlias && visPrefixes[ref.Spec] {
+					continue
+				}
 				root, _, _ := strings.Cut(ref.Spec, ".")
 				if visRoots[root] || !anyExtDeps {
+					detail := "unresolved Elixir module reference (may be macro-generated)"
+					if ref.Kind == model.ImportElixirUse {
+						detail = "unresolved use target (may be macro-generated)"
+					}
 					b.unresolved(model.Unresolved{
 						File:         f,
 						Spec:         ref.Spec,
@@ -372,23 +390,58 @@ func (b *builder) emitFileEdges(f, projDir, scopeDir string, visible []string, v
 						ScopeDir:     scopeDir,
 						TriggerGlobs: elixirTriggers,
 						SkipTests:    true,
-						Detail:       "unresolved use target (may be macro-generated)",
+						Detail:       detail,
 					})
 				}
 			}
 
 		case model.ImportElixirResource:
 			if ref.Dynamic {
+				spec := ref.Spec
+				if spec == "" {
+					spec = "resource"
+				}
 				b.unresolved(model.Unresolved{
 					File:      f,
-					Spec:      "resource",
+					Spec:      spec,
 					Class:     model.UnresolvedDynamic,
 					Line:      ref.Line,
 					ScopeTier: model.TierModule,
 					ScopeDir:  scopeDir,
 					SkipTests: true,
-					Detail:    "computed @external_resource or Code file path",
+					Detail:    "computed @external_resource, template, or Code file path",
 				})
+				continue
+			}
+			if ref.Suffix == "glob_rel" {
+				pat := path.Clean(path.Join(path.Dir(f), ref.Spec))
+				if outside(pat) {
+					b.unresolved(model.Unresolved{
+						File:      f,
+						Spec:      ref.Spec,
+						Class:     model.UnresolvedUnknown,
+						Line:      ref.Line,
+						ScopeTier: model.TierModule,
+						ScopeDir:  scopeDir,
+						SkipTests: true,
+						Detail:    "embed_templates pattern escapes repository",
+					})
+					continue
+				}
+				if _, err := glob.Compile(pat); err != nil {
+					b.unresolved(model.Unresolved{
+						File:      f,
+						Spec:      ref.Spec,
+						Class:     model.UnresolvedDynamic,
+						Line:      ref.Line,
+						ScopeTier: model.TierModule,
+						ScopeDir:  scopeDir,
+						SkipTests: true,
+						Detail:    "embed_templates pattern cannot be compiled: " + err.Error(),
+					})
+					continue
+				}
+				b.edge(f, pat, model.EdgePattern, ref.Spec, ref.Line)
 				continue
 			}
 			var target string
@@ -479,19 +532,6 @@ func (b *builder) scopeDirFor(p *project, visible []string) string {
 	return scope
 }
 
-// inElixir reports whether f inside projDir is NOT inside a foreign-manifest subtree with no Elixir files.
-func (b *builder) inElixir(f, projDir string) bool {
-	for d := path.Dir(f); eco.Within(d, projDir); d = path.Dir(d) {
-		if b.foreign[d] && !b.exDirs[d] {
-			return false
-		}
-		if d == projDir || d == "." || d == "" {
-			break
-		}
-	}
-	return true
-}
-
 func (b *builder) edge(from, to string, kind model.EdgeKind, spec string, line int) {
 	if from == to {
 		return
@@ -524,6 +564,18 @@ func isTemplateExt(f string) bool {
 		return true
 	}
 	return false
+}
+
+func isErlangSrc(f string, p *project) bool {
+	switch path.Ext(f) {
+	case ".erl", ".hrl", ".xrl", ".yrl":
+		return eco.Within(f, joinDir(p.dir, "src"))
+	}
+	return false
+}
+
+func inPrivDir(f string, p *project) bool {
+	return eco.Within(f, joinDir(p.dir, "priv"))
 }
 
 func isHarmlessConfig(base string) bool {
@@ -571,8 +623,11 @@ func isTestSupport(f string, p *project) bool {
 		}
 	}
 	for _, ep := range p.elixircPaths {
+		if ep == "" || ep == "." || ep == "lib" {
+			continue
+		}
 		ed := joinDir(p.dir, ep)
-		if eco.Within(f, ed) && inTestDir(f, p) {
+		if eco.Within(f, ed) {
 			return true
 		}
 	}

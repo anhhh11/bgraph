@@ -248,3 +248,112 @@ end`,
 		}
 	}
 }
+
+func TestComputedDepsMakesMixExsOpaque(t *testing.T) {
+	opaqueCases := map[string]string{
+		"module call": `defmodule A.MixProject do
+  use Mix.Project
+  def project, do: [app: :a, deps: SharedDeps.list()]
+end`,
+		"module attr": `defmodule A.MixProject do
+  use Mix.Project
+  @deps [{:core, in_umbrella: true}]
+  def project, do: [app: :a, deps: @deps]
+end`,
+		"unknown concat": `defmodule A.MixProject do
+  use Mix.Project
+  def project, do: [app: :a, deps: deps()]
+  defp deps do
+    [{:jason, "~> 1.4"}] ++ ExtraDeps.more()
+  end
+end`,
+		"missing local helper": `defmodule A.MixProject do
+  use Mix.Project
+  def project, do: [app: :a, deps: deps()]
+  defp deps, do: [{:jason, "~> 1.4"}] ++ undefined_helper()
+end`,
+	}
+	for name, mixSrc := range opaqueCases {
+		t.Run(name, func(t *testing.T) {
+			tr := tree.NewMapTree(map[string]string{
+				"mix.exs":         mixSrc,
+				"test/a_test.exs": `defmodule ATest do use ExUnit.Case end`,
+			})
+			a, err := New().Analyze(context.Background(), tr, scancache.New())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(a.Tests) != 1 || !a.Tests[0].Whole || a.Tests[0].ID != WholeUnitID(".") {
+				t.Fatalf("expected opaque Whole unit, got %+v", a.Tests)
+			}
+		})
+	}
+
+	// Valid static local helper `++` concatenation must NOT be opaque.
+	trStatic := tree.NewMapTree(map[string]string{
+		"mix.exs": `defmodule A.MixProject do
+  use Mix.Project
+  def project, do: [app: :a, deps: deps()]
+  defp deps do
+    [{:jason, "~> 1.4"}] ++ dev_deps()
+  end
+  defp dev_deps, do: [{:credo, "~> 1.7"}]
+end`,
+		"test/a_test.exs": `defmodule ATest do use ExUnit.Case end`,
+	})
+	a, err := New().Analyze(context.Background(), trStatic, scancache.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Tests) != 1 || a.Tests[0].Whole || a.Tests[0].ID != "test/a_test.exs" {
+		t.Fatalf("expected selective unit for static helper concat, got %+v", a.Tests)
+	}
+}
+
+func TestNonTestElixircPathsAndUnresolvedRepoRefs(t *testing.T) {
+	tr := tree.NewMapTree(map[string]string{
+		"mix.exs": `defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, elixirc_paths: elixirc_paths(Mix.env()), deps: [{:jason, "~> 1.4"}]]
+  defp elixirc_paths(:test), do: ["lib", "support"]
+  defp elixirc_paths(_), do: ["lib"]
+end`,
+		"support/helper.ex": `defmodule Demo.SupportHelper do def ok, do: :ok end`,
+		"lib/core/math.ex":  `defmodule Demo.Core.Math do def add(a, b), do: a + b end`,
+		"lib/caller.ex": `defmodule Demo.Caller do
+  alias Demo.Core
+  def a, do: Core.Math.add(1, 2)
+  def b, do: Demo.GeneratedByMacro.run()
+  def c, do: Jason.encode!(%{})
+end`,
+		"test/a_test.exs": `defmodule ATest do use ExUnit.Case; test "a", do: Demo.Caller.a() end`,
+	})
+	a, err := New().Analyze(context.Background(), tr, scancache.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasEdge := false
+	for _, e := range a.Edges {
+		if e.From == "test/a_test.exs" && e.To == "support/helper.ex" && e.Kind == model.EdgeImplicit {
+			hasEdge = true
+		}
+	}
+	if !hasEdge {
+		t.Fatalf("expected EdgeImplicit test/a_test.exs -> support/helper.ex from elixirc_paths(:test); edges=%+v", a.Edges)
+	}
+	sawMacroGen := false
+	for _, u := range a.Unresolved {
+		if u.Spec == "Demo.Core" {
+			t.Errorf("prefix alias Demo.Core should not emit unresolved: %+v", u)
+		}
+		if u.Spec == "Jason" {
+			t.Errorf("external dep Jason should not emit unresolved: %+v", u)
+		}
+		if u.Spec == "Demo.GeneratedByMacro" && u.Class == model.UnresolvedUnknown {
+			sawMacroGen = true
+		}
+	}
+	if !sawMacroGen {
+		t.Fatalf("expected UnresolvedUnknown for Demo.GeneratedByMacro in %+v", a.Unresolved)
+	}
+}

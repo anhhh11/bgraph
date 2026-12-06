@@ -40,23 +40,27 @@ matches `test_pattern` (default `"*_test.exs"`), and is neither `test_helper.exs
 (`test/support/` or a test-scoped `elixirc_paths` directory).
 
 **Whole-project unit.** When `mix.exs` cannot be lexed cleanly or uses computed (non-literal) `apps_path`, `test_paths`,
-`test_pattern`, or `path:` dependencies, the project gets a single whole-suite unit `<elixir-all-tests:DIR>` (`Whole:
-true`) instead of individual file units. It is selected whenever anything is selected or widened.
+`test_pattern`, `deps:` (expressions outside literal dep tuples and local helper concatenations), or `path:`
+dependencies, the project gets a single whole-suite unit `<elixir-all-tests:DIR>` (`Whole: true`) instead of individual
+file units. It is selected whenever anything is selected or widened.
 
 ## What a unit depends on
 
-- **Test infrastructure.** Every test unit in a Mix project depends implicitly on `<test_path>/test_helper.exs` and all
-  `.ex`/`.exs` files under `<test_path>/support/` (plus any literal test-scoped `elixirc_paths` directory).
+- **Test infrastructure.** Every test unit in a Mix project depends implicitly on `<test_path>/test_helper.exs`, all
+  `.ex`/`.exs` files under `<test_path>/support/`, and any non-`lib` directories listed in literal `elixirc_paths`
+  clauses (including directories outside `test/`, such as `support/`).
 - **Module references.** `alias` (including multi-alias `alias Foo.{A, B}` and `as:` short aliases, scoped per
-  `defmodule`), `import`, `require`, `use`, `defdelegate ..., to:`, `@behaviour`/`@behavior`/`@impl`, structs
-  (`%Foo.Bar{}`), qualified calls (`Foo.Bar.baz()`), bare module aliases, and static `Module.concat` / 3-arity `apply`
-  link to every file defining that module (`defmodule` / `defprotocol`) in the project and its transitive visible
+  `defmodule` including one-line `defmodule ..., do:`), `import`, `require`, `use`, `defdelegate ..., to:`,
+  `@behaviour`/`@behavior`/`@impl`, structs (`%Foo.Bar{}`), qualified calls (`Foo.Bar.baz()`), bare module aliases,
+  `:Elixir.<Mod>` atoms, module calls inside `#{...}` string/sigil interpolations, and static `Module.concat` / 3-arity
+  `apply` link to every file defining that module (`defmodule` / `defprotocol`) in the project and its transitive visible
   `in_umbrella` and `path:` dependencies.
 - **Protocol implementations.** `defimpl Proto, for: Target` (single target or list of targets) is indexed by both
   `Proto` and `Target`: callers referencing either the protocol or an implemented struct depend on the `defimpl` file.
-- **Compile-time resources and script loads.** `@external_resource`, `Code.require_file`, and `Code.eval_file` with a
-  literal path or `Path.join` / `Path.expand` anchored at `__DIR__` emit `fixture_data` edges (or `import` edges for
-  `.ex`/`.exs` files).
+- **Compile-time resources, templates, and script loads.** `@external_resource`, `Code.require_file`, `Code.eval_file`,
+  `EEx.eval_file`, and `EEx.function_from_file` with a literal path or `Path.join` / `Path.expand` anchored at `__DIR__`
+  emit `fixture_data` edges (or `import` edges for `.ex`/`.exs` files). Phoenix `embed_templates "page_html/*"` (with
+  optional literal `root:`) emits a `pattern` edge relative to the declaring file.
 
 ## Changes to manifests, configuration and lockfiles
 
@@ -69,6 +73,8 @@ true`) instead of individual file units. It is selected whenever anything is sel
 | `mix.lock` | `module`, `lock_changed` at L0: every Mix project sharing the lockfile, umbrella children, and transitive consumers |
 | `config/*.exs` (or custom `config_path`), comment-only edit | none |
 | `config/*.exs` (or custom `config_path`), semantic change | `module`, `test_config_changed`: every owning Mix project, umbrella children, and transitive consumers |
+| `src/**/*.{erl,hrl,xrl,yrl}` under a Mix project | `module`, `unknown_file`: the project, umbrella children, and transitive `in_umbrella` / `path:` consumers |
+| Unreferenced templates (`.eex`, `.heex`, `.leex`, `.sface`) or `priv/**` assets under a Mix project | `module`, `unreferenced_file`: the project, umbrella children, and transitive `in_umbrella` / `path:` consumers (files wired via `@external_resource`, `EEx.*_file`, or `embed_templates` stay selective) |
 | `.formatter.exs`, `.credo.exs`, `.dialyzer_ignore.exs` at a project root | none |
 
 All Elixir manifest, lockfile, and configuration widenings set `Eco = "elixir"` and exact project scope (`Exact: true`)
@@ -79,9 +85,9 @@ unless the manifest itself is unreadable.
 | Situation | Effect |
 |---|---|
 | Dynamic `use <expr>` | `dynamic_import` at module tier scoped to the project/umbrella (`**/*.ex`, `**/*.exs`; unreferenced test files skipped) |
-| Unresolved static `use Mod` matching a visible repository module namespace (or in a project with no external deps) | `unknown_import` at module tier (`**/*.ex`, `**/*.exs`; may be macro-generated) |
-| Dynamic `Module.concat` / `Module.safe_concat`, 3-arity `apply` with a non-literal module, or `Code.compile_file` / `eval_string` / `eval_quoted` | `dynamic_import` at module tier scoped to the project/umbrella (`**/*.ex`, `**/*.exs`; unreferenced test files skipped) |
-| Computed `@external_resource`, `Code.require_file`, or `Code.eval_file` path | `dynamic_import` at module tier without extension filter (can read non-Elixir data files) |
+| Unresolved module reference (`alias`/`import`/`require`/`use`/call) matching a visible repository module namespace (or in a project with no external deps), excluding pure prefix `alias` | `unknown_import` at module tier (`**/*.ex`, `**/*.exs`; may be macro-generated) |
+| Dynamic `Module.concat` / `Module.safe_concat`, 3-arity `apply` (parenthesized, parenthesis-free, or piped) with a non-literal or interpolated module, `unquote(mod).fun()`, or `Code.compile_file` / `eval_string` / `eval_quoted` | `dynamic_import` at module tier scoped to the project/umbrella (`**/*.ex`, `**/*.exs`; unreferenced test files skipped) |
+| Computed `@external_resource`, `Code.require_file`, `Code.eval_file`, `EEx.eval_file`, `EEx.function_from_file`, or `embed_templates` path | `dynamic_import` at module tier without extension filter (can read non-Elixir data files) |
 | Unterminated string/heredoc/sigil, unbalanced brackets, invalid UTF-8, or oversized file | `uncertain_scan` at module tier (`**/*.ex`, `**/*.exs`; also fires on test files) |
 | `.ex`/`.exs` file outside every Mix project in a repository that has a `mix.exs` | `full`, `unreferenced_file` unless referenced in the graph |
 
@@ -111,14 +117,15 @@ such as `<elixir-all-tests:apps/core>`. A target that matches no unit makes the 
 ## Known gaps and over-selection
 
 - `mix.lock` is handled at L0: any lockfile change selects every Elixir project sharing that lockfile.
-- Every `.ex`/`.exs` file under `test/support/` (and literal test-scoped `elixirc_paths`) is linked implicitly to every
+- Every `.ex`/`.exs` file under `test/support/` (and non-`lib` literal `elixirc_paths`) is linked implicitly to every
   test in that Mix project, so editing a support helper selects all tests of that project.
-- Macro-generated modules (`defmodule unquote(name)`) cannot be resolved statically; `use` targeting an unresolved
-  in-repository namespace widens conservatively.
-- Unreferenced templates (`.eex`, `.heex`, `.leex`, `.sface`) and test data files are marked as `data` nodes so edits
-  widen to their project via `unreferenced_file` unless wired via `@external_resource` or a `[[rule]]`.
-- `mix.exs` dependencies built dynamically outside `deps` / `*_deps` helpers are not evaluated; declare non-obvious
-  links with `[[rule]]`.
+- Macro-generated modules (`defmodule unquote(name)`) cannot be resolved statically; unresolved references targeting an
+  in-repository namespace (or any project with no external dependencies) and `unquote(mod).fun()` widen conservatively.
+- Mix-compiled Erlang/Leex/Yecc sources (`src/**/*.{erl,hrl,xrl,yrl}`) and unreferenced templates (`.eex`, `.heex`,
+  `.leex`, `.sface`) or `priv/**` assets widen to their project and transitive `in_umbrella` / `path:` consumers unless
+  wired via `@external_resource`, `EEx.*_file`, `embed_templates`, or a `[[rule]]`.
+- `mix.exs` dependencies built by expressions outside literal dep tuples and local helper concatenations fall back to
+  a whole-project `<elixir-all-tests:DIR>` unit.
 
 ## See also
 
