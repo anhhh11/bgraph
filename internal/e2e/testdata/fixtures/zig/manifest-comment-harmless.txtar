@@ -1,0 +1,19 @@
+Comment-only change in build.zig selects no tests.
+-- base/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addTest(.{ .root_source_file = b.path("src/a_test.zig") });
+}
+-- base/src/a_test.zig --
+test "a" {}
+-- head/build.zig --
+// Updated comment only.
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addTest(.{ .root_source_file = b.path("src/a_test.zig") });
+}
+-- want --
+scope none
+nowiden manifest_changed
+noselect zig:.::test:src/a_test.zig
+notfull

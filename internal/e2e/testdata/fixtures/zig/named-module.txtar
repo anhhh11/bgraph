@@ -1,0 +1,44 @@
+Named module wired in build.zig and local build.zig.zon path dependency select dependent tests only.
+-- base/build.zig.zon --
+.{
+    .name = .app,
+    .version = "0.1.0",
+    .dependencies = .{
+        .shared = .{ .path = "packages/shared" },
+    },
+}
+-- base/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const shared_dep = b.dependency("shared", .{});
+    const core = b.addModule("core", .{ .root_source_file = b.path("src/core.zig") });
+    const t_core = b.addTest(.{ .root_source_file = b.path("src/core_test.zig") });
+    t_core.root_module.addImport("core", core);
+    t_core.root_module.addImport("shared", shared_dep.module("shared"));
+    const t_other = b.addTest(.{ .root_source_file = b.path("src/other_test.zig") });
+    const step = b.step("test", "Run tests");
+    step.dependOn(&b.addRunArtifact(t_core).step);
+    step.dependOn(&b.addRunArtifact(t_other).step);
+}
+-- base/src/core.zig --
+pub fn num() i32 { return 1; }
+-- base/src/core_test.zig --
+const core = @import("core");
+const shared = @import("shared");
+test "core" { _ = core.num(); _ = shared.k; }
+-- base/src/other_test.zig --
+test "other" {}
+-- base/packages/shared/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addModule("shared", .{ .root_source_file = b.path("src/lib.zig") });
+}
+-- base/packages/shared/src/lib.zig --
+pub const k: i32 = 10;
+-- head/packages/shared/src/lib.zig --
+pub const k: i32 = 20;
+-- want --
+scope graph
+select zig:.::test:src/core_test.zig
+noselect zig:.::test:src/other_test.zig
+notfull

@@ -17,7 +17,7 @@ import (
 )
 
 // SupportedEcosystems lists all language ecosystems analyzed by bgraph, in analyzer order.
-var SupportedEcosystems = []string{"node", "rust", "python", "dotnet", "jvm", "go", "php", "ruby", "swift", "cpp", "dart"}
+var SupportedEcosystems = []string{"node", "rust", "python", "dotnet", "jvm", "go", "php", "ruby", "swift", "cpp", "dart", "zig"}
 
 // SuggestRule returns a bgraph.toml snippet ([[config]], [[dynamic]] or [[rule]]) that can narrow or acknowledge u,
 // or "" when u is already a diagnostic on bgraph.toml itself.

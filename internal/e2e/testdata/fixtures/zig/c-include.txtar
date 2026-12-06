@@ -1,0 +1,25 @@
+@cImport / @cInclude resolves local headers via addIncludePath without selecting unrelated tests.
+-- base/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const t_c = b.addTest(.{ .root_source_file = b.path("src/ffi_test.zig") });
+    t_c.addIncludePath(b.path("include"));
+    const t_pure = b.addTest(.{ .root_source_file = b.path("src/pure_test.zig") });
+    _ = t_pure;
+}
+-- base/include/calc.h --
+#define FACTOR 2
+-- base/src/ffi_test.zig --
+const c = @cImport({
+    @cInclude("calc.h");
+});
+test "ffi" { _ = c; }
+-- base/src/pure_test.zig --
+test "pure" {}
+-- head/include/calc.h --
+#define FACTOR 3
+-- want --
+scope graph
+select zig:.::test:src/ffi_test.zig
+noselect zig:.::test:src/pure_test.zig
+notfull

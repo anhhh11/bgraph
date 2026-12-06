@@ -1,0 +1,27 @@
+Direct relative @import selects only the dependent Zig test root.
+-- base/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const t_math = b.addTest(.{ .root_source_file = b.path("src/math_test.zig") });
+    const t_str = b.addTest(.{ .root_source_file = b.path("src/str_test.zig") });
+    const step = b.step("test", "Run tests");
+    step.dependOn(&b.addRunArtifact(t_math).step);
+    step.dependOn(&b.addRunArtifact(t_str).step);
+}
+-- base/src/math.zig --
+pub fn add(a: i32, b: i32) i32 { return a + b; }
+-- base/src/str.zig --
+pub fn len(s: []const u8) usize { return s.len; }
+-- base/src/math_test.zig --
+const math = @import("./math.zig");
+test "add" { _ = math.add(1, 2); }
+-- base/src/str_test.zig --
+const str = @import("./str.zig");
+test "len" { _ = str.len("hi"); }
+-- head/src/math.zig --
+pub fn add(a: i32, b: i32) i32 { return a + b + 1; }
+-- want --
+scope graph
+select zig:.::test:src/math_test.zig
+noselect zig:.::test:src/str_test.zig
+notfull
