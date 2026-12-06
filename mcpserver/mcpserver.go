@@ -1,6 +1,7 @@
-// Package mcpserver serves bgraph's agent tools (package agent: affected_tests, test_commands, dependents_of and
-// explain_selection) over the Model Context Protocol with the official Go SDK (docs/cli.md, mcp). The server keeps one
-// *bgraph.Index open for the whole session, so the scan cache and the analysis memo stay warm.
+// Package mcpserver serves bgraph's agent tools (package agent: affected_tests, test_commands, dependents_of,
+// explain_selection, unresolved_imports and repo_status) over the Model Context Protocol with the official Go SDK
+// (docs/agents.md). The server keeps one *bgraph.Index open for the whole session, so the scan cache and the analysis memo
+// stay warm.
 //
 // A host that already runs its own MCP server can register the same tools with AddTools, or serve agent.Specs and
 // agent.Tools.Call with any other implementation.
