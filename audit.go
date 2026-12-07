@@ -10,6 +10,7 @@ import (
 	"github.com/qxbao/bgraph/internal/audit"
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/eco/dart"
+	"github.com/qxbao/bgraph/internal/eco/elixir"
 	"github.com/qxbao/bgraph/internal/eco/golang"
 	"github.com/qxbao/bgraph/internal/eco/node"
 	"github.com/qxbao/bgraph/internal/eco/python"
@@ -52,10 +53,10 @@ type AuditReport struct {
 // Coverage rule (fail-closed toward reporting). A failing test is covered iff:
 //   - the selection scope is full (the runner runs everything; nothing can be missed), or
 //   - runner.Commands turns the selection into a full run (unsupported runner, or a non-empty scope with no tests), or
-//   - for file-unit ecosystems (Node, Python, Ruby, Dart), the file is in Files of some SelectedTest or below one of them
-//     (a Python directory unit: pytest collection hooks), or covered by a Whole SelectedTest of its ecosystem, or
-//   - for virtual-node and package ecosystems (Go, JVM, .NET, PHP, Rust, Swift, C/C++), every candidate owning unit is
-//     selected (or covered by a Whole unit of the same ecosystem) AND, when narrowed by ClassFilter (Go functions,
+//   - for file-unit ecosystems (Node, Python, Ruby, Dart, Elixir), the file is in Files of some SelectedTest or below
+//     one of them (a Python directory unit: pytest collection hooks), or covered by a Whole SelectedTest of its ecosystem, or
+//   - for virtual-node and package ecosystems (Go, JVM, .NET, PHP, Rust, Swift, C/C++, Zig), every candidate owning unit is
+//     selected (or covered by a Whole unit of the same ecosystem) AND, when narrowed by ClassFilter (Go/Rust functions,
 //     JVM/.NET test classes, PHP test files), its sub-unit is in SelectedTest.Classes.
 //
 // Units or sub-units removed by the dynamic layer (Selection.Narrowed / ClassFilter) are not run: their failures are
@@ -125,7 +126,7 @@ func (ix *Index) auditSelection(sel Selection, full bool, total int, an *analyze
 		for _, u := range a.Tests {
 			unitEco[u.ID] = u.Eco
 			switch u.Eco {
-			case node.Name, python.Name, ruby.Name, dart.Name:
+			case node.Name, python.Name, ruby.Name, dart.Name, elixir.Name:
 				hasFileEco = true
 				if !slices.Contains(fileProjects, u.Project) {
 					fileProjects = append(fileProjects, u.Project)
