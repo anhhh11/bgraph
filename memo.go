@@ -46,6 +46,8 @@ type memo struct {
 	wtStructSig  [32]byte
 	wtByPtr      map[memoKey]*eco.Analysis // O(1) hits for active cached WorkTree pointers
 	wtByEco      map[string]*wtEcoEntry    // per-eco content-digest cache across WorkTree edits
+	// noProbe (Options.OneShot): never capture working-tree freshness probes; each snapshot is taken afresh.
+	noProbe bool
 }
 
 type memoKey struct {
@@ -181,7 +183,10 @@ func (m *memo) snapshotWithExcludes(ctx context.Context, r *gitx.Repo, base stri
 	if err != nil {
 		return gitx.Change{}, nil, err
 	}
-	probe := r.CaptureWorkTreeProbe(wt, ch, capturedAt)
+	var probe *gitx.FreshProbe
+	if !m.noProbe {
+		probe = r.CaptureWorkTreeProbe(wt, ch, capturedAt)
+	}
 	if probe == nil {
 		m.mu.Lock()
 		delete(m.wtSnaps, key)

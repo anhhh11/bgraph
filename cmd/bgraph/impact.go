@@ -69,6 +69,7 @@ func runImpact(args []string, stdout, stderr io.Writer) int {
 	ctx := context.Background()
 	ix, err := bgraph.Open(ctx, *root, bgraph.Options{
 		StateDir:       *stateDir,
+		OneShot:        true,
 		Python:         python,
 		Node:           nodeExe,
 		Ruby:           rubyExe,

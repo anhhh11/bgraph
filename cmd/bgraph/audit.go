@@ -128,7 +128,7 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ctx := context.Background()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, Cargo: *cargoExe, Dart: *dartExe, Flutter: *flutterExe, Elixir: *elixirExe, TrustNativeEnv: *trust})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, OneShot: true, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, Cargo: *cargoExe, Dart: *dartExe, Flutter: *flutterExe, Elixir: *elixirExe, TrustNativeEnv: *trust})
 	if err != nil {
 		return fail(err)
 	}

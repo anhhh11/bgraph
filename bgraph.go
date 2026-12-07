@@ -70,6 +70,11 @@ type Options struct {
 	// MemoryOnly: do not write the durable cache (tests, one-shot runs). The dynamic layer still reads and writes its records
 	// under StateDir when one is given.
 	MemoryOnly bool
+	// OneShot: the Index serves a single command and is then closed (the CLI's affected, command, impact, audit...). It skips
+	// capturing the working-tree freshness probe (a stat of every working-tree file and directory) whose only use is reusing
+	// a snapshot across later calls on the same Index; every working-tree snapshot is then taken afresh. Long-lived callers
+	// (MCP server, daemon, library users) leave it false.
+	OneShot bool
 	// Python: interpreter of the dynamic layer (docs/dynamic-layer.md §5), overriding bgraph.toml [dynamic_layer] python. A path with
 	// a separator is relative to the repo root; a bare name is looked up on PATH.
 	Python string
@@ -158,6 +163,7 @@ func Open(ctx context.Context, root string, opt Options) (*Index, error) {
 		stateDir = absState
 	}
 	ix := &Index{repo: r, cache: scancache.New(), opt: opt, stateDir: stateDir}
+	ix.memo.noProbe = opt.OneShot
 	if !opt.MemoryOnly {
 		dir := stateDir
 		if dir == "" {

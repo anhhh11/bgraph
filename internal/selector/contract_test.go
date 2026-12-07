@@ -2,6 +2,7 @@ package selector_test
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -44,6 +45,102 @@ func unitList(sel model.Selection) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+func runPolyglot(baseTree, headTree tree.Tree, changed ...selector.Changed) selector.Result {
+	return selector.Run(context.Background(), selector.Input{
+		Base:     "b",
+		Head:     "h",
+		BaseTree: baseTree,
+		HeadTree: headTree,
+		Changed:  changed,
+		Ecos:     []eco.Ecosystem{golang.New(nil), jvm.New(nil), node.New(nil), python.New(nil)},
+		Scanner:  scancache.New(),
+	})
+}
+
+func TestMicroscopeSkipsContractPassWhenNoSpecChanged(t *testing.T) {
+	protoSrc := "syntax = \"proto3\";\npackage shop;\n\nmessage Order {\n  string id = 1;\n}\n"
+	sqlSrc := "-- ledger\nCREATE TABLE order_ledger (\n  id BIGINT PRIMARY KEY\n);\n"
+	specSrc := "openapi: \"3.0.3\"\ninfo:\n  title: API\n  version: \"1\"\npaths:\n  /orders:\n    post:\n      operationId: createOrder\n      responses:\n        \"200\":\n          description: ok\n"
+	base := map[string]string{
+		"proto/order.proto":             protoSrc,
+		"db/schema.sql":                 sqlSrc,
+		"shared/api-spec.yaml":          specSrc,
+		"services/go.mod":               "module example.com/svc\n\ngo 1.25\n",
+		"services/order/server.go":      "package order\nfunc Handle(o Order) string { return o.ID }\n",
+		"services/order/server_test.go": "package order\nimport \"testing\"\nfunc TestOrder(t *testing.T) {}\n",
+		"services/repo/store.go":        "package repo\nconst q = \"SELECT id FROM order_ledger\"\n",
+		"services/repo/store_test.go":   "package repo\nimport \"testing\"\nfunc TestStore(t *testing.T) {}\n",
+		"services/api/create.go":        "package api\nfunc CreateOrder() {}\n",
+		"services/api/create_test.go":   "package api\nimport \"testing\"\nfunc TestCreate(t *testing.T) {}\n",
+	}
+	// api/openapi.yaml (a contract path) reads shared/api-spec.yaml (not a contract path by name) through a symbolic link.
+	links := map[string]string{"api/openapi.yaml": "../shared/api-spec.yaml"}
+	mod := func(p string) selector.Changed {
+		return selector.Changed{Path: p, Status: 'M', OldMode: "100644", NewMode: "100644"}
+	}
+	trees := func(b, h map[string]string) (tree.Tree, tree.Tree) {
+		return tree.NewMapTreeLinks(b, links), tree.NewMapTreeLinks(h, links)
+	}
+
+	// 1. A consumer edit with every spec untouched skips the contract pass (no file of the repository is scanned for
+	// contract symbols) and selects exactly what the same edit selects when the pass runs.
+	head := copyMap(base)
+	head["services/order/server.go"] = "package order\nfunc Handle(o Order) string { return o.ID + \"x\" }\n"
+	bt, ht := trees(base, head)
+	skipped := runPolyglot(bt, ht, mod("services/order/server.go"))
+	if !skipped.ContractSkipped {
+		t.Fatal("consumer-only edit must skip the contract pass")
+	}
+	if got := unitList(skipped.Selection); !slices.Equal(got, []string{"go:services/order"}) {
+		t.Fatalf("consumer-only edit selected %v, want [go:services/order]", got)
+	}
+	if len(skipped.Graph.Incoming("<proto:shop.Order>")) != 0 {
+		t.Fatal("skipped contract pass must not add contract edges to the graph")
+	}
+	// Reference run: the same consumer edit plus a comment-only schema.sql edit forces the pass to run (early cutoff
+	// contributes no seed), so tests, flags and reasons must match the skipped run exactly.
+	headRef := copyMap(head)
+	headRef["db/schema.sql"] = strings.Replace(sqlSrc, "-- ledger", "-- ledger (docs)", 1)
+	bt, ht = trees(base, headRef)
+	analyzed := runPolyglot(bt, ht, mod("services/order/server.go"), mod("db/schema.sql"))
+	if analyzed.ContractSkipped {
+		t.Fatal("a changed schema.sql must run the contract pass")
+	}
+	if len(analyzed.Graph.Incoming("<proto:shop.Order>")) == 0 {
+		t.Fatal("reference run should carry contract edges")
+	}
+	if !reflect.DeepEqual(skipped.Selection.Tests, analyzed.Selection.Tests) || skipped.Selection.Scope != analyzed.Selection.Scope ||
+		!reflect.DeepEqual(skipped.Selection.Widening, analyzed.Selection.Widening) {
+		t.Fatalf("skipping the contract pass changed the selection:\nskipped:  scope=%s %+v\nanalyzed: scope=%s %+v",
+			skipped.Selection.Scope, skipped.Selection.Tests, analyzed.Selection.Scope, analyzed.Selection.Tests)
+	}
+
+	// 2. Modified, deleted and added specs, and a non-contract file read through a contract-named symbolic link, all run it.
+	headMod := copyMap(base)
+	headMod["proto/order.proto"] = strings.Replace(protoSrc, "string id = 1;", "string id = 1;\n  int64 total = 2;", 1)
+	headDel := copyMap(base)
+	delete(headDel, "proto/order.proto")
+	headAdd := copyMap(base)
+	headAdd["proto/billing.proto"] = "syntax = \"proto3\";\npackage shop;\nmessage Bill {\n  string id = 1;\n}\n"
+	headLink := copyMap(base)
+	headLink["shared/api-spec.yaml"] = strings.Replace(specSrc, `"200":`, `"201":`, 1)
+	for _, tc := range []struct {
+		name string
+		head map[string]string
+		ch   selector.Changed
+	}{
+		{"modified proto", headMod, mod("proto/order.proto")},
+		{"deleted proto", headDel, selector.Changed{Path: "proto/order.proto", Status: 'D', OldMode: "100644"}},
+		{"added proto", headAdd, selector.Changed{Path: "proto/billing.proto", Status: 'A', NewMode: "100644"}},
+		{"symlinked spec alias", headLink, mod("shared/api-spec.yaml")},
+	} {
+		bt, ht := trees(base, tc.head)
+		if res := runPolyglot(bt, ht, tc.ch); res.ContractSkipped {
+			t.Errorf("%s: contract pass must run", tc.name)
+		}
+	}
 }
 
 func TestMicroscopeProtoCrossEcosystemAndEarlyCutoff(t *testing.T) {

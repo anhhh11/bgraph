@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,11 +22,17 @@ import (
 const racyWindow = 2 * time.Second
 
 const (
-	maxProbeRefEntries = 512
-	maxProbeEntries    = 16384
-	maxProbeScanDirs   = 1024
-	maxIndexHashBytes  = 4 << 20
+	maxProbeRefEntries    = 512
+	maxProbeEntries       = 32768
+	maxProbeScanDirs      = 4096
+	maxIndexHashBytes     = 4 << 20
+	parallelStatThreshold = 256
+	fastSeqPrefix         = 32
 )
+
+func probeWorkers() int {
+	return min(8, max(2, runtime.NumCPU()))
+}
 
 type statStamp struct {
 	exists bool
@@ -102,6 +109,52 @@ func (p *FreshProbe) checkIndex(now time.Time) bool {
 	return sha256.Sum256(b) == p.indexHash
 }
 
+func checkWatchedSlice(list []watchedPath, capturedAt, now time.Time, seqPrefix int) bool {
+	if len(list) == 0 {
+		return true
+	}
+	if len(list) <= parallelStatThreshold {
+		for _, w := range list {
+			if !checkWatched(w, capturedAt, now) {
+				return false
+			}
+		}
+		return true
+	}
+	prefix := min(seqPrefix, len(list))
+	for i := 0; i < prefix; i++ {
+		if !checkWatched(list[i], capturedAt, now) {
+			return false
+		}
+	}
+	rest := list[prefix:]
+	if len(rest) == 0 {
+		return true
+	}
+	workers := min(probeWorkers(), len(rest))
+	chunk := (len(rest) + workers - 1) / workers
+	var stale atomic.Bool
+	var wg sync.WaitGroup
+	for start := 0; start < len(rest); start += chunk {
+		end := min(start+chunk, len(rest))
+		wg.Add(1)
+		go func(slice []watchedPath) {
+			defer wg.Done()
+			for _, w := range slice {
+				if stale.Load() {
+					return
+				}
+				if !checkWatched(w, capturedAt, now) {
+					stale.Store(true)
+					return
+				}
+			}
+		}(rest[start:end])
+	}
+	wg.Wait()
+	return !stale.Load()
+}
+
 // Fresh reports whether every watched path still matches its captured stat metadata
 // and lies outside the 2-second racy window. Any mismatch, stat error, or racy timestamp
 // returns false (fail-closed).
@@ -112,44 +165,10 @@ func (p *FreshProbe) Fresh(now time.Time) bool {
 	if !p.checkIndex(now) {
 		return false
 	}
-	for _, w := range p.fast {
-		if !checkWatched(w, p.capturedAt, now) {
-			return false
-		}
+	if !checkWatchedSlice(p.fast, p.capturedAt, now, fastSeqPrefix) {
+		return false
 	}
-	if len(p.bulk) == 0 {
-		return true
-	}
-	if len(p.bulk) <= 256 {
-		for _, w := range p.bulk {
-			if !checkWatched(w, p.capturedAt, now) {
-				return false
-			}
-		}
-		return true
-	}
-	workers := min(8, max(2, runtime.NumCPU()))
-	chunk := (len(p.bulk) + workers - 1) / workers
-	var stale atomic.Bool
-	var wg sync.WaitGroup
-	for start := 0; start < len(p.bulk); start += chunk {
-		end := min(start+chunk, len(p.bulk))
-		wg.Add(1)
-		go func(slice []watchedPath) {
-			defer wg.Done()
-			for _, w := range slice {
-				if stale.Load() {
-					return
-				}
-				if !checkWatched(w, p.capturedAt, now) {
-					stale.Store(true)
-					return
-				}
-			}
-		}(p.bulk[start:end])
-	}
-	wg.Wait()
-	return !stale.Load()
+	return checkWatchedSlice(p.bulk, p.capturedAt, now, 0)
 }
 
 type probeBuilder struct {
@@ -160,8 +179,28 @@ type probeBuilder struct {
 	fail  bool
 }
 
-func newProbeBuilder(limit int) *probeBuilder {
-	return &probeBuilder{seen: make(map[string]struct{}, 64), limit: limit}
+func newProbeBuilder(limit, hint int) *probeBuilder {
+	return &probeBuilder{seen: make(map[string]struct{}, max(64, hint)), limit: limit}
+}
+
+func (b *probeBuilder) addStamped(cleanPath string, st statStamp, fast bool) {
+	if b.fail || cleanPath == "" {
+		return
+	}
+	if _, dup := b.seen[cleanPath]; dup {
+		return
+	}
+	if len(b.seen) >= b.limit {
+		b.fail = true
+		return
+	}
+	b.seen[cleanPath] = struct{}{}
+	w := watchedPath{path: cleanPath, stamp: st}
+	if fast {
+		b.fast = append(b.fast, w)
+	} else {
+		b.bulk = append(b.bulk, w)
+	}
 }
 
 func (b *probeBuilder) add(p string, fast bool) {
@@ -181,12 +220,89 @@ func (b *probeBuilder) add(p string, fast bool) {
 		b.fail = true
 		return
 	}
-	b.seen[p] = struct{}{}
-	w := watchedPath{path: p, stamp: st}
+	b.addStamped(p, st, fast)
+}
+
+func (b *probeBuilder) addMany(paths []string, fast bool) {
+	if b.fail || len(paths) == 0 {
+		return
+	}
+	if len(paths) <= parallelStatThreshold {
+		for _, p := range paths {
+			b.add(p, fast)
+			if b.fail {
+				return
+			}
+		}
+		return
+	}
+	dedup := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		p = filepath.Clean(p)
+		if _, dup := b.seen[p]; dup {
+			continue
+		}
+		if len(b.seen) >= b.limit {
+			b.fail = true
+			return
+		}
+		b.seen[p] = struct{}{}
+		dedup = append(dedup, p)
+	}
+	if len(dedup) == 0 {
+		return
+	}
+	if len(dedup) <= parallelStatThreshold {
+		for _, p := range dedup {
+			st, ok := lstatStamp(p)
+			if !ok {
+				b.fail = true
+				return
+			}
+			w := watchedPath{path: p, stamp: st}
+			if fast {
+				b.fast = append(b.fast, w)
+			} else {
+				b.bulk = append(b.bulk, w)
+			}
+		}
+		return
+	}
+	out := make([]watchedPath, len(dedup))
+	workers := min(probeWorkers(), len(dedup))
+	chunk := (len(dedup) + workers - 1) / workers
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	for start := 0; start < len(dedup); start += chunk {
+		end := min(start+chunk, len(dedup))
+		wg.Add(1)
+		go func(lo, hi int) {
+			defer wg.Done()
+			for i := lo; i < hi; i++ {
+				if failed.Load() {
+					return
+				}
+				st, ok := lstatStamp(dedup[i])
+				if !ok {
+					failed.Store(true)
+					return
+				}
+				out[i] = watchedPath{path: dedup[i], stamp: st}
+			}
+		}(start, end)
+	}
+	wg.Wait()
+	if failed.Load() {
+		b.fail = true
+		return
+	}
 	if fast {
-		b.fast = append(b.fast, w)
+		b.fast = append(b.fast, out...)
 	} else {
-		b.bulk = append(b.bulk, w)
+		b.bulk = append(b.bulk, out...)
 	}
 }
 
@@ -276,7 +392,7 @@ func (r *Repo) addRefsToBuilder(b *probeBuilder) {
 // capturedAt must be recorded before the git command whose output is being cached.
 // Returns nil when the repository cannot be safely probed (fail-closed).
 func (r *Repo) CaptureRefsProbe(capturedAt time.Time) *FreshProbe {
-	b := newProbeBuilder(maxProbeRefEntries + 64)
+	b := newProbeBuilder(maxProbeRefEntries+64, 64)
 	r.addRefsToBuilder(b)
 	if b.fail {
 		return nil
@@ -297,10 +413,11 @@ func (r *Repo) CaptureWorkTreeProbe(wt *WorkTree, ch Change, capturedAt time.Tim
 			return nil
 		}
 	}
-	if len(wt.dirs) > maxProbeScanDirs || len(wt.entries)+len(wt.dirs)+len(ch.Files)+64 > maxProbeEntries {
+	estEntries := len(wt.entries) + len(wt.dirs) + len(ch.Files) + 64
+	if len(wt.dirs) > maxProbeScanDirs || estEntries > maxProbeEntries {
 		return nil
 	}
-	b := newProbeBuilder(maxProbeEntries)
+	b := newProbeBuilder(maxProbeEntries, estEntries)
 	r.addRefsToBuilder(b)
 	if b.fail {
 		return nil
@@ -333,67 +450,7 @@ func (r *Repo) CaptureWorkTreeProbe(wt *WorkTree, ch Change, capturedAt time.Tim
 	b.add(filepath.Join(r.Root, "bgraph.toml"), true)
 	b.add(filepath.Join(r.Root, ".gitignore"), true)
 
-	// Watch every directory containing tree entries plus all nested empty/untracked subdirectories so
-	// creating a new untracked file at any depth is detected. Exceeding maxProbeScanDirs fails closed.
-	b.add(r.Root, true)
-	for d := range wt.dirs {
-		if d == "." {
-			continue
-		}
-		b.add(joinRoot(r.Root, d), true)
-	}
-	scannedDirs := 0
-	var scanSubdirs func(absDir, relDir string, recursive bool)
-	scanSubdirs = func(absDir, relDir string, recursive bool) {
-		if b.fail {
-			return
-		}
-		scannedDirs++
-		if scannedDirs > maxProbeScanDirs {
-			b.fail = true
-			return
-		}
-		fi, err := os.Lstat(absDir)
-		if err != nil {
-			b.fail = true
-			return
-		}
-		if !fi.IsDir() {
-			return
-		}
-		ents, err := os.ReadDir(absDir)
-		if err != nil {
-			b.fail = true
-			return
-		}
-		for _, e := range ents {
-			if e.Name() == ".git" || !e.IsDir() {
-				continue
-			}
-			childRel := e.Name()
-			if relDir != "." {
-				childRel = path.Join(relDir, e.Name())
-			}
-			if !recursive && wt.dirs[childRel] {
-				continue // tracked directory will be scanned by the wt.dirs loop
-			}
-			childAbs := filepath.Join(absDir, e.Name())
-			b.add(childAbs, true)
-			scanSubdirs(childAbs, childRel, true)
-			if b.fail {
-				return
-			}
-		}
-	}
-	scanSubdirs(r.Root, ".", false)
-	for d := range wt.dirs {
-		if d == "." || b.fail {
-			continue
-		}
-		scanSubdirs(joinRoot(r.Root, d), d, false)
-	}
-
-	// Dirty and deleted paths from the diff are checked in the fast prefix.
+	// Dirty and deleted paths from the diff are checked in the fast prefix before bulk directories.
 	dirtySet := make(map[string]struct{}, len(ch.Files))
 	for _, f := range ch.Files {
 		dirtySet[f.Path] = struct{}{}
@@ -405,14 +462,158 @@ func (r *Repo) CaptureWorkTreeProbe(wt *WorkTree, ch Change, capturedAt time.Tim
 			b.add(joinRoot(r.Root, p), true)
 		}
 	}
+	if b.fail {
+		return nil
+	}
+
+	// Watch every directory containing tree entries plus all nested empty/untracked subdirectories so
+	// creating a new untracked file at any depth is detected. Exceeding maxProbeScanDirs fails closed.
+	type dirTarget struct {
+		rel string
+		abs string
+	}
+	type dirScanResult struct {
+		stamp     statStamp
+		untracked []string
+	}
+	relDirs := make([]string, 0, len(wt.dirs))
+	for d := range wt.dirs {
+		if d != "." {
+			relDirs = append(relDirs, d)
+		}
+	}
+	slices.Sort(relDirs)
+	trackedDirs := make([]dirTarget, 0, len(relDirs)+1)
+	trackedDirs = append(trackedDirs, dirTarget{rel: ".", abs: filepath.Clean(r.Root)})
+	for _, d := range relDirs {
+		trackedDirs = append(trackedDirs, dirTarget{rel: d, abs: filepath.Clean(joinRoot(r.Root, d))})
+	}
+	if len(trackedDirs) > maxProbeScanDirs {
+		return nil
+	}
+
+	dirResults := make([]dirScanResult, len(trackedDirs))
+	scanTrackedOne := func(i int) bool {
+		td := trackedDirs[i]
+		st, ok := lstatStamp(td.abs)
+		if !ok || !st.exists {
+			return false
+		}
+		res := dirScanResult{stamp: st}
+		if fs.FileMode(st.fmode).IsDir() {
+			ents, err := os.ReadDir(td.abs)
+			if err != nil {
+				return false
+			}
+			for _, e := range ents {
+				if e.Name() == ".git" || !e.IsDir() {
+					continue
+				}
+				childRel := e.Name()
+				if td.rel != "." {
+					childRel = path.Join(td.rel, e.Name())
+				}
+				if wt.dirs[childRel] {
+					continue // tracked directory is scanned directly in trackedDirs
+				}
+				res.untracked = append(res.untracked, filepath.Join(td.abs, e.Name()))
+			}
+		}
+		dirResults[i] = res
+		return true
+	}
+
+	if len(trackedDirs) <= parallelStatThreshold {
+		for i := range trackedDirs {
+			if !scanTrackedOne(i) {
+				return nil
+			}
+		}
+	} else {
+		workers := min(probeWorkers(), len(trackedDirs))
+		chunk := (len(trackedDirs) + workers - 1) / workers
+		var failed atomic.Bool
+		var wg sync.WaitGroup
+		for start := 0; start < len(trackedDirs); start += chunk {
+			end := min(start+chunk, len(trackedDirs))
+			wg.Add(1)
+			go func(lo, hi int) {
+				defer wg.Done()
+				for i := lo; i < hi; i++ {
+					if failed.Load() {
+						return
+					}
+					if !scanTrackedOne(i) {
+						failed.Store(true)
+						return
+					}
+				}
+			}(start, end)
+		}
+		wg.Wait()
+		if failed.Load() {
+			return nil
+		}
+	}
+
+	scannedDirs := len(trackedDirs)
+	var walkUntrackedDir func(absDir string)
+	walkUntrackedDir = func(absDir string) {
+		if b.fail {
+			return
+		}
+		scannedDirs++
+		if scannedDirs > maxProbeScanDirs {
+			b.fail = true
+			return
+		}
+		st, ok := lstatStamp(absDir)
+		if !ok || !st.exists {
+			b.fail = true
+			return
+		}
+		b.addStamped(filepath.Clean(absDir), st, true)
+		if b.fail || !fs.FileMode(st.fmode).IsDir() {
+			return
+		}
+		ents, err := os.ReadDir(absDir)
+		if err != nil {
+			b.fail = true
+			return
+		}
+		for _, e := range ents {
+			if e.Name() == ".git" || !e.IsDir() {
+				continue
+			}
+			walkUntrackedDir(filepath.Join(absDir, e.Name()))
+			if b.fail {
+				return
+			}
+		}
+	}
+
+	for i, td := range trackedDirs {
+		b.addStamped(td.abs, dirResults[i].stamp, true)
+		if b.fail {
+			return nil
+		}
+		for _, childAbs := range dirResults[i].untracked {
+			walkUntrackedDir(childAbs)
+			if b.fail {
+				return nil
+			}
+		}
+	}
 
 	// All remaining entries in the working tree (regular files and symlinks).
+	bulkPaths := make([]string, 0, len(wt.entries))
 	for _, p := range wt.entries {
 		if _, isDirty := dirtySet[p]; isDirty {
 			continue
 		}
-		b.add(joinRoot(r.Root, p), false)
+		bulkPaths = append(bulkPaths, joinRoot(r.Root, p))
 	}
+	b.addMany(bulkPaths, false)
 
 	if b.fail {
 		return nil

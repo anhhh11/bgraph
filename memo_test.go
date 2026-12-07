@@ -565,6 +565,64 @@ type countingEco struct {
 	calls atomic.Int64
 }
 
+func TestOneShotSkipsWorkTreeProbe(t *testing.T) {
+	root := testRepo(t, map[string]string{
+		"go.mod":      "module example.com/oneshot\n\ngo 1.22\n",
+		"a/a.go":      "package a\nfunc A() int { return 1 }\n",
+		"a/a_test.go": "package a\nimport \"testing\"\nfunc TestA(t *testing.T) { _ = A() }\n",
+		"b/b.go":      "package b\nfunc B() int { return 2 }\n",
+		"b/b_test.go": "package b\nimport \"testing\"\nfunc TestB(t *testing.T) { _ = B() }\n",
+	})
+	base := gitRun(t, root, "rev-parse", "HEAD")
+	writeFiles(t, root, map[string]string{"a/a.go": "package a\nfunc A() int { return 3 }\n"})
+	ageRepo(t, root, 10*time.Second)
+	ctx := context.Background()
+	snaps := func(ix *Index) int {
+		ix.memo.mu.Lock()
+		defer ix.memo.mu.Unlock()
+		return len(ix.memo.wtSnaps)
+	}
+
+	// A long-lived Index captures the probe and keeps the snapshot for later calls.
+	warm, err := Open(ctx, root, Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer warm.Close()
+	want, err := warm.Select(ctx, Change{Base: base, Worktree: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snaps(warm) == 0 {
+		t.Fatal("long-lived Index should cache the probed working-tree snapshot")
+	}
+
+	// A one-shot Index never captures the probe: nothing is cached, every snapshot is fresh, the selection is the same.
+	ix, err := Open(ctx, root, Options{MemoryOnly: true, OneShot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	got, err := ix.Select(ctx, Change{Base: base, Worktree: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := snaps(ix); n != 0 {
+		t.Fatalf("one-shot Index cached %d working-tree snapshots, want 0", n)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("one-shot selection differs:\ngot:  %+v\nwant: %+v", got, want)
+	}
+	writeFiles(t, root, map[string]string{"b/b.go": "package b\nfunc B() int { return 4 }\n"})
+	again, err := ix.Select(ctx, Change{Base: base, Worktree: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again.Tests) != 2 {
+		t.Fatalf("one-shot Index must re-snapshot and see the new edit: %+v", again.Tests)
+	}
+}
+
 func (c *countingEco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.Analysis, error) {
 	c.calls.Add(1)
 	return c.Ecosystem.Analyze(ctx, t, sc)

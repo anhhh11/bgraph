@@ -60,6 +60,11 @@ func (e *Eco) NarrowChange(in eco.NarrowInput) eco.NarrowResult {
 	libNode := LibNode(pkgDir)
 	ownUnit := Node(pkgDir)
 	modNode := ModNode(hmod.dir)
+	reached := func(n string) bool { return in.AlreadyReached != nil && in.AlreadyReached(n) }
+	// The changed files already reach <golib:P> another way: skipping this file's ownership edge removes nothing.
+	if reached(libNode) {
+		return eco.NarrowResult{}
+	}
 
 	// Refuse if any unresolved import attaches to this package or its module node.
 	for _, u := range in.Unresolved {
@@ -117,6 +122,10 @@ func (e *Eco) NarrowChange(in eco.NarrowInput) eco.NarrowResult {
 	}
 	// O(1) short-circuit: nothing to prune when no downstream package imports <golib:P>.
 	if len(importDeps) == 0 {
+		return eco.NarrowResult{}
+	}
+	// Every importer narrowing could prune is already reached from the changed files: skip parsing (Gates 1-3).
+	if !slices.ContainsFunc(importDeps, func(n string) bool { return !reached(n) }) {
 		return eco.NarrowResult{}
 	}
 

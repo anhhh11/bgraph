@@ -1045,7 +1045,15 @@ func (ix *Index) applyResultCache(ch Change, in selector.Input, res selector.Res
 	if err != nil {
 		return sel
 	}
-	headGraph := graph.Build(res.HeadAnalyses...)
+	headAnalyses := res.HeadAnalyses
+	if res.ContractSkipped {
+		// The selector skips the contract pass when no contract spec changed; units coupled to a contract (EdgeContract,
+		// never verifiable) must still be refused, so build the head contract analysis here.
+		if ca := contract.BuildAnalysis(in.HeadTree, in.Rules); ca != nil {
+			headAnalyses = append(slices.Clone(headAnalyses), ca)
+		}
+	}
+	headGraph := graph.Build(headAnalyses...)
 	fpc := newFPContext(headGraph, in.HeadTree)
 	always := dynamic.AlwaysRun(sel)
 	ht := in.HeadTree

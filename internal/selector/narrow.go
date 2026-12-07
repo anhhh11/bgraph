@@ -34,17 +34,23 @@ func narrowWalk(
 
 	changedSeed := make(map[string]bool, len(seeds))
 	nonChangedSeed := map[string]bool{}
+	var changedSeeds []graph.Seed
 	for _, sd := range seeds {
 		if strings.HasPrefix(sd.Reason, "changed") {
 			changedSeed[sd.Path] = true
+			changedSeeds = append(changedSeeds, sd)
 		} else {
 			nonChangedSeed[sd.Path] = true
 		}
 	}
 
-	var skipEdges map[graph.EdgeKey]bool
-	var extraSeeds []graph.Seed
-
+	// Pass 1: the candidates that passed every fail-closed precondition, in change order.
+	type candidate struct {
+		path     string
+		ownerIdx int
+		narrower eco.Narrower
+	}
+	var cands []candidate
 	for _, c := range work {
 		p := c.Path
 		if c.Status != 'M' || c.OldMode != c.NewMode {
@@ -83,18 +89,82 @@ func narrowWalk(
 		if !ok {
 			continue
 		}
+		cands = append(cands, candidate{path: p, ownerIdx: ownerIdx, narrower: narrower})
+	}
+	if len(cands) == 0 {
+		return nil, nil
+	}
 
-		nr := narrower.NarrowChange(eco.NarrowInput{
+	// Reach lower bound. Narrowing only ever skips a direct edge into a candidate, so walking from the changed seeds while
+	// skipping every direct edge into every candidate not yet known to stay un-narrowed yields nodes the final precise walk
+	// (and so the full walk) reaches whatever gets narrowed. When a candidate's skippable owner is already in it, narrowing
+	// that candidate cannot shrink the selection: it is left un-narrowed without parsing anything. A candidate left
+	// un-narrowed keeps its edges in the final walk, so the bound only grows as candidates settle.
+	pending := make(map[string]bool, len(cands))
+	skip := map[graph.EdgeKey]bool{}
+	for _, c := range cands {
+		pending[c.path] = true
+		for _, e := range g.Incoming(c.path) {
+			skip[graph.EdgeKey{From: e.From, To: e.To, Kind: e.Kind}] = true
+		}
+	}
+	reached := g.WalkSkipping(changedSeeds, skip)
+	// settle marks p as staying un-narrowed: its incoming edges become walkable, and whatever they newly reach (from p, a
+	// changed seed already in reached) joins the bound. Only edges into p change, so a walk from their unreached sources
+	// under the remaining skip set extends the bound exactly.
+	settle := func(p string) {
+		if !pending[p] {
+			return
+		}
+		delete(pending, p)
+		var grow []graph.Seed
+		for _, e := range g.Incoming(p) {
+			delete(skip, graph.EdgeKey{From: e.From, To: e.To, Kind: e.Kind})
+			if _, ok := reached[e.From]; !ok {
+				grow = append(grow, graph.Seed{Path: e.From})
+			}
+		}
+		if len(grow) == 0 {
+			return
+		}
+		for n, st := range g.WalkSkipping(grow, skip) {
+			if _, ok := reached[n]; !ok {
+				reached[n] = st
+			}
+		}
+	}
+
+	var skipEdges map[graph.EdgeKey]bool
+	var extraSeeds []graph.Seed
+
+	for _, c := range cands {
+		p := c.path
+		// Every direct edge into p comes from an already-reached node that is not itself a candidate: whichever edge an
+		// ecosystem would skip, its source is walked anyway.
+		if ownersReached(g, p, reached, pending) {
+			settle(p)
+			continue
+		}
+
+		nr := c.narrower.NarrowChange(eco.NarrowInput{
 			Path:       p,
 			BaseTree:   in.BaseTree,
 			HeadTree:   in.HeadTree,
-			Base:       baseRes[ownerIdx],
-			Head:       headRes[ownerIdx],
+			Base:       baseRes[c.ownerIdx],
+			Head:       headRes[c.ownerIdx],
 			Scanner:    in.Scanner,
 			Incoming:   g.Incoming,
 			Unresolved: g.Unresolved,
+			AlreadyReached: func(n string) bool {
+				if pending[n] {
+					return false
+				}
+				_, ok := reached[n]
+				return ok
+			},
 		})
 		if !nr.Narrowed || nr.SkipEdge.From == "" || nr.SkipEdge.To != p || nr.SkipEdge.Kind == "" {
+			settle(p)
 			continue
 		}
 
@@ -108,6 +178,7 @@ func narrowWalk(
 		// (ensuring any compile/type error inside the modified function body is still caught by a test build).
 		if nr.OwnUnit == "" || !unitFiles[nr.OwnUnit] {
 			if !reachesAnyUnit(g.Walk(cand), units) && reachesAnyUnit(g.Walk([]graph.Seed{{Path: nr.SkipEdge.From, Reason: "changed"}}), units) {
+				settle(p)
 				continue
 			}
 		}
@@ -119,6 +190,24 @@ func narrowWalk(
 		extraSeeds = append(extraSeeds, cand...)
 	}
 	return skipEdges, extraSeeds
+}
+
+// ownersReached reports whether p has at least one direct incoming edge and every one of them comes from a node in reached
+// that is not a pending candidate (whose own incoming edges may still be skipped).
+func ownersReached(g *graph.Graph, p string, reached graph.Reach, pending map[string]bool) bool {
+	es := g.Incoming(p)
+	if len(es) == 0 {
+		return false
+	}
+	for _, e := range es {
+		if pending[e.From] {
+			return false
+		}
+		if _, ok := reached[e.From]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func reachesAnyUnit(reach graph.Reach, units []model.TestUnit) bool {

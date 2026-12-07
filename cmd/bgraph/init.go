@@ -41,7 +41,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ctx := context.Background()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, OneShot: true})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1

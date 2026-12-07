@@ -2,6 +2,7 @@ package gitx
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -290,5 +291,106 @@ func TestWorkTreeProbeRacyWindowFailClosed(t *testing.T) {
 	git(t, dir, "add", "a.go")
 	if indexProbe.Fresh(time.Now()) {
 		t.Fatal("probe must return false immediately after git add inside racy window")
+	}
+}
+
+func TestWorkTreeProbeLargeDirCountAndParallelFresh(t *testing.T) {
+	dir := newRepoDir(t)
+	const numDirs = 1200 // > legacy 1024 cap, < 4096 cap; forces parallel fast & bulk paths (> 256)
+	for i := range numDirs {
+		rel := fmt.Sprintf("pkg/d%04d/f.go", i)
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("package d\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := commitAll(t, dir, "init 1200 dirs")
+	if err := os.MkdirAll(filepath.Join(dir, "untracked_empty", "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	r := open(t, dir)
+	capture := func(t *testing.T) *FreshProbe {
+		t.Helper()
+		ageTree(t, dir, 10*time.Second)
+		capturedAt := time.Now()
+		ch, wt := snap(t, r, base)
+		if len(wt.dirs) <= 1024 {
+			t.Fatalf("expected >1024 tracked dirs, got %d", len(wt.dirs))
+		}
+		probe := r.CaptureWorkTreeProbe(wt, ch, capturedAt)
+		if probe == nil {
+			t.Fatalf("CaptureWorkTreeProbe returned nil for %d dirs", len(wt.dirs))
+		}
+		if len(probe.fast) <= numDirs || len(probe.bulk) < numDirs-1 {
+			t.Fatalf("unexpected probe sizes: fast=%d bulk=%d", len(probe.fast), len(probe.bulk))
+		}
+		if !probe.Fresh(time.Now()) {
+			t.Fatal("aged 1200-dir probe must be fresh immediately after capture")
+		}
+		return probe
+	}
+
+	probe := capture(t)
+
+	// Concurrent Fresh calls must be race-free and return true on unchanged tree.
+	var wg sync.WaitGroup
+	errs := make(chan string, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				if !probe.Fresh(time.Now()) {
+					errs <- "concurrent Fresh returned false on unchanged tree"
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatal(msg)
+	}
+
+	// Tail bulk tracked file modification must invalidate parallel bulk check.
+	write(t, dir, "pkg/d1199/f.go", "package d\nvar X = 1\n")
+	if probe.Fresh(time.Now()) {
+		t.Fatal("probe stayed fresh after editing pkg/d1199/f.go")
+	}
+
+	// Tail tracked directory untracked-file creation must invalidate parallel fast check.
+	probe = capture(t)
+	write(t, dir, "pkg/d1199/extra.go", "package d\n")
+	if probe.Fresh(time.Now()) {
+		t.Fatal("probe stayed fresh after creating untracked file in pkg/d1199")
+	}
+	_ = os.Remove(filepath.Join(dir, "pkg", "d1199", "extra.go"))
+
+	// Untracked nested empty directory file creation must invalidate parallel fast check.
+	probe = capture(t)
+	write(t, dir, "untracked_empty/nested/new.txt", "hi\n")
+	if probe.Fresh(time.Now()) {
+		t.Fatal("probe stayed fresh after creating file in untracked_empty/nested")
+	}
+	_ = os.Remove(filepath.Join(dir, "untracked_empty", "nested", "new.txt"))
+
+	// Exceeding maxProbeScanDirs still fails closed (returns nil).
+	_, wt := snap(t, r, base)
+	oversizeDirs := make(map[string]bool, maxProbeScanDirs+2)
+	for i := range maxProbeScanDirs + 2 {
+		oversizeDirs[fmt.Sprintf("over/%d", i)] = true
+	}
+	oversize := &WorkTree{
+		pathSet: pathSet{LinkView: wt.LinkView, entries: wt.entries, dirs: oversizeDirs},
+		root:    wt.root,
+		ents:    wt.ents,
+	}
+	if r.CaptureWorkTreeProbe(oversize, Change{}, time.Now()) != nil {
+		t.Fatal("expected nil probe when tracked directory count exceeds maxProbeScanDirs")
 	}
 }

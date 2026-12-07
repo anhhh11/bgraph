@@ -111,6 +111,10 @@ type Result struct {
 	// HeadAnalyses: head-tree ecosystem analyses (plus symlink analysis), used by the opt-in TASTING result cache
 	// so content-addressed unit fingerprints match across arbitrary base commits and branches.
 	HeadAnalyses []*eco.Analysis
+	// ContractSkipped: the MICROSCOPE contract pass was not run because no changed path (nor a path reading one through a
+	// symbolic link) is a contract spec. Its edges all point to virtual contract symbol nodes, so the selection is unchanged;
+	// HeadAnalyses then lacks the contract analysis, and callers needing it (TASTING) build it on demand.
+	ContractSkipped bool
 	// ChangedSeeds: the paths the precise walk starts from (the changed files that are graph nodes, the paths that read them
 	// through a symbolic link, the targets of changed links), in seed order.
 	ChangedSeeds []string
@@ -270,8 +274,16 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 			activeEcos++
 		}
 	}
+	baseLink := eco.LinkAnalysis(in.BaseTree)
 	headLink := eco.LinkAnalysis(in.HeadTree)
-	cp := contract.Analyze(in.BaseTree, in.HeadTree, in.Rules)
+	// The contract pass only matters when a contract spec is classified (a changed path or one of its symlink aliases):
+	// every edge it adds points to a virtual contract symbol node, which a backward walk from real files never reaches.
+	var cp *contract.Pass
+	if contractTouched(changed, append(slices.Clip(all), baseLink, headLink)) {
+		cp = contract.Analyze(in.BaseTree, in.HeadTree, in.Rules)
+	} else {
+		res.ContractSkipped = true
+	}
 	var contractTestNodes map[string]bool
 	if cp != nil {
 		contractTestNodes = make(map[string]bool, len(units))
@@ -281,7 +293,7 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 			}
 		}
 	}
-	extra := []*eco.Analysis{eco.LinkAnalysis(in.BaseTree), headLink}
+	extra := []*eco.Analysis{baseLink, headLink}
 	if cp != nil && cp.Analysis != nil {
 		extra = append(extra, cp.Analysis)
 	}
@@ -1002,6 +1014,32 @@ func isUnresolvedReason(r string) bool {
 	switch r {
 	case model.ReasonDynamicImport, model.ReasonAmbiguousImport, model.ReasonUncertainScan, model.ReasonUnknownImport:
 		return true
+	}
+	return false
+}
+
+// contractTouched reports whether the contract pass can classify any changed file: a changed path is a contract spec, or a
+// contract spec path reads a changed file through a symbolic link (an alias that withAliases adds to the classified set).
+func contractTouched(changed []Changed, analyses []*eco.Analysis) bool {
+	set := make(map[string]bool, len(changed))
+	for _, c := range changed {
+		if _, ok := contract.IsContractFile(c.Path); ok {
+			return true
+		}
+		set[c.Path] = true
+	}
+	for _, a := range analyses {
+		if a == nil {
+			continue
+		}
+		for _, e := range a.Edges {
+			if e.Kind != model.EdgeSymlink || !set[e.To] {
+				continue
+			}
+			if _, ok := contract.IsContractFile(e.From); ok {
+				return true
+			}
+		}
 	}
 	return false
 }

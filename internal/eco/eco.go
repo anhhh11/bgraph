@@ -61,6 +61,11 @@ type NarrowInput struct {
 	Incoming func(to string) []model.Edge
 	// Unresolved is the union graph's unresolved import list.
 	Unresolved []model.Unresolved
+	// AlreadyReached reports nodes the precise walk from the changed files reaches whatever gets narrowed (nil: none known).
+	// Narrowing only removes what the skipped ownership edge alone would reach, so when the owner node, or every dependent
+	// the narrowing could prune, is already reached, an implementation returns NarrowResult{} before parsing anything:
+	// the selection is the same either way.
+	AlreadyReached func(node string) bool
 }
 
 // NarrowEdge identifies one direct edge (From depends on To, of Kind) to skip during the backward walk.
