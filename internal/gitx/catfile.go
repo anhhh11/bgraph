@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,17 +18,27 @@ import (
 // ErrClosed: the Repo has been closed; blobs can no longer be read.
 var ErrClosed = errors.New("gitx: repo is closed")
 
-// catFile manages one long-lived, lazily started `git cat-file --batch` process. All requests are serialized by rmu.
-// If the process dies or protocol sync is broken (ctx cancelled midway), the current request returns an error and the next call
-// starts a new process; it never hangs forever because both Close and ctx kill the process.
+// defaultCatProcs is the maximum number of concurrent `git cat-file --batch` workers per Repo.
+func defaultCatProcs() int { return min(4, max(1, runtime.NumCPU())) }
+
+// catFile manages a bounded, lazily started pool of long-lived `git cat-file --batch` processes.
+// Sequential callers reuse a single process; concurrent callers grow the pool lazily up to defaultCatProcs().
+// If a process dies or protocol sync is broken (ctx cancelled midway), that request returns an error and the next call
+// starts a fresh process; Close waits for all workers to terminate so no child processes leak.
 type catFile struct {
 	r *Repo
 
-	rmu sync.Mutex // serializes requests
+	mu       sync.Mutex // protects cond, slots, starting, closed, max
+	cond     *sync.Cond
+	slots    []*catSlot
+	starting int
+	closed   bool
+	max      int
+}
 
-	smu    sync.Mutex // protects p and closed (not held while waiting on I/O, so Close can interrupt a hung request)
-	p      *catProc
-	closed bool
+type catSlot struct {
+	busy bool
+	p    *catProc
 }
 
 type catProc struct {
@@ -67,7 +78,7 @@ func (p *catProc) kill() {
 	})
 }
 
-// start assumes smu is already held.
+// start launches a new git cat-file --batch process (called without c.mu held).
 func (c *catFile) start() (*catProc, error) {
 	cmd := exec.Command("git", baseArgs([]string{"cat-file", "--batch"})...)
 	cmd.Dir = c.r.Root
@@ -90,39 +101,140 @@ func (c *catFile) start() (*catProc, error) {
 	return p, nil
 }
 
-func (c *catFile) proc() (*catProc, error) {
-	c.smu.Lock()
-	defer c.smu.Unlock()
-	if c.closed {
-		return nil, ErrClosed
+// limit assumes c.mu is held.
+func (c *catFile) limit() int {
+	if c.max > 0 {
+		return c.max
 	}
-	if c.p == nil {
-		p, err := c.start()
-		if err != nil {
-			return nil, err
-		}
-		c.p = p
-	}
-	return c.p, nil
+	return defaultCatProcs()
 }
 
-func (c *catFile) drop(p *catProc) {
-	p.kill()
-	c.smu.Lock()
-	if c.p == p {
-		c.p = nil
+func (c *catFile) acquire(ctx context.Context) (*catSlot, error) {
+	c.mu.Lock()
+	if c.cond == nil {
+		c.cond = sync.NewCond(&c.mu)
 	}
-	c.smu.Unlock()
+	c.mu.Unlock()
+
+	stop := context.AfterFunc(ctx, func() {
+		c.mu.Lock()
+		c.cond.Broadcast()
+		c.mu.Unlock()
+	})
+	defer stop()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for {
+		if c.closed {
+			return nil, ErrClosed
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// Prefer an idle slot that already has a live process (keeps sequential callers at 1 spawn).
+		var cold *catSlot
+		for _, s := range c.slots {
+			if s.busy {
+				continue
+			}
+			if s.p != nil {
+				s.busy = true
+				return s, nil
+			}
+			if cold == nil {
+				cold = s
+			}
+		}
+		if cold != nil {
+			cold.busy = true
+			return cold, nil
+		}
+		if len(c.slots) < c.limit() {
+			s := &catSlot{busy: true}
+			c.slots = append(c.slots, s)
+			return s, nil
+		}
+		c.cond.Wait()
+	}
+}
+
+func (c *catFile) release(s *catSlot) {
+	c.mu.Lock()
+	s.busy = false
+	if c.cond != nil {
+		c.cond.Signal()
+	}
+	c.mu.Unlock()
+}
+
+func (c *catFile) slotProc(s *catSlot) (*catProc, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if s.p != nil {
+		p := s.p
+		c.mu.Unlock()
+		return p, nil
+	}
+	c.starting++
+	c.mu.Unlock()
+
+	p, err := c.start()
+
+	c.mu.Lock()
+	c.starting--
+	if c.cond != nil {
+		c.cond.Broadcast()
+	}
+	if err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
+	if c.closed {
+		c.mu.Unlock()
+		p.kill()
+		<-p.done
+		return nil, ErrClosed
+	}
+	s.p = p
+	c.mu.Unlock()
+	return p, nil
+}
+
+func (c *catFile) drop(s *catSlot, p *catProc) {
+	p.kill()
+	c.mu.Lock()
+	if s.p == p {
+		s.p = nil
+	}
+	c.mu.Unlock()
 }
 
 func (c *catFile) close() error {
-	c.smu.Lock()
+	c.mu.Lock()
 	c.closed = true
-	p := c.p
-	c.p = nil
-	c.smu.Unlock()
-	if p != nil {
+	if c.cond == nil {
+		c.cond = sync.NewCond(&c.mu)
+	}
+	c.cond.Broadcast()
+	for c.starting > 0 {
+		c.cond.Wait()
+	}
+	var procs []*catProc
+	for _, s := range c.slots {
+		if s.p != nil {
+			procs = append(procs, s.p)
+			s.p = nil
+		}
+	}
+	c.mu.Unlock()
+	for _, p := range procs {
 		p.kill()
+	}
+	for _, p := range procs {
 		<-p.done
 	}
 	return nil
@@ -133,12 +245,16 @@ func (c *catFile) get(ctx context.Context, oid string) ([]byte, error) {
 	if oid == "" || strings.ContainsAny(oid, " \t\r\n\x00") {
 		return nil, fmt.Errorf("gitx: invalid OID %q", oid)
 	}
-	c.rmu.Lock()
-	defer c.rmu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p, err := c.proc()
+	s, err := c.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.release(s)
+
+	p, err := c.slotProc(s)
 	if err != nil {
 		return nil, err
 	}
@@ -150,13 +266,13 @@ func (c *catFile) get(ctx context.Context, oid string) ([]byte, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
-		c.drop(p)
+		c.drop(s, p)
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, cerr
 		}
-		c.smu.Lock()
+		c.mu.Lock()
 		closed := c.closed
-		c.smu.Unlock()
+		c.mu.Unlock()
 		if closed {
 			return nil, ErrClosed
 		}

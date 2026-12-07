@@ -24,7 +24,8 @@ func TestRelevantArgs(t *testing.T) {
 		{"go", []string{"-race", "-count", "1"}, []string{"-race"}},
 		{"pytest", []string{"-q", "-n", "4", "-m", "not slow", "-rA"}, []string{"-m", "not slow"}},
 		{"maven", []string{"-B", "-Dmaven.repo.local=/tmp/m2", "-Pintegration"}, []string{"-Pintegration"}},
-		{"cargo", []string{"--release"}, []string{"--release"}}, // a runner without a neutral table: everything counts
+		{"cargo", []string{"-q", "-j", "4", "--color=always", "--release", "--features", "serde"}, []string{"--release", "--features", "serde"}},
+		{"swift", []string{"--configuration", "release"}, []string{"--configuration", "release"}}, // a runner without a neutral table: everything counts
 	}
 	for _, c := range cases {
 		if got := relevantArgs(c.run, c.args); !slices.Equal(got, c.want) {
@@ -46,6 +47,24 @@ func TestSplitGoArgs(t *testing.T) {
 	}
 	if _, _, why := splitGoArgs([]string{"-run", "TestX"}); why == "" {
 		t.Error("-run cannot be reproduced by a recording")
+	}
+}
+
+func TestSplitCargoArgs(t *testing.T) {
+	b, tst, why := splitCargoArgs([]string{"--features", "serde", "--release", "--", "--nocapture"})
+	if why != "" || !slices.Equal(b, []string{"--features", "serde", "--release"}) || !slices.Equal(tst, []string{"--nocapture"}) {
+		t.Fatalf("build %q test %q why %q", b, tst, why)
+	}
+	for _, bad := range [][]string{
+		{"--lib"},
+		{"--no-run"},
+		{"--", "--exact", "foo"},
+		{"--", "--skip", "bar"},
+		{"--", "filter_str"},
+	} {
+		if _, _, why := splitCargoArgs(bad); why == "" {
+			t.Errorf("%q must be rejected", bad)
+		}
 	}
 }
 
@@ -194,6 +213,59 @@ func TestRecordGoRunnerArgs(t *testing.T) {
 	// The same arguments under a project key of the module ("go@."): same records.
 	if f, run, note := kept(open(map[string][]string{"go@.": {"-tags=dev"}})); !f || !slices.Equal(run, []string{"TestTotal"}) {
 		t.Fatalf("with go@.: filter=%v run=%v (%s)", f, run, note)
+	}
+
+	// End-to-end record -> select -> Commands -> ShellLine parity via bgraph.toml [runner_args] and [runner_env]:
+	// 1. Adding [runner_env] without re-recording invalidates the earlier record (env is part of runnerKey) while still
+	//    propagating -tags=dev and BGRAPH_E2E_ENV=ok onto Commands!
+	tomlCfg := "[runner_args]\n\"go@.\" = [\"-tags=dev\"]\n\n[runner_env]\ngo = [\"BGRAPH_E2E_ENV=ok\"]\n"
+	if err := os.WriteFile(filepath.Join(root, "bgraph.toml"), []byte(tomlCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ixToml := open(nil)
+	unrecSel, err := ixToml.Select(ctx, Change{Base: "HEAD", Worktree: true, Dynamic: DynamicOn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrecPlan, err := Commands(unrecSel, CommandOptions{})
+	if err != nil || len(unrecPlan.Commands) != 1 ||
+		!slices.Equal(unrecPlan.Commands[0].Argv, []string{"go", "test", "-tags=dev", "./shop"}) ||
+		!slices.Equal(unrecPlan.Commands[0].Env, []string{"BGRAPH_E2E_ENV=ok"}) {
+		t.Fatalf("unrecorded env plan = %+v (%v)", unrecPlan, err)
+	}
+
+	// 2. Record at clean HEAD using bgraph.toml ([runner_args] + [runner_env]), edit hook_dev.go, select & execute ShellLine!
+	if err := os.WriteFile(filepath.Join(root, "shop", "hook_dev.go"), []byte(goDevHook), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := open(nil).Record(ctx, RecordOptions{Eco: "go", Jobs: 2, Timeout: 5 * time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "shop", "hook_dev.go"), []byte(strings.Replace(goDevHook, "x + 1", "x + 2", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sel, err := open(nil).Select(ctx, Change{Base: "HEAD", Worktree: true, Dynamic: DynamicOn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := Commands(sel, CommandOptions{})
+	if err != nil || len(plan.Commands) != 1 {
+		t.Fatalf("Commands with bgraph.toml [runner_args]: %+v (%v)", plan, err)
+	}
+	wantArgv := []string{"go", "test", "-tags=dev", "-run", "^(TestTotal)$", "./shop"}
+	if !slices.Equal(plan.Commands[0].Argv, wantArgv) || !slices.Equal(plan.Commands[0].Env, []string{"BGRAPH_E2E_ENV=ok"}) {
+		t.Fatalf("plan command = %+v, want argv=%v env=[BGRAPH_E2E_ENV=ok]", plan.Commands[0], wantArgv)
+	}
+	if bash, berr := exec.LookPath("bash"); berr == nil {
+		shCmd := exec.Command(bash, "-c", ShellLine(plan.Commands[0]))
+		shCmd.Dir = root
+		if out, err := shCmd.CombinedOutput(); err != nil {
+			t.Fatalf("executing generated ShellLine failed: %v\n%s", err, out)
+		}
+	}
+	rawPlan, err := Commands(sel, CommandOptions{NoRunnerArgs: true})
+	if err != nil || len(rawPlan.Commands) != 1 || slices.Contains(rawPlan.Commands[0].Argv, "-tags=dev") || len(rawPlan.Commands[0].Env) != 0 {
+		t.Fatalf("NoRunnerArgs did not strip runner setup: %+v (%v)", rawPlan, err)
 	}
 }
 

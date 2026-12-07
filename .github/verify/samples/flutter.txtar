@@ -1,0 +1,156 @@
+Flutter: a Flutter package (depends on the Flutter SDK, tests use flutter_test) whose inc_test and label_test (a widget
+test) both import the library, plus an independent other_test.
+s1 (static): a body-only change of label selects inc_test and label_test, not other_test, run with `flutter test`.
+d1 (dynamic, same change): the LCOV records narrow inc_test (it never executes label) and keep label_test.
+f1 (dynamic): a fault in label is caught by the kept label_test.
+-- base/.gitignore --
+.dart_tool/
+build/
+coverage/
+.flutter-plugins
+.flutter-plugins-dependencies
+-- base/pubspec.yaml --
+name: counter
+publish_to: none
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+dependencies:
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+-- base/lib/counter.dart --
+import 'package:flutter/widgets.dart';
+
+int inc(int x) {
+  return x + 1;
+}
+
+String label(int x) {
+  return 'count: $x';
+}
+
+class CountText extends StatelessWidget {
+  const CountText(this.count, {super.key});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(label(count), textDirection: TextDirection.ltr);
+  }
+}
+-- base/lib/other.dart --
+String hello() {
+  return 'hello';
+}
+-- base/test/inc_test.dart --
+import 'package:counter/counter.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  test('inc', () {
+    expect(inc(1), 2);
+  });
+}
+-- base/test/label_test.dart --
+import 'package:counter/counter.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  testWidgets('shows the label', (tester) async {
+    await tester.pumpWidget(const CountText(3));
+    expect(find.text('count: 3'), findsOneWidget);
+  });
+}
+-- base/test/other_test.dart --
+import 'package:counter/other.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  test('hello', () {
+    expect(hello(), 'hello');
+  });
+}
+-- s1/lib/counter.dart --
+import 'package:flutter/widgets.dart';
+
+int inc(int x) {
+  return x + 1;
+}
+
+String label(int x) {
+  return 'count: ${x.toString()}';
+}
+
+class CountText extends StatelessWidget {
+  const CountText(this.count, {super.key});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(label(count), textDirection: TextDirection.ltr);
+  }
+}
+-- s1.want --
+scope graph
+nowiden
+select test/inc_test.dart
+select test/label_test.dart
+noselect test/other_test.dart
+command flutter test
+-- d1/lib/counter.dart --
+import 'package:flutter/widgets.dart';
+
+int inc(int x) {
+  return x + 1;
+}
+
+String label(int x) {
+  return 'count: ${x.toString()}';
+}
+
+class CountText extends StatelessWidget {
+  const CountText(this.count, {super.key});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(label(count), textDirection: TextDirection.ltr);
+  }
+}
+-- d1.want --
+scope graph
+select test/label_test.dart
+noselect test/inc_test.dart
+noselect test/other_test.dart
+narrowed test/inc_test.dart
+nonarrowed test/label_test.dart
+command test/label_test.dart
+-- f1/lib/counter.dart --
+import 'package:flutter/widgets.dart';
+
+int inc(int x) {
+  return x + 1;
+}
+
+String label(int x) {
+  return 'count: ${x + 1}';
+}
+
+class CountText extends StatelessWidget {
+  const CountText(this.count, {super.key});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(label(count), textDirection: TextDirection.ltr);
+  }
+}
+-- f1.want --
+select test/label_test.dart
+narrowed test/inc_test.dart

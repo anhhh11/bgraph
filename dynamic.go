@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/qxbao/bgraph/internal/dynamic"
+	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/dotnetdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
 	"github.com/qxbao/bgraph/internal/dynamic/jvmdyn"
@@ -13,6 +14,7 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic/phpdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/pydyn"
 	"github.com/qxbao/bgraph/internal/dynamic/rbdyn"
+	"github.com/qxbao/bgraph/internal/dynamic/rustdyn"
 	"github.com/qxbao/bgraph/internal/model"
 	"github.com/qxbao/bgraph/internal/rules"
 	"github.com/qxbao/bgraph/internal/selector"
@@ -84,6 +86,12 @@ func (ix *Index) ecoEnv(ctx context.Context, eco string, rf *rules.File, t tree.
 	case godyn.Eco:
 		env, err = ix.goFingerprint(ctx, rf)
 		return env, godyn.CollectorID, err
+	case rustdyn.Eco:
+		env, err = ix.rustFingerprint(ctx, rf)
+		return env, rustdyn.CollectorID, err
+	case dartdyn.Eco:
+		// Dart/Flutter records carry the environment of their package (its .dart_tool/package_config.json and runner): see dartUnitEnvs.
+		return "", dartdyn.CollectorID, errors.New("dart environments are per package")
 	}
 	return "", "", errors.New("no dynamic layer for ecosystem " + eco)
 }
@@ -153,6 +161,14 @@ func (ix *Index) applyDynamic(ctx context.Context, ch Change, in selector.Input,
 		}
 		if eco == godyn.Eco {
 			sel = ix.applyGoTests(ctx, in, res, sel) // per-test-function layer inside Go packages
+			continue
+		}
+		if eco == rustdyn.Eco {
+			sel = ix.applyRustTests(ctx, in, res, sel) // per-test-function layer inside Cargo targets
+			continue
+		}
+		if eco == dartdyn.Eco {
+			sel = ix.applyDartTests(ctx, in, res, sel) // per-test-file Dart/Flutter layer (docs/dynamic-layer.md §14)
 			continue
 		}
 		candidate := false

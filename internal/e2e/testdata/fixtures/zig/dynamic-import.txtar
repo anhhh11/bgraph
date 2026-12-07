@@ -1,0 +1,22 @@
+Non-literal @import(expr) widens fail-closed on .zig edits within the project, selecting only dependents of the dynamic importer.
+-- base/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addTest(.{ .root_source_file = b.path("src/loader_test.zig") });
+    _ = b.addTest(.{ .root_source_file = b.path("src/other_test.zig") });
+}
+-- base/src/plugin.zig --
+pub const ok = true;
+-- base/src/loader.zig --
+pub fn load(comptime p: []const u8) type { return @import(p); }
+-- base/src/loader_test.zig --
+const loader = @import("./loader.zig");
+test "load" { _ = loader; }
+-- base/src/other_test.zig --
+test "other" {}
+-- head/src/plugin.zig --
+pub const ok = false;
+-- want --
+widen dynamic_import
+select zig:.::test:src/loader_test.zig
+notfull

@@ -1,0 +1,166 @@
+Zig: build-wired test roots on the default `test` step and on a named step, plus a standalone project whose test files
+run with `zig test`. s1 changes a module used by one default-step root and a standalone file; s2 changes a module used only by
+the named step's root; f1 injects a fault into the s1 module.
+-- base/.gitignore --
+.zig-cache/
+zig-cache/
+zig-out/
+-- base/build.zig --
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const core = b.addModule("core", .{
+        .root_source_file = b.path("src/core.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const core_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/core_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    core_tests.root_module.addImport("core", core);
+
+    const other_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/other_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+
+    const math_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/math_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+
+    const test_step = b.step("test", "Run the default tests");
+    test_step.dependOn(&b.addRunArtifact(core_tests).step);
+    test_step.dependOn(&b.addRunArtifact(other_tests).step);
+
+    const math_step = b.step("test-math", "Run the math tests");
+    math_step.dependOn(&b.addRunArtifact(math_tests).step);
+}
+-- base/src/core.zig --
+pub fn double(x: i32) i32 {
+    return x * 2;
+}
+-- base/src/core_test.zig --
+const std = @import("std");
+const core = @import("core");
+
+test "double" {
+    try std.testing.expectEqual(@as(i32, 8), core.double(4));
+}
+-- base/src/other.zig --
+pub fn one() i32 {
+    return 1;
+}
+-- base/src/other_test.zig --
+const std = @import("std");
+const other = @import("other.zig");
+
+test "one" {
+    try std.testing.expectEqual(@as(i32, 1), other.one());
+}
+-- base/src/math.zig --
+pub fn square(x: i32) i32 {
+    return x * x;
+}
+-- base/src/math_test.zig --
+const std = @import("std");
+const math = @import("math.zig");
+
+test "square" {
+    try std.testing.expectEqual(@as(i32, 9), math.square(3));
+}
+-- base/tools/build.zig --
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{
+        .name = "tool",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = b.standardTargetOptions(.{}),
+            .optimize = b.standardOptimizeOption(.{}),
+        }),
+    });
+    b.installArtifact(exe);
+}
+-- base/tools/src/main.zig --
+const std = @import("std");
+const util = @import("util.zig");
+
+pub fn main() void {
+    std.debug.print("{d}\n", .{util.triple(2)});
+}
+-- base/tools/src/util.zig --
+const std = @import("std");
+
+pub fn triple(x: i32) i32 {
+    return x * 3;
+}
+
+test "triple" {
+    try std.testing.expectEqual(@as(i32, 6), triple(2));
+}
+-- base/tools/src/fmt.zig --
+const std = @import("std");
+
+test "fmt" {
+    try std.testing.expect(true);
+}
+-- s1/src/core.zig --
+pub fn double(x: i32) i32 {
+    return x + x;
+}
+-- s1/tools/src/util.zig --
+const std = @import("std");
+
+pub fn triple(x: i32) i32 {
+    return x + x + x;
+}
+
+test "triple" {
+    try std.testing.expectEqual(@as(i32, 6), triple(2));
+}
+-- s1.want --
+scope graph
+nowiden
+select zig:.::test:src/core_test.zig
+noselect zig:.::test:src/other_test.zig
+noselect zig:.::test:src/math_test.zig
+select zig:tools::test:src/util.zig
+noselect zig:tools::test:src/fmt.zig
+command zig build test
+command zig test src/util.zig
+commands 2
+-- s2/src/math.zig --
+pub fn square(x: i32) i32 {
+    return x * x + 0;
+}
+-- s2.want --
+scope graph
+nowiden
+select zig:.::test:src/math_test.zig
+noselect zig:.::test:src/core_test.zig
+noselect zig:.::test:src/other_test.zig
+command zig build test-math
+commands 1
+-- f1/src/core.zig --
+pub fn double(x: i32) i32 {
+    return x + x + 1;
+}
+-- f1.want --
+select zig:.::test:src/core_test.zig
+command zig build test

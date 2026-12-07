@@ -86,6 +86,12 @@ func IsWholeUnitID(id string) bool {
 	return strings.HasPrefix(id, wholePrefix) && strings.HasSuffix(id, ">") && len(id) > len(wholePrefix)+1
 }
 
+// DynamicSource reports whether p is a Dart source file the dynamic layer observes (docs/dynamic-layer.md §14).
+func DynamicSource(p string) bool { return path.Ext(p) == ".dart" }
+
+// IsGeneratedName reports whether p matches a generated Dart file naming convention (*.g.dart, *.freezed.dart, etc.).
+func IsGeneratedName(p string) bool { return generatedName.MatchString(path.Base(p)) }
+
 type edgeKey struct {
 	from, to string
 	kind     model.EdgeKind

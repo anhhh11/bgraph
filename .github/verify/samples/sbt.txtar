@@ -1,0 +1,100 @@
+sbt: an aggregating root with core, api (`dependsOn(core)`) and an independent worker, each with munit tests. s1 changes
+core (selects core and api, run as `sbt api/test core/test`); s2 changes worker only; f1 injects a fault into core.
+-- base/.gitignore --
+target/
+project/target/
+project/project/
+.bsp/
+.bloop/
+.metals/
+-- base/project/build.properties --
+sbt.version=1.13.2
+-- base/build.sbt --
+ThisBuild / scalaVersion := "3.3.9"
+ThisBuild / libraryDependencies += "org.scalameta" %% "munit" % "1.3.6" % Test
+
+lazy val root = (project in file("."))
+  .aggregate(core, api, worker)
+
+lazy val core = (project in file("core"))
+
+lazy val api = project
+  .in(file("api"))
+  .dependsOn(core)
+
+lazy val worker = (project in file("worker"))
+-- base/core/src/main/scala/com/acme/core/Core.scala --
+package com.acme.core
+
+object Core:
+  def double(x: Int): Int = x * 2
+-- base/core/src/test/scala/com/acme/core/CoreSuite.scala --
+package com.acme.core
+
+class CoreSuite extends munit.FunSuite:
+  test("double") {
+    assertEquals(Core.double(4), 8)
+  }
+-- base/api/src/main/scala/com/acme/api/Api.scala --
+package com.acme.api
+
+import com.acme.core.Core
+
+object Api:
+  def handle(x: Int): Int = Core.double(x) + 1
+-- base/api/src/test/scala/com/acme/api/ApiSuite.scala --
+package com.acme.api
+
+class ApiSuite extends munit.FunSuite:
+  test("handle") {
+    assertEquals(Api.handle(2), 5)
+  }
+-- base/worker/src/main/scala/com/acme/worker/Worker.scala --
+package com.acme.worker
+
+object Worker:
+  def run(): String = "ok"
+-- base/worker/src/test/scala/com/acme/worker/WorkerSuite.scala --
+package com.acme.worker
+
+class WorkerSuite extends munit.FunSuite:
+  test("run") {
+    assertEquals(Worker.run(), "ok")
+  }
+-- s1/core/src/main/scala/com/acme/core/Core.scala --
+package com.acme.core
+
+object Core:
+  def double(x: Int): Int = x + x
+-- s1.want --
+scope graph
+nowiden
+select sbt::core
+select sbt::api
+noselect sbt::worker
+noselect sbt::root
+command sbt
+command core/test
+command api/test
+commands 1
+-- s2/worker/src/main/scala/com/acme/worker/Worker.scala --
+package com.acme.worker
+
+object Worker:
+  def run(): String = "o" + "k"
+-- s2.want --
+scope graph
+nowiden
+select sbt::worker
+noselect sbt::core
+noselect sbt::api
+command worker/test
+commands 1
+-- f1/core/src/main/scala/com/acme/core/Core.scala --
+package com.acme.core
+
+object Core:
+  def double(x: Int): Int = x + x + 1
+-- f1.want --
+select sbt::core
+select sbt::api

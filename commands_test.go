@@ -35,10 +35,45 @@ func TestShellLineRunsEachCommandFromRepositoryRoot(t *testing.T) {
 	}
 }
 
+func TestShellLineEnvQuotingAndExecution(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is required for the POSIX shell test")
+	}
+	root := t.TempDir()
+	sub := "svc's dir"
+	if err := os.Mkdir(filepath.Join(root, sub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := ShellLine(Command{
+		Project: sub,
+		Env: []string{
+			"EMPTY=",
+			"QUOTED=a 'b' $HOME",
+			"PLAIN=ok",
+			"DASH-VAR=dashval",
+		},
+		Argv: []string{"bash", "-c", `printf '%s|%s|%s|' "$EMPTY" "$QUOTED" "$PLAIN"; printenv DASH-VAR`},
+	})
+	cmd := exec.Command(bash, "-c", line)
+	cmd.Dir = root
+	out, err := cmd.CombinedOutput()
+	want := "|a 'b' $HOME|ok|dashval\n"
+	if err != nil || string(out) != want {
+		t.Fatalf("ShellLine=%s\ngot %q (%v), want %q", line, out, err, want)
+	}
+}
+
 func TestCommandsAndExplain(t *testing.T) {
-	sel := Selection{Scope: TierGraph, Tests: []SelectedTest{{Unit: "src/a.test.ts", Project: ".", Runner: "vitest", Files: []string{"src/a.test.ts"}}}}
+	sel := Selection{Scope: TierGraph, Tests: []SelectedTest{
+		{Unit: "src/a.test.ts", Project: ".", Runner: "vitest", Files: []string{"src/a.test.ts"}},
+		{Unit: "packages/ui/src/b.test.ts", Project: "packages/ui", Runner: "vitest", Files: []string{"packages/ui/src/b.test.ts"}},
+	}}
 	plan, err := Commands(sel, CommandOptions{})
-	if err != nil || plan.Scope != TierGraph || len(plan.Commands) != 1 || !slices.Equal(plan.Commands[0].Argv, []string{"npx", "vitest", "run", "src/a.test.ts"}) {
+	if err != nil || plan.Scope != TierGraph || len(plan.Commands) != 2 ||
+		!slices.Equal(plan.Commands[0].Argv, []string{"npx", "vitest", "run", "src/a.test.ts"}) ||
+		plan.Commands[0].Shell != "npx vitest run src/a.test.ts" ||
+		plan.Commands[1].Shell != "(cd packages/ui && npx vitest run src/b.test.ts)" {
 		t.Fatalf("plan %+v, err %v", plan, err)
 	}
 	if lines := Explain(sel, "src/a.test.ts"); len(lines) == 0 || !strings.Contains(strings.Join(lines, "\n"), "src/a.test.ts") {

@@ -1,0 +1,23 @@
+A Scala source change in an sbt build next to a Node frontend selects only the affected sbt subproject.
+-- base/build.sbt --
+lazy val root = (project in file(".")).aggregate(core)
+lazy val core = (project in file("core"))
+-- base/core/src/main/scala/Core.scala --
+package acme
+class Core
+-- base/web/package.json --
+{"name":"web","devDependencies":{"vitest":"^2.0.0"}}
+-- base/web/src/a.ts --
+export const a = 1
+-- base/web/src/a.test.ts --
+import { a } from './a'
+console.log(a)
+-- head/core/src/main/scala/Core.scala --
+package acme
+class Core { def x: Int = 1 }
+-- want --
+scope graph
+notfull
+select sbt::core
+noselect sbt::root
+noselect web/src/a.test.ts

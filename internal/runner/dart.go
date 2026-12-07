@@ -16,20 +16,23 @@ const integrationNote = "integration tests run the app on a device or emulator: 
 //   - integration_test/ files of a Flutter package: a separate `flutter test <files>` (a whole `flutter test integration_test`
 //     when the list is too long), which needs a device.
 func dartCommands(tests []model.SelectedTest, opt Options) []Command {
+	type pkgKey struct{ dir, setup string }
 	type group struct {
 		runner             string
 		whole              bool
 		files, integration []string
+		rArgs, rEnv        []string
 	}
-	groups := map[string]*group{}
-	var dirs []string
+	groups := map[pkgKey]*group{}
+	var keys []pkgKey
 	for _, t := range tests {
 		dir := cleanProject(t.Project)
-		g := groups[dir]
+		k := pkgKey{dir, setupKey(t)}
+		g := groups[k]
 		if g == nil {
-			g = &group{runner: dart.RunnerDart}
-			groups[dir] = g
-			dirs = append(dirs, dir)
+			g = &group{runner: dart.RunnerDart, rArgs: t.RunnerArgs, rEnv: t.RunnerEnv}
+			groups[k] = g
+			keys = append(keys, k)
 		}
 		if t.Runner == dart.RunnerFlutter {
 			g.runner = dart.RunnerFlutter
@@ -54,28 +57,39 @@ func dartCommands(tests []model.SelectedTest, opt Options) []Command {
 			}
 		}
 	}
-	slices.Sort(dirs)
+	slices.SortFunc(keys, func(a, b pkgKey) int {
+		if a.dir != b.dir {
+			return strings.Compare(a.dir, b.dir)
+		}
+		return strings.Compare(a.setup, b.setup)
+	})
 	var cmds []Command
-	for _, dir := range dirs {
-		g := groups[dir]
-		prefix := []string{g.runner, "test"}
+	for _, k := range keys {
+		g := groups[k]
+		// dart test and flutter test have no pass-through: every argument after `--` is a test path (package:args rest).
+		// runner_args therefore all go before the test paths; a `--` among them only ends option parsing, and the paths
+		// that follow stay paths.
+		preDash, postDash := g.rArgs, []string(nil)
+		env := mergeEnv(g.rEnv)
+		prefix := append([]string{g.runner, "test"}, preDash...)
+		wholeArgv := append(slices.Clone(prefix), postDash...)
 		switch {
 		case g.whole:
-			cmds = append(cmds, Command{Runner: g.runner, Project: dir, Argv: prefix,
+			cmds = append(cmds, Command{Runner: g.runner, Project: k.dir, Argv: wholeArgv, Env: slices.Clone(env),
 				Note: "the test file set is not known file by file (or a file lies outside the package): running the whole package"})
 		case len(g.files) > 0:
-			argv := append(slices.Clone(prefix), dedupe(g.files)...)
-			c := Command{Runner: g.runner, Project: dir, Argv: argv}
+			argv := append(append(slices.Clone(prefix), dedupe(g.files)...), postDash...)
+			c := Command{Runner: g.runner, Project: k.dir, Argv: argv, Env: slices.Clone(env)}
 			if len(strings.Join(argv, " ")) > maxArgs(opt) {
-				c.Argv, c.Note = prefix, "the file list exceeds the command-line limit: running the whole package"
+				c.Argv, c.Note = wholeArgv, "the file list exceeds the command-line limit: running the whole package"
 			}
 			cmds = append(cmds, c)
 		}
 		if len(g.integration) > 0 {
-			argv := append([]string{dart.RunnerFlutter, "test"}, dedupe(g.integration)...)
-			c := Command{Runner: dart.RunnerFlutter, Project: dir, Argv: argv, Note: integrationNote}
+			argv := append(append(append([]string{dart.RunnerFlutter, "test"}, preDash...), dedupe(g.integration)...), postDash...)
+			c := Command{Runner: dart.RunnerFlutter, Project: k.dir, Argv: argv, Env: slices.Clone(env), Note: integrationNote}
 			if len(strings.Join(argv, " ")) > maxArgs(opt) {
-				c.Argv = []string{dart.RunnerFlutter, "test", "integration_test"}
+				c.Argv = append(append(append([]string{dart.RunnerFlutter, "test"}, preDash...), "integration_test"), postDash...)
 				c.Note = "the file list exceeds the command-line limit: running every integration test; " + integrationNote
 			}
 			cmds = append(cmds, c)

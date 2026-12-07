@@ -1,20 +1,22 @@
-# JVM (Maven and Gradle)
+# JVM (Maven, Gradle, sbt and Mill)
 
-bgraph selects JVM tests at Maven module / Gradle project granularity. Below the module the class graph is not a sound
-dependency relation (reflection, `ServiceLoader`, annotation processors, component scanning, generated sources), so a whole
-module is the unit; file-level information only decides which module owns a file. POMs and Gradle scripts are read as text:
-Maven and Gradle are never run during analysis.
+bgraph selects JVM tests at Maven module, Gradle project, sbt subproject and Mill module granularity. Below the module
+the JVM class graph is not a sound dependency relation on its own (reflection, `ServiceLoader`, annotation processors,
+macros, component scanning, generated sources), so a whole module or subproject is the safe static unit; source-level
+scanning of `.scala` and `.groovy` files adds intra- and cross-module package/type import chains, Spock test detection
+and test-fixture path literals without risking silent misses. POMs, Gradle scripts, `build.sbt` and `build.mill` /
+`build.sc` are read as text: build tools are never executed during static analysis.
 
 ## At a glance
 
 | | |
 |---|---|
-| Granularity | One unit per Maven module and per Gradle project (also those without tests) |
-| Unit ID format | `maven:<module dir>`: `maven:.` (root module), `maven:core`, `maven:backend/api`. `gradle:<build dir><project path>`: `gradle::` (root project of a build at the repo root), `gradle::core:api`, `gradle:backend:core` (`:core` of the build in `backend/`), `gradle:build-logic:convention` |
-| Runners | `maven` (`mvn` / `mvnw`), `gradle` (`gradle` / `gradlew`) |
-| Manifests/configs read | `pom.xml` (and local parent POMs of any file name), `.mvn/**`, `mvnw`; `settings.gradle(.kts)`, `build.gradle(.kts)`, scripts applied with `apply from:`, `buildSrc/`, `build-logic/`, included builds, `gradle.properties`, version catalogs (`*.versions.toml`), the Gradle wrapper; string literals of test sources |
+| Granularity | One unit per Maven module, Gradle project, sbt subproject and Mill module |
+| Unit ID format | `maven:<module dir>`: `maven:.`, `maven:core`. `gradle:<build dir><project path>`: `gradle::`, `gradle::core:api`, `gradle:backend:core`. `sbt:<build dir>:<project id>`: `sbt::` (unnamed single-project root), `sbt::core`, `sbt:backend:api`. `mill:<build dir>:<module path>`: `mill::core`, `mill::service:api`, `mill::` (whole-build fallback) |
+| Runners | `maven` (`mvn` / `mvnw`), `gradle` (`gradle` / `gradlew`), `sbt` (`sbt`), `mill` (`mill` / `millw`) |
+| Manifests/configs read | `pom.xml`, `.mvn/**`, `mvnw`; `settings.gradle(.kts)`, `build.gradle(.kts)`, `apply from:`, `buildSrc/`, `build-logic/`, included builds, `gradle.properties`, version catalogs (`*.versions.toml`), `gradlew`; `build.sbt`, subproject `*.sbt`, `project/build.properties`, `project/plugins.sbt`, `project/*.scala`, `.sbtopts`, `.jvmopts`; `build.mill`, `build.mill.scala`, `build.sc`, `.mill-version`, `mill` / `millw`; `.scala` (Scala 2 & 3) and `.groovy` (Groovy / Spock) packages, imports and test path literals |
 | Lockfiles | None. Gradle dependency lockfiles (`gradle.lockfile`) and `gradle/verification-metadata.xml` are ordinary files of the project that owns them (see [lockfiles](../lockfiles.md)) |
-| Dynamic layer | Optional per-test-class narrowing inside selected units, off by default (see [Test units](#test-units) and [dynamic layer](../dynamic-layer.md)) |
+| Dynamic layer | Optional per-test-class narrowing inside selected Maven/Gradle Java and Kotlin units, off by default; `sbt` / `mill` units and Maven/Gradle modules containing `.scala` or `.groovy` sources stay whole (see [Test units](#test-units) and [dynamic layer](../dynamic-layer.md)) |
 
 ## Supported layouts
 
@@ -33,13 +35,32 @@ Maven and Gradle are never run during analysis.
   Scripts under `buildSrc/` and under `src/` of an enclosing project (plugin test fixtures) are not builds.
 - **Composite builds.** `includeBuild(...)` in settings: the included build's projects are units of their own (with their own
   build directory in the unit ID). Builds included inside `pluginManagement { }` are plugin builds; the others are library builds.
-- **Mixed Maven + Gradle + other ecosystems** in one repository: each unit kind is handled independently; a Node or Python change
-  does not select JVM units and vice versa.
+- **sbt builds.** Each root `build.sbt` (or `project/build.properties`) defines an sbt build; `<build>/project/**` is its
+  meta-build (`project/plugins.sbt`, `project/*.scala`), never an independent user build. Subprojects are discovered from
+  `lazy val foo = project`, `(project in file("..."))`, `project.in(file("..."))`, `Project("id", file("..."))` and `.withId(...)`
+  in root `*.sbt` and `project/*.scala`. `.dependsOn(...)` (including configuration scopes like `% "test->test;compile->compile"`,
+  `LocalProject("...")` and `LocalRootProject`) creates inter-project edges, whereas `.aggregate(...)` registers member projects
+  without coupling unrelated siblings.
+- **Mill builds.** Each `build.mill`, `build.mill.scala` or Mill `build.sc` defines a Mill build. Nested `object` definitions
+  extending `*Module` (`ScalaModule`, `JavaModule`, `KotlinModule`, `SbtModule`, ...) become module units (`mill::core`,
+  `mill::service:api`) with inter-module edges from `def moduleDeps = Seq(...)`. A module is a test unit only when it has
+  nested test objects (`object test extends ScalaTests`, `object it ...`, any object extending a `*Tests` trait), and it runs
+  each of them; a module without one still owns its files and is reached through `moduleDeps`. Builds using `Cross[...]`,
+  `$file` imports, `package.mill` subfolder scripts or custom `millSourcePath` fail closed to a whole-build `mill::` unit
+  (`__.test`).
+- **sbt builds without a root `build.sbt`** (only `project/build.properties` and `project/*.scala`) run from the build root.
+- **Mixed Maven + Gradle + sbt + Mill + other ecosystems** in one repository: each unit kind is handled independently, and
+  root-level `sbt`/`Mill` projects skip subdirectories that hold another ecosystem's manifest (`package.json`, `Cargo.toml`,
+  `pyproject.toml`, `go.mod`, ...) and no JVM files, so a frontend or polyglot change never selects JVM units and vice versa.
+  Such a directory inside a module's source tree (`core/src/main/resources/webapp/package.json`, a JNI
+  `src/main/native/CMakeLists.txt`) stays part of the module.
 
 **File ownership.** A unit owns every file under its directory except:
 
 - the directories of nested units (a nested module's files belong to it alone);
-- build output: Maven `target/`, Gradle `build/` and `.gradle/`;
+- build and IDE output: Maven `target/`, Gradle `build/` and `.gradle/`, sbt `target/` and `project/`, Mill `out/`, plus
+  `.bsp/`, `.bloop/` and `.metals/`;
+- foreign polyglot subtrees (for root `sbt` and `Mill` builds);
 - `.git/` and `node_modules/`.
 
 Files an **enclosing** unit keeps outside its `src/` (shared configuration, test data, script plugins in `gradle/`) are also
@@ -49,22 +70,26 @@ documentation and harmless files (`LICENSE`, `.gitignore`, ...) are not shared. 
 
 ## Test units
 
-- One unit per Maven module and per Gradle project. A Gradle project gets a unit when it has a build script or at least one file of
-  its own; intermediate projects with no files are not units.
-- Units carry `Eco = jvm`, `Runner = maven | gradle`, `Project` = the module directory, `Package` = Maven `groupId:artifactId` or the
-  Gradle project path.
-- IDs: `maven:<dir>` (`.` for the repo root); `gradle:<build dir><path>` where the build dir is empty for a build at the repo
-  root. A build directory never contains `:`, so `gradle:backend:core` is unambiguous.
-- Test sources: files under `src/it/` or under a `src/<set>/` whose name contains `test` in any case (`test`, `integrationTest`,
-  Kotlin Multiplatform `jvmTest`, `commonTest`, Android `androidTest`), except `src/testFixtures/`; `.java`, `.kt`, `.kts`,
-  `.groovy`, `.scala`, `.gradle`, `.clj`. Selection does not depend on this: a unit is selected as a whole.
+- One unit per Maven module, Gradle project, sbt subproject and Mill module. A Gradle project gets a unit when it has a build
+  script or at least one file of its own; intermediate projects with no files are not units.
+- Units carry `Eco = jvm`, `Runner = maven | gradle | sbt | mill`, `Project` = the module directory, `Package` = Maven
+  `groupId:artifactId`, Gradle project path, sbt subproject ID or Mill module path.
+- IDs: `maven:<dir>` (`.` for the repo root); `gradle:<build dir><path>`, `sbt:<build dir>:<project id>` and
+  `mill:<build dir>:<module path>`, where `<build dir>` is empty for a build at the repo root.
+- Test sources: files under `src/it/`, under `src/<set>/` whose name contains `test` in any case (`test`, `integrationTest`,
+  Kotlin Multiplatform `jvmTest`, `commonTest`, Android `androidTest`, Scala `src/test/scala`, `src/test/scala-3`, Groovy
+  `src/test/groovy`), except `src/testFixtures/`, and Groovy classes extending Spock's `Specification`. Mill modules keep their
+  sources directly under `src/` (a package directory there is never a source set): their test sources are the module's test
+  object directories (`test/**`, `it/**`, ...). Extensions: `.java`, `.kt`, `.kts`, `.groovy`, `.scala`, `.gradle`, `.clj`.
 
 **Per-class narrowing (dynamic layer).** Optional and off by default (`[dynamic_layer] ecosystems = ["jvm"]` in
-[bgraph.toml](../configuration.md), or `--dynamic`). `bgraph record --eco jvm` runs each test class in a fresh JVM with a Java
-agent and records the classes and files it loaded; a later selection may then run only the test classes of a selected unit whose
-record reaches a changed file (sub-unit IDs `<unit ID>#<class>`, e.g. `maven:core#com.ex.FooTest`). The units are still
-built. It applies only when every changed file is a modified `.java`/`.kt` file of a compiled source root (or a documentation
-file), no constant changed, and the build does not use Lombok. See [dynamic layer](../dynamic-layer.md).
+[bgraph.toml](../configuration.md), or `--dynamic`). `bgraph record --eco jvm` runs each Maven/Gradle test class in a fresh JVM
+with a Java agent and records the classes and files it loaded; a later selection may then run only the test classes of a selected
+unit whose record reaches a changed file (sub-unit IDs `<unit ID>#<class>`, e.g. `maven:core#com.ex.FooTest`). It applies only
+when every changed file is a modified `.java`/`.kt` file of a compiled source root (or an unclaimed documentation file), no
+constant changed, and the build does not use Lombok. `sbt` and `Mill` units are skipped during recording, and Maven/Gradle modules
+containing `.scala` or `.groovy` sources stay whole under narrowing so ScalaTest and Spock suites are never skipped. See
+[dynamic layer](../dynamic-layer.md).
 
 ## What a unit depends on
 
@@ -72,9 +97,14 @@ file), no constant changed, and the build does not use Lombok. See [dynamic laye
 
 - every file it owns (any kind: a resource, SQL file or other non-code file selects the module);
 - shared files of enclosing units (see above);
-- files and directories named by **string literals of its test sources** (`.java`, `.kt`, `.groovy`, `.scala` under the test source
-  sets and `src/testFixtures`) that it does not own, resolved against the module directory (surefire basedir, Gradle's default test
-  `workingDir`) and against a Gradle `test { workingDir = rootDir }` or literal directory. Literals in comments are ignored.
+- **Scala and Groovy package/type imports** (`.scala` for Scala 2 & 3 including chained/braced `package`, `_root_`, selector
+  braces `import a.{B, C => D, _}`, `given` and `export`; `.groovy` including `import static`, `'''...'''`, `"""..."""`,
+  `/slashy/` and `$/dollar-slashy/$` literals, and Spock `Specification` suites), connecting files within a module and across
+  reachable upstream modules;
+- files and directories named by **string literals of its test sources** (`.java`, `.kt`, `.groovy`, `.scala` under test source
+  sets, `src/testFixtures` and Mill test object directories) that it does not own, resolved against the module directory and against a Gradle
+  `test { workingDir = rootDir }` or literal directory. Literals inside nested Scala `/* /* ... */ */` comments, Scala symbol
+  literals (`'sym`), interpolated `$` / GString expressions and regex literals are ignored.
 
 **Maven**
 
@@ -83,146 +113,95 @@ file), no constant changed, and the build does not use Lombok. See [dynamic laye
   `<extension>`, any other element with `groupId`/`artifactId` children (`annotationProcessorPaths`, dependency-plugin
   `<artifactItem>`, ...) and `groupId:artifactId[:...]` texts in plugin configuration;
 - its **local parent chain**: the parent POM files, and the references they declare (`<dependencies>`, `<build><plugins>`,
-  `<extensions>`; not `<pluginManagement>`), interpolated in the child as in the effective POM. The parent is found through
-  `relativePath` (any file name; default `../pom.xml`) when its coordinates match, otherwise as the reactor module with the parent's
-  coordinates;
-- **property interpolation**: `${project.*}`, `${pom.*}`, `${project.parent.*}`, `${revision}` and any `<properties>` of the local
-  parent chain; `${project.basedir}`, `${project.parent.basedir}`; `${maven.multiModuleProjectDirectory}`,
-  `${session.executionRootDirectory}`, `${project.rootDirectory}` and `${main.basedir}` (directory-maven-plugin) are the reactor
-  root;
-- files and directories named by paths in its POM chain that it does not own: `<sourceDirectory>`, `<testSourceDirectory>`,
-  `<resource>`/`<testResource>` directories, build-helper `<sources>` (dependencies even when absent), and any other element text
-  or attribute that looks like a relative path and names an existing file or directory (surefire `suiteXmlFile`, checkstyle
-  `configLocation`, antrun `<fileset dir="...">`, assembly descriptors). Inherited paths are resolved against the child. A path
-  into an ancestor directory is not an edge (its shared files already reach the module).
+  `<extensions>`; not `<pluginManagement>`), interpolated in the child as in the effective POM;
+- **property interpolation** and relative/wildcard plugin paths in its POM chain.
 
 **Gradle**
 
-- the unit of every project a script references, whatever the configuration: `project(":x")`, `project(path: ":x", ...)`,
-  `findProject`, `evaluationDependsOn`, `rootProject` used as a value, type-safe accessors `projects.x.y` (kebab/snake names
-  camel-cased), `testFixtures(...)`, `platform(...)`, `enforcedPlatform(...)`, string task paths such as `":x:jar"`;
-- references inside `allprojects { }` / `subprojects { }` / `project(":x") { }` / `configure(...) { }` apply to the projects that
-  block configures, and those projects also depend on the configuring script;
-- references stored in extra properties (`ext { }`, `extra`) are dependencies of every project of the build;
-- references in the project-configuring blocks of a settings script (`gradle.allprojects { }`, ...);
-- references in convention plugins of `buildSrc/`, `build-logic/` and included builds are dependencies of every project of the build;
-- scripts applied with `apply from:` (relative to the project or root, three levels) and the references inside them;
-- **composite builds**: every project of a build depends on every project of the builds it includes; a library build depends on
-  every project of the including build and of its sibling library builds (dependency substitution by coordinates is invisible to a
-  text read);
-- files named by strings starting with `../`, `$rootDir/`, `${rootProject.projectDir}/` and similar, and strings after
-  `rootProject` / `rootDir` / `settingsDir` in a call chain (`rootProject.file("data/x")`) that name an existing file or directory.
+- the unit of every project a script references (`project(":x")`, `findProject`, `evaluationDependsOn`, `rootProject`,
+  `projects.x.y`, `testFixtures(...)`, `platform(...)`, `enforcedPlatform(...)`, string task paths `":x:jar"`);
+- references inside `allprojects`, `subprojects`, `project(":x") { }`, `configure(...)`, `ext` / `extra`, settings scripts,
+  `apply from:`, `buildSrc/`, `build-logic/` and composite `includeBuild` builds.
+
+**sbt and Mill**
+
+- **sbt**: every project named in `.dependsOn(...)` (direct `val` identifier, `%` configuration mapping, `LocalProject("id")`,
+  `LocalRootProject`) on `build.sbt`, `project/*.scala` or a subproject's local `build.sbt`.
+- **Mill**: every module named in `def moduleDeps = Seq(...)` (including nested `foo.bar` module paths).
 
 ## Changes to manifests, configuration and lockfiles
 
-"Build scope" below is every JVM unit of the affected reactor/build (module tier, eco `jvm`); when that build is rooted at the
-repository root it is `full`.
-
 | Change | Effect |
 |---|---|
-| A file under any `.mvn/` directory | `global_input`, build scope of the reactor whose POM sits next to `.mvn/` |
-| `mvnw`, `mvnw.cmd` | `global_input`, build scope of that reactor |
-| `pom.xml` of a leaf module (no modules, no local children) | No widening: the module and its dependents through the graph (edges of both base and head count) |
-| Root/shared POM (lists modules or is a local parent): only `<version>` / `<parent><version>` changed, or only comments/formatting | No widening: inheriting modules are reached through their parent edge |
-| Root/shared POM: any other change, added or removed, or unreadable on one side | `manifest_changed`; build scope for the top POM of a reactor, the POM's own directory (module tier) for a mid-level parent/aggregator |
-| Any POM whose profile declares `<modules>` | `manifest_changed`, scoped as above, for any change to it |
-| Remote (non-local) parent coordinates changed, any POM | `manifest_changed`, scoped as above |
-| `pom.xml` under `src/` or `target/` (not a module) | Ordinary file of the owning module |
-| Settings script of a build, or a script it applies that sits in the settings directory | `manifest_changed`, build scope |
-| Script applied by the settings script from a subdirectory (`gradle/includes.gradle`) | No widening: graph node of the project that owns it (shared with nested projects) |
-| Build script of the root project | `manifest_changed`, build scope |
-| Project build script using `beforeProject`, `afterProject`, `projectsEvaluated`, `projectsLoaded`, or unreadable / not tokenizable | `manifest_changed`, build scope |
-| Any other project build script (including one with `allprojects { }` / `subprojects { }`) | No widening: the project, the projects it configures and their dependents through the graph |
-| Anything under `buildSrc/` or `build-logic/` | `global_input`, build scope |
-| `gradlew`, `gradlew.bat`, `gradle/wrapper/**` | `global_input`, build scope |
-| `gradle.properties` (any directory of a build) | `global_input`, build scope |
-| Version catalog: `*.versions.toml`, `gradle/*.toml` | `global_input`, build scope |
-| Other `*.gradle(.kts)` files (script plugins) | Graph node: the projects that own or apply it |
-| `gradle.lockfile`, verification metadata | Graph node: the owning project (a root-level file reaches every nested project) |
+| A file under any `.mvn/` directory, `mvnw`, `mvnw.cmd` | `global_input`, build scope of that Maven reactor |
+| `pom.xml` of a leaf module | No widening: the module and its dependents through the graph |
+| Root/shared POM: only `<version>` / `<parent><version>` or comments/formatting | No widening |
+| Root/shared POM: any other change, profile `<modules>`, or remote parent change | `manifest_changed`, reactor or mid-level POM scope |
+| Gradle settings script or root build script | `manifest_changed`, Gradle build scope |
+| Gradle `buildSrc/`, `build-logic/`, wrapper, `gradle.properties`, version catalogs | `global_input`, Gradle build scope |
+| Root `build.sbt`, `project/plugins.sbt`, `project/*.sbt`, `project/*.scala`: comment/whitespace only | No widening |
+| Root `build.sbt`, `project/plugins.sbt`, `project/*.sbt`, `project/*.scala`: any token change | `manifest_changed` (`Eco = jvm`), sbt build scope |
+| `project/build.properties`, `.sbtopts`, `.jvmopts` | `global_input` (`Eco = jvm`), sbt build scope |
+| Leaf subproject `sub/build.sbt` (in a static sbt build) | No widening: the subproject and its dependents through the graph |
+| Mill `build.mill`, `build.mill.scala`, `build.sc`, `package.mill` (non-comment change) | `manifest_changed` (`Eco = jvm`), Mill build scope |
+| `.mill-version`, `.config/mill-version`, `mill`, `millw`, `mill.bat` | `global_input` (`Eco = jvm`), Mill build scope |
 | `.java-version`, `.sdkmanrc`, `.tool-versions`, CI files and other entries of the global table | `full`, `global_input` (see [architecture](../architecture.md)) |
-
-The build scope of a Gradle build is the directory containing the settings directory and every project directory (an
-`includeFlat` or `projectDir` project may lie outside it). A change that widens an included build also reaches the including
-build's projects, which depend on every project of the included build.
 
 ## Unresolved and uncertain constructs
 
 | Construct | Effect |
 |---|---|
-| Gradle settings that hide the project list or layout: `include` / `includeFlat` / `includeBuild` with a non-literal argument (a loop, a variable), `projectDir` assigned without a literal receiver (inside `apply { }`, `with { }`), a rename to a computed name, `setProjectDir` / `setName`, a customized `buildFileName`, `apply from:` a non-literal script, an unreadable settings script | Unresolved (`dynamic_import`) at `full` tier: any change inside the build's scope selects the full suite |
-| Two module POMs in one directory | Unresolved (`unknown_import`) at `full`: any change selects the full suite |
-| Maven dependency coordinate with a property no POM defines (remote parent, `-D`) | Edges to every module it could name; on any change within the reactor, `unknown_import` is reported and the POM is seeded: the module and its dependents are selected |
-| Maven module whose own `groupId`/`artifactId` keeps an undefined property | Any coordinate reference that matches no module may name it: an edge is added |
-| Source/resource directory with an undefined property | On any change within the reactor, `unknown_import`, seeded at the POM: the module and its dependents |
-| Plugin path with a property no POM defines (`${x}/checkstyle.xml`, `${x}-suppressions.xml`) | Matched anywhere in the repository (`**/checkstyle.xml`, `**/*-suppressions.xml`); external properties (`settings.*`, `env.*`, `user.*`, `java.*`, `os.*`, `maven.*`, `session.*`, build output) are ignored |
-| Unreadable POM | The module depends on every other module |
-| Unreadable file at a parent's `relativePath` | The module depends on that file |
-| Gradle reference that cannot be placed: `project(":$name")`, `apply from:` a non-literal script, `allprojects` / `subprojects` / `childProjects` navigated as a collection, an accessor or literal `project(..)` that names no known project | The project depends on every project of its build (no widening) |
-| Gradle script that cannot be read or tokenized | Its project depends on every project of the build; a change to the script widens to the build scope |
-| File outside every module and project | General rule: `unknown_file`, `full` (see [architecture](../architecture.md)) |
-| File under a project's `build/` output | Not owned: `unknown_file` scoped to the enclosing project |
+| Gradle settings that hide the project list or layout (`include` in a loop, computed rename, `setProjectDir`, unreadable settings) | Unresolved (`dynamic_import`) at `full` tier within the build scope |
+| sbt build with computed subprojects (`Project(...)` in a loop/def, non-literal `in(file(...))`, `crossProject`, `projectMatrix`, undeclared subproject `build.sbt`, unresolved `.dependsOn`/`.aggregate` identifier, untokenizable script) | Unresolved (`dynamic_import`) at `full` tier within the sbt build scope, plus a whole-build `sbt::` fallback unit when needed |
+| Mill build using `Cross[...]`, `$file` imports, `package.mill` subfolder scripts, custom `millSourcePath` or untokenizable script | Unresolved (`dynamic_import`) at `full` tier within the Mill build scope, with a whole-build `mill::` (`__.test`) unit |
+| `.scala` or `.groovy` file with an unterminated comment or string literal | Unresolved (`uncertain_scan`) at `module` tier on the owning unit's directory |
+| Maven coordinate or source directory with an undefined property, two module POMs in one directory, unreadable POM | Fail-closed edges or `unknown_import` widening (see Maven rules above) |
+| Stray `.scala` or `.groovy` file in a repository with no Maven, Gradle, sbt or Mill build | Left to the general rules (never widened by the JVM analyzer) |
 
 ## Running the selection
 
-`bgraph command` groups the selected units by build (reactor root POM or settings script, wrapper, runner) and runs each command
-in that build's directory. The wrapper nearest to the build directory (in it or an ancestor) is used when the repository has one
-(`./mvnw`, `../gradlew`; `mvnw.cmd` / `gradlew.bat` with backslashes on Windows), otherwise `mvn` / `gradle` from `PATH`.
+`bgraph command` groups the selected units by build and runner (`maven`, `gradle`, `sbt`, `mill`) and runs each command in that
+build's directory.
 
 **Maven** (two steps):
 
 ```sh
-# scope: graph
-# maven: step 1 installs the upstream modules (-am) into the local repository ~/.m2 so that step 2 tests only the selected modules; skip step 1 when CI already installed every module. ...
 ./mvnw -pl app,core -am -DskipTests install
 ./mvnw -pl app,core verify
 ```
 
-- `-pl` entries are module directories relative to the reactor root (`.` for the root module; an entry starting with `-`, `!`, `?`
-  or `:` gets a `./` prefix).
-- `verify` keeps Failsafe integration tests.
-- If the module list does not fit the command line (8000 characters) or a directory contains `,` or a newline, a single
-  `mvn verify` of the whole reactor is emitted instead.
-
 **Gradle** (one task per project, root project as `:test`):
 
 ```sh
-# gradle: a remote build cache already avoids re-running unchanged tests; ... A project without a `test` task (no java plugin) makes `:<project>:test` fail
 ./gradlew :app:test :core:test
-(cd backend && ../gradlew :core:test)
 ```
 
-Long task lists are split into batches. Scope `none` emits no command; `full` emits no selective command.
-
-**With the dynamic layer** a narrowed Maven module runs in its own step-2 invocation with the class list in the environment, and a
-narrowed Gradle project gets an init script written to `--list-dir`:
+**sbt** (one `<subproject>/test` task per selected subproject, or `sbt test` for a single-project or whole build):
 
 ```sh
-MAVEN_ARGS='-Dtest=com.ex.FooTest,com.ex.FooTest$*' ./mvnw -pl core -Dsurefire.failIfNoSpecifiedTests=false verify
-./gradlew -I lists/gradle-classes-_.gradle :app:testClasses :core:test
+sbt api/test core/test
 ```
 
-A unit whose kept class list is empty is only compiled (Maven step 1; Gradle `:p:testClasses`). Without `--list-dir`, narrowed
-Gradle projects run whole (noted). `MAVEN_ARGS` needs Maven 3.9 or newer; an older Maven ignores it and runs every class.
+**Mill** (one `<module>.<test object>` target per test object of each selected module, or `__.test` for a whole build; uses
+`./mill` or `./millw` when present):
+
+```sh
+./millw app.it + app.test + core.test
+```
+
+`[runner_args]` (`sbt`, `mill`) go before the tasks and `[runner_env]` sets the environment of the command. Long task lists in
+Gradle, sbt and Mill are split into batches below the 8000-character command-line limit. Scope `none` emits no
+command; `full` emits no selective command.
 
 ## Known gaps and over-selection
 
-- **Paths built at run time** in tests (`"../" + name`, `System.getProperty`, `Paths.get` with variables) and other test working
-  directories are not seen; only literal paths are.
-- A plugin parameter whose whole value is one undefined property (`<configLocation>${x}</configLocation>`) may point anywhere and
-  is ignored.
-- Gradle `workingDir` set by a convention plugin (`buildSrc/`, `build-logic/`) is not modelled; only scripts of the projects are read.
-- Gradle projects declared by a settings plugin (automatic include) rather than `include(...)` are not seen: they are not units,
-  and their files belong to the enclosing project.
-- Maven profile activation is not evaluated: modules and references of every profile count (union).
-- Granularity is the module: any change in a module selects all of its tests and every downstream module; a widely used module
-  (`*-common`) selects nearly everything.
-- Every file under a module directory is owned, including documentation: a `README.md` inside a module selects that module.
-- Convention plugins in `buildSrc/` / `build-logic/` and included builds connect every project of the build to every project they
-  name, because which project applies which plugin is not modelled.
-- A library build of a composite build depends on every project of the including build and of its sibling library builds.
-- Every Gradle project with a build script or a file is a unit; `:<project>:test` fails for a project without a `test` task.
-- Maven step 1 builds the upstream modules (`-am`) into `~/.m2`; without it, step 2 would use stale artifacts.
-- Maven aggregator (`pom` packaging) modules are units and appear in `-pl` lists (they run no tests).
+- **Paths built at run time** in tests (`"../" + name`, `System.getProperty`, `Paths.get` with variables) and non-literal test
+  working directories are not seen; only static literal paths are.
+- `sbt` builds using `sbt-crossproject` (`crossProject`) or `sbt-projectmatrix` (`projectMatrix`), and Mill builds using `Cross[...]`
+  or multi-file `package.mill` scripts, widen conservatively to the whole build.
+- Granularity is the module/subproject: any source change in a module selects all of its tests and every downstream module.
+- Per-class dynamic narrowing supports Maven and Gradle Java/Kotlin modules; `sbt` and `Mill` builds and modules containing
+  `.scala` or `.groovy` sources stay whole.
 
 ## See also
 

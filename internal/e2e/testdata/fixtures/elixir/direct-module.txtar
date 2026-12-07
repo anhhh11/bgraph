@@ -1,0 +1,38 @@
+Direct module dependency: changing lib/math.ex selects test/math_test.exs and not test/other_test.exs.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: []]
+end
+-- base/lib/math.ex --
+defmodule Demo.Math do
+  def add(a, b), do: a + b
+end
+-- base/lib/other.ex --
+defmodule Demo.Other do
+  def greet, do: "hi"
+end
+-- base/test/test_helper.exs --
+ExUnit.start()
+-- base/test/math_test.exs --
+defmodule Demo.MathTest do
+  use ExUnit.Case
+  test "add" do
+    assert Demo.Math.add(1, 2) == 3
+  end
+end
+-- base/test/other_test.exs --
+defmodule Demo.OtherTest do
+  use ExUnit.Case
+  test "greet" do
+    assert Demo.Other.greet() == "hi"
+  end
+end
+-- head/lib/math.ex --
+defmodule Demo.Math do
+  def add(a, b), do: a + b + 0
+end
+-- want --
+scope graph
+select test/math_test.exs
+noselect test/other_test.exs

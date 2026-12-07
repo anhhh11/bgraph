@@ -64,11 +64,13 @@ type Resolver struct {
 	effs   map[string]*effEntry
 	errs   map[string]error
 	cfgIdx map[string][]string
+	exts   map[Extend]bool // tsconfig extends relations met while loading configs
 }
 
 // New creates a resolver over tree t.
 func New(t tree.Tree, opt Options) *Resolver {
-	return &Resolver{t: t, opt: opt, pkgs: map[string]*pkgEntry{}, effs: map[string]*effEntry{}, errs: map[string]error{}}
+	return &Resolver{t: t, opt: opt, pkgs: map[string]*pkgEntry{}, effs: map[string]*effEntry{}, errs: map[string]error{},
+		exts: map[Extend]bool{}}
 }
 
 var exts = []string{".ts", ".tsx", ".d.ts", ".mts", ".d.mts", ".cts", ".d.cts", ".js", ".jsx", ".mjs", ".cjs", ".json", ".node", ".vue", ".svelte"}

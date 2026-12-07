@@ -1,0 +1,136 @@
+Elixir umbrella (the `mix new --umbrella` layout): web depends on core with `in_umbrella: true`, admin is independent.
+s1 changes core (selects core's and web's tests, run from each app directory); f1 injects a fault into core.
+-- base/.gitignore --
+_build/
+deps/
+cover/
+erl_crash.dump
+-- base/mix.exs --
+defmodule Umbrella.MixProject do
+  use Mix.Project
+
+  def project do
+    [apps_path: "apps", version: "0.1.0", start_permanent: false, deps: []]
+  end
+end
+-- base/config/config.exs --
+import Config
+-- base/apps/core/mix.exs --
+defmodule Core.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :core,
+      version: "0.1.0",
+      build_path: "../../_build",
+      config_path: "../../config/config.exs",
+      deps_path: "../../deps",
+      lockfile: "../../mix.lock",
+      elixir: "~> 1.14",
+      deps: []
+    ]
+  end
+end
+-- base/apps/core/lib/core/calc.ex --
+defmodule Core.Calc do
+  def inc(x), do: x + 1
+end
+-- base/apps/core/test/test_helper.exs --
+ExUnit.start()
+-- base/apps/core/test/calc_test.exs --
+defmodule Core.CalcTest do
+  use ExUnit.Case
+
+  test "inc" do
+    assert Core.Calc.inc(1) == 2
+  end
+end
+-- base/apps/web/mix.exs --
+defmodule Web.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :web,
+      version: "0.1.0",
+      build_path: "../../_build",
+      config_path: "../../config/config.exs",
+      deps_path: "../../deps",
+      lockfile: "../../mix.lock",
+      elixir: "~> 1.14",
+      deps: deps()
+    ]
+  end
+
+  defp deps do
+    [{:core, in_umbrella: true}]
+  end
+end
+-- base/apps/web/lib/web/controller.ex --
+defmodule Web.Controller do
+  alias Core.Calc
+
+  def handle(x), do: Calc.inc(x) * 10
+end
+-- base/apps/web/test/test_helper.exs --
+ExUnit.start()
+-- base/apps/web/test/controller_test.exs --
+defmodule Web.ControllerTest do
+  use ExUnit.Case
+
+  test "handle" do
+    assert Web.Controller.handle(1) == 20
+  end
+end
+-- base/apps/admin/mix.exs --
+defmodule Admin.MixProject do
+  use Mix.Project
+
+  def project do
+    [
+      app: :admin,
+      version: "0.1.0",
+      build_path: "../../_build",
+      config_path: "../../config/config.exs",
+      deps_path: "../../deps",
+      lockfile: "../../mix.lock",
+      elixir: "~> 1.14",
+      deps: []
+    ]
+  end
+end
+-- base/apps/admin/lib/admin/dash.ex --
+defmodule Admin.Dash do
+  def ok, do: :ok
+end
+-- base/apps/admin/test/test_helper.exs --
+ExUnit.start()
+-- base/apps/admin/test/dash_test.exs --
+defmodule Admin.DashTest do
+  use ExUnit.Case
+
+  test "ok" do
+    assert Admin.Dash.ok() == :ok
+  end
+end
+-- s1/apps/core/lib/core/calc.ex --
+defmodule Core.Calc do
+  def inc(x), do: 1 + x
+end
+-- s1.want --
+scope graph
+nowiden
+select apps/core/test/calc_test.exs
+select apps/web/test/controller_test.exs
+noselect apps/admin/test/dash_test.exs
+command (cd apps/core && mix test test/calc_test.exs)
+command (cd apps/web && mix test test/controller_test.exs)
+commands 2
+-- f1/apps/core/lib/core/calc.ex --
+defmodule Core.Calc do
+  def inc(x), do: x + 2
+end
+-- f1.want --
+select apps/core/test/calc_test.exs
+select apps/web/test/controller_test.exs

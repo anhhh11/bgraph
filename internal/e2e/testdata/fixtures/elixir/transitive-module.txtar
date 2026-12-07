@@ -1,0 +1,41 @@
+Transitive module dependency: test -> service -> math selects service_test and math_test, not unrelated_test.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: []]
+end
+-- base/lib/math.ex --
+defmodule Demo.Math do
+  def double(x), do: x * 2
+end
+-- base/lib/service.ex --
+defmodule Demo.Service do
+  alias Demo.Math
+  def compute(x), do: Math.double(x)
+end
+-- base/lib/unrelated.ex --
+defmodule Demo.Unrelated do
+  def ok, do: :ok
+end
+-- base/test/service_test.exs --
+defmodule Demo.ServiceTest do
+  use ExUnit.Case
+  test "compute" do
+    assert Demo.Service.compute(2) == 4
+  end
+end
+-- base/test/unrelated_test.exs --
+defmodule Demo.UnrelatedTest do
+  use ExUnit.Case
+  test "ok" do
+    assert Demo.Unrelated.ok() == :ok
+  end
+end
+-- head/lib/math.ex --
+defmodule Demo.Math do
+  def double(x), do: x + x
+end
+-- want --
+scope graph
+select test/service_test.exs
+noselect test/unrelated_test.exs

@@ -1,0 +1,30 @@
+elixirc_paths(:test) directory outside test/ (e.g. support/) links implicitly to all tests of that Mix project.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", elixirc_paths: elixirc_paths(Mix.env()), deps: []]
+  defp elixirc_paths(:test), do: ["lib", "support"]
+  defp elixirc_paths(_), do: ["lib"]
+end
+-- base/support/shared_case.ex --
+defmodule Demo.SharedCase do
+  def ok, do: :ok
+end
+-- base/test/a_test.exs --
+defmodule Demo.ATest do
+  use ExUnit.Case
+  test "a", do: assert true
+end
+-- base/test/b_test.exs --
+defmodule Demo.BTest do
+  use ExUnit.Case
+  test "b", do: assert true
+end
+-- head/support/shared_case.ex --
+defmodule Demo.SharedCase do
+  def ok, do: :ok2
+end
+-- want --
+scope graph
+select test/a_test.exs
+select test/b_test.exs

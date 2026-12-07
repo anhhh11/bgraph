@@ -1,0 +1,25 @@
+Mixed Zig + Node repository: editing a Zig source selects only the Zig test, never Node tests.
+-- base/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addTest(.{ .root_source_file = b.path("src/math_test.zig") });
+}
+-- base/src/math.zig --
+pub fn add(a: i32, b: i32) i32 { return a + b; }
+-- base/src/math_test.zig --
+const math = @import("./math.zig");
+test "add" { _ = math.add(1, 2); }
+-- base/web/package.json --
+{"name":"web","devDependencies":{"vitest":"^1.0.0"}}
+-- base/web/src/val.ts --
+export const v = 1
+-- base/web/src/val.test.ts --
+import { v } from './val'
+console.log(v)
+-- head/src/math.zig --
+pub fn add(a: i32, b: i32) i32 { return a + b + 1; }
+-- want --
+scope graph
+select zig:.::test:src/math_test.zig
+noselect web/src/val.test.ts
+notfull
