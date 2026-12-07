@@ -488,7 +488,7 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	for _, rt := range ruleTargets {
 		matched := false
 		for _, u := range units {
-			if ruleTargetMatches(u, rt.target) {
+			if RuleTargetMatches(u, rt.target) {
 				matched = true
 				choose(u, rt.reason, true)
 			}
@@ -619,9 +619,9 @@ func unitWithin(u model.TestUnit, dir string) bool {
 	return false
 }
 
-// ruleTargetMatches: unit u is selected by the [[rule]] affects target t: its unit ID, a directory holding the unit's project,
+// RuleTargetMatches reports whether unit u is selected by the [[rule]] affects target t: its unit ID, a directory holding the unit's project,
 // one of its files or its directory (TestUnit.Dir), or a glob matching one of its files.
-func ruleTargetMatches(u model.TestUnit, t string) bool {
+func RuleTargetMatches(u model.TestUnit, t string) bool {
 	if t == u.ID {
 		return true
 	}
