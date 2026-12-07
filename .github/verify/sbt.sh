@@ -11,6 +11,7 @@ SAMPLE=$VERIFY_DIR/samples/sbt.txtar
 group "sbt: base repository"
 new_repo
 commit_base
+warm_up "sbt" sbt -batch update Test/compile || true
 endgroup
 scenario s1
 scenario s2

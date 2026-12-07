@@ -148,6 +148,35 @@ want() {
 	done <<<"$lines"
 }
 
+# with_timeout CMD...: run CMD under `timeout` ($VERIFY_CMD_TIMEOUT seconds, default 900) when the platform has one, so a
+# command stuck on a download or a prompt fails its check instead of running into the job timeout.
+with_timeout() {
+	local t=${VERIFY_CMD_TIMEOUT:-900}
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "$t" "$@"
+	elif command -v gtimeout >/dev/null 2>&1; then
+		gtimeout "$t" "$@"
+	else
+		"$@"
+	fi
+}
+
+# warm_up LABEL CMD...: run CMD in $REPO until it succeeds (5 attempts, growing pauses) so that toolchain and dependency
+# downloads, which public repositories sometimes rate-limit (HTTP 429), happen before the checked commands run.
+warm_up() {
+	local label=$1 i
+	shift
+	for i in 1 2 3 4 5; do
+		if (cd "$REPO" && with_timeout "$@" </dev/null); then
+			return 0
+		fi
+		echo "::warning::$label: warm-up attempt $i failed; retrying in $((i * 30))s"
+		sleep $((i * 30))
+	done
+	bad "$label: warm-up failed after 5 attempts (toolchain or dependency download)"
+	return 1
+}
+
 # run_plan NAME pass|fail: run every command of $OUT/NAME.plan.json from the repository root. pass: all must succeed;
 # fail: at least one must fail (fault injection).
 run_plan() {
@@ -161,7 +190,7 @@ run_plan() {
 	for line in "${shells[@]}"; do
 		n=$((n + 1))
 		group "$name: run [$n/${#shells[@]}] $line"
-		if (cd "$REPO" && bash -c "$line"); then
+		if (cd "$REPO" && with_timeout bash -c "$line" </dev/null); then
 			echo "exit 0"
 		else
 			echo "exit $?"
