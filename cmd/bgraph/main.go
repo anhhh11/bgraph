@@ -53,7 +53,7 @@ Usage:
   bgraph agent install   [--root DIR] [--target auto|claude|agents|claude,agents] [--skill] [--hook] [--mcp] [--json]
   bgraph agent uninstall [--root DIR] [--json]
   bgraph agent hook      (PostToolUse hook of Claude Code and Codex, reads stdin)
-  bgraph audit     --results FILE [--results FILE ...] [--format auto|junit|jest-json|playwright-json|go-json] [--root DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--log FILE] [--strict] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
+  bgraph audit     --results FILE [--results FILE ...] [--format auto|junit|trx|jest-json|playwright-json|go-json] [--root DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--log FILE] [--strict] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
   bgraph audit     --summary --log FILE [--json]
   bgraph record    [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--units GLOB] [--jobs N] [--timeout D] [--allow-dirty] [--out FILE] [--build-args ARGS] [--keep-logs] [--json]
   bgraph dynamic import [--root DIR] FILE

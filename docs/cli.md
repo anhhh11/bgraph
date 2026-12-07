@@ -193,7 +193,7 @@ Analyzes the working tree and prints `files`, `edges`, `test units`, `unresolved
 ## `audit`
 
 ```text
-bgraph audit --results FILE [--results FILE ...] [--format auto|junit|jest-json|playwright-json|go-json]
+bgraph audit --results FILE [--results FILE ...] [--format auto|junit|trx|jest-json|playwright-json|go-json]
              [--root DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--log FILE] [--strict] [dynamic flags]
 bgraph audit --summary --log FILE [--json]
 ```
@@ -204,24 +204,32 @@ on the base; the audit cannot tell which, so it reports and a human judges.
 
 | Flag | Meaning |
 |---|---|
-| `--results FILE` | test results (repeatable): JUnit XML, Jest/Vitest JSON, Playwright JSON, `go test -json` output |
-| `--format` | `auto` (default) or a fixed format: `junit`, `jest-json`, `playwright-json`, `go-json` |
-| `--json` | print the report as JSON: `scope`, `base`, `head`, `selected`, `total` (test units at head), `full` (the selection runs the whole suite), `failed`, `missed[]`, `unmapped[]`, `clean` |
+| `--results FILE` | test results (repeatable): JUnit XML, VSTest TRX (`dotnet test --logger trx`), Jest/Vitest JSON, Playwright JSON, `go test -json` output |
+| `--format` | `auto` (default) or a fixed format: `junit`, `trx`, `jest-json`, `playwright-json`, `go-json` |
+| `--json` | print the report as JSON: `scope`, `base`, `head`, `selected`, `total` (test units at head), `full` (the selection runs the whole suite), `failed`, `missed[]`, `unmapped[]`, `warnings[]` (optional), `clean` |
 | `--log FILE` | append one JSON line per run (the report's fields and `time`) and print the number of clean runs in a row |
-| `--strict` | also exit `3` when a failure cannot be mapped to a test file |
+| `--strict` | also exit `3` when a failure cannot be mapped to a test file or unit |
 | `--summary` | with `--log FILE` and no `--results`: aggregate the log instead of auditing (see below) |
 
-A failed test in `missed[]` or `unmapped[]` has `file` (the test file it was mapped to), `test`, `source` (the results
-file) and `reason`; failures mapped by package instead of file have `unit` instead of `file`.
+A failed test in `missed[]` or `unmapped[]` has `file` (the test file it was mapped to, when known), `unit` (the test
+unit ID for package-, module-, target- or project-level ecosystems), `test`, `source` (the results file) and `reason`.
 
-- Failures that cannot be attributed to a known test file (for example JUnit from Mocha with describe names only) are
-  listed as `unmapped`, never dropped.
+- Failures are mapped across all 11 ecosystems: file-level test units (Node, Python, Ruby, Dart), Go packages
+  (`go-json`), JVM Maven/Gradle modules (Surefire/Gradle JUnit class or file names), .NET projects (VSTest `.trx` and
+  JUnit class, file or test assembly paths), PHP Composer/PHPUnit/Pest projects (JUnit `file` or `class`), Rust Cargo
+  targets (`cargo nextest` binary IDs, doc-tests, `.rs` files and `#[test]` functions), SwiftPM test targets
+  (`swift test --xunit-output`), and C/C++ CTest/Meson registered tests and GoogleTest suites.
+- Failures that cannot be attributed to a known test file or unit (for example JUnit from Mocha with describe names
+  only, or a failure ambiguous between a selected and an unselected unit) are listed as `unmapped`, never dropped. When
+  all failed test cases in a non-full run are `unmapped`, `audit` emits a `warnings` notice so an unverified run is
+  visible even without `--strict`.
 - `go test -json` (`go-json`, auto-detected when the first line is a test2json event): a failed test maps to the Go
   unit whose import path is the event's `Package` (the unit is the package, `go:<dir>`). Only leaf failures count (a
   parent test fails with its subtest); a package that failed with no failed test (build failure, panic in `init` or
   `TestMain`, timeout) is one failure named `(package failed)`. Lines that are not JSON (build errors when stderr is
   merged) are skipped; with them in the first line, pass `--format go-json`.
-- A failure in a unit removed by the dynamic layer is a miss like any other.
+- A failure in a unit or sub-unit removed by the dynamic layer — including a Go test function, a JVM or .NET test class,
+  or a PHP test file excluded by `class_filter` — is a miss like any other.
 - A run whose scope is `full` is trivially clean.
 
 `--summary` reads a log (one line per run, possibly concatenated from several CI artifacts) and prints: runs, clean runs,
