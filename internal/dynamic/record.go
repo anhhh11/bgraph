@@ -67,6 +67,13 @@ type Record struct {
 	// Dirs: Go function records list the repository package directories of the test binary's build closure; the record is
 	// usable only while each holds, at the base, no .go file that is not among Deps (a file added to a compiled package).
 	Dirs []string `json:"dirs,omitempty"`
+	// RunEnv: a hash of the extra environment variables the recording gave the unit processes (bgraph.RecordOptions.Env), ""
+	// for none. It stays out of Env (the selection computes Env without them) and only tells a resumed recording which records
+	// were made under the same caller environment.
+	RunEnv string `json:"run_env,omitempty"`
+	// Paths: a digest of the paths of the tree the recording ran in (every file, not only the dependencies). A resumed recording
+	// keeps a record only in a tree with the same paths: a file added since could be picked up by a new run.
+	Paths string `json:"paths,omitempty"`
 }
 
 // valid reports whether r is well formed enough to be stored and considered at all.

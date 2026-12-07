@@ -203,13 +203,14 @@ func (ix *Index) recordPHP(ctx context.Context, opt RecordOptions, rf *rules.Fil
 		if c, ok := currentByEnv[env]; ok {
 			return c
 		}
-		c := dynamic.Current(old, phpdyn.Eco, env, phpdyn.CollectorID, wt)
+		c := resumable(opt, wt, dynamic.Current(old, phpdyn.Eco, env, phpdyn.CollectorID, wt))
 		currentByEnv[env] = c
 		return c
 	}
 	var lists []listed
 	var files, reused []phpdyn.FileUnit
-	m := map[string]string{} // sub-unit → env
+	reusedRec := map[string]dynamic.Record{} // reused test file → its kept record
+	m := map[string]string{}                 // sub-unit → env
 	for _, u := range units {
 		if ctx.Err() != nil {
 			return nil, skipped, ctx.Err()
@@ -246,7 +247,9 @@ func (ix *Index) recordPHP(ctx context.Context, opt RecordOptions, rf *rules.Fil
 			sum.Env = env
 			m[fu.ID()] = env
 			// Do not reuse a record that wrote shared state outside the repository: re-running lets SharedStateTaint inspect it.
-			if r, ok := cur[fu.ID()]; ok && !strings.Contains(r.Incomplete, phpdyn.SharedStateReason) {
+			// Nor one whose shared-state check an interrupted recording could not do: running it again checks it.
+			if r, ok := cur[fu.ID()]; ok && !strings.Contains(r.Incomplete, phpdyn.SharedStateReason) && !strings.Contains(r.Incomplete, phpdyn.InterruptedReason) {
+				reusedRec[fu.ID()] = r
 				sum.Reused++
 				reused = append(reused, fu)
 				continue
@@ -291,13 +294,6 @@ func (ix *Index) recordPHP(ctx context.Context, opt RecordOptions, rf *rules.Fil
 			}
 		}
 		appendOuts(outs)
-		if partial {
-			recs = phpdyn.SharedStateTaint(outs, recs)
-			// Cancelled midway: persist finished test-file records and defer file-list records until a full run finishes.
-			return recs, skipped, err
-		}
-		// If any newly recorded test file wrote shared state outside the repository, re-run reused files so SharedStateTaint
-		// can inspect whether they read it (regardless of which file finished before an earlier interruption).
 		anyWritten := false
 		for _, o := range outs {
 			if len(o.Written) > 0 {
@@ -305,6 +301,26 @@ func (ix *Index) recordPHP(ctx context.Context, opt RecordOptions, rf *rules.Fil
 				break
 			}
 		}
+		// uncheckReused re-stores the kept records of the reused test files that did not run again as unchecked: a test
+		// file of this recording wrote shared state they may read, and the interruption left no run to tell.
+		uncheckReused := func(ran map[string]bool) {
+			for _, f := range reused {
+				if !ran[f.ID()] {
+					recs = append(recs, phpdyn.Unchecked(reusedRec[f.ID()], "kept by --resume while another test file wrote shared state", now))
+				}
+			}
+		}
+		if partial {
+			// Cancelled midway: persist finished test-file records and defer file-list records until a full run finishes.
+			// Test files that did not run may write what a finished one read, which SharedStateTaint cannot see.
+			recs = phpdyn.InterruptedTaint(outs, phpdyn.SharedStateTaint(outs, recs))
+			if anyWritten {
+				uncheckReused(nil)
+			}
+			return recs, skipped, err
+		}
+		// If any newly recorded test file wrote shared state outside the repository, re-run reused files so SharedStateTaint
+		// can inspect whether they read it (regardless of which file finished before an earlier interruption).
 		if anyWritten && len(reused) > 0 {
 			extra, eerr := phpdyn.Collect(ctx, ropt, reused)
 			epartial := eerr != nil && ctx.Err() != nil
@@ -316,6 +332,13 @@ func (ix *Index) recordPHP(ctx context.Context, opt RecordOptions, rf *rules.Fil
 			sum.Reused -= len(extra)
 			recs = phpdyn.SharedStateTaint(outs, recs)
 			if epartial {
+				// Every writer ran (the first collection finished), so the reused files that ran again are checked; the
+				// others keep a record that was never checked against this recording's writes.
+				ran := map[string]bool{}
+				for _, o := range extra {
+					ran[o.Unit] = true
+				}
+				uncheckReused(ran)
 				return recs, skipped, eerr
 			}
 		} else {

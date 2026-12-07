@@ -2,6 +2,8 @@ package bgraph
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -44,7 +46,8 @@ type RecordOptions struct {
 	// Out: write the records to this JSONL file (to import elsewhere with ImportRecords) instead of the state directory.
 	Out string
 	// Env: extra environment variables for the test processes (e.g. PYTHONPATH=<checkout>/src so that a worktree's sources
-	// shadow an editable install of another checkout). They are not part of the environment fingerprint.
+	// shadow an editable install of another checkout). They are not part of the environment fingerprint; records carry a hash
+	// of them (RunEnv) so that Resume keeps only records made with the same Env.
 	Env []string
 	// BuildArgs: extra Maven/Gradle arguments of the JVM recording build (e.g. -Dmaven.repo.local=...), or extra arguments of
 	// `dotnet build` / `dotnet test` of the .NET recording (e.g. -c Release).
@@ -52,8 +55,10 @@ type RecordOptions struct {
 	// KeepLogs keeps the JVM collector logs (for debugging; they are removed by default).
 	KeepLogs bool
 	// Resume (Python, Node, Ruby, PHP, Go): do not run again the units whose stored record (in the state directory, or Out) is
-	// still current at the recorded tree: same environment and collector, passed, dependencies unchanged. Their records stay as
-	// they are. With a recording cancelled midway (whose finished records are stored), the next Resume run only runs what is left.
+	// still current at the recorded tree: same environment and collector, passed, dependencies unchanged; for Python, Node,
+	// Ruby and PHP also the same Env and a recorded tree with exactly the file paths of the working tree (a file added
+	// since could be picked up by a new run). Their records stay as they are. With a recording cancelled midway (whose
+	// finished records are stored), the next Resume run only runs what is left.
 	Resume bool
 	// Progress is called after each unit.
 	Progress func(done, total int, rec DynamicRecord, elapsed time.Duration, tail string)
@@ -245,6 +250,7 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	sum.Commit = head
 	now := time.Now()
 	stores := map[string][]dynamic.Record{}
+	runEnv, paths := opt.callerEnvKey(), pathsKey(wt)
 	var all []dynamic.Record
 	// stopped: ctx was cancelled; the records made so far (an ecosystem may hand back those of the units that finished) are
 	// stored and the cancellation is returned.
@@ -252,12 +258,17 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	for _, e := range ecos {
 		var recs []dynamic.Record
 		var skipped []string
+		reused := sum.Reused
 		recs, skipped, err = ix.recordWithRunners(ctx, e, opt, rf, an, wt, head, now, keep, &sum)
 		sum.Skipped = append(sum.Skipped, skipped...)
 		if err != nil && ctx.Err() == nil {
 			return sum, err
 		}
-		if len(recs) > 0 {
+		for i := range recs {
+			recs[i].RunEnv, recs[i].Paths = runEnv, paths
+		}
+		// An ecosystem whose every unit Resume kept has no new record but is still recorded (its store holds them).
+		if len(recs) > 0 || sum.Reused > reused {
 			sum.Ecos = append(sum.Ecos, e)
 			stores[e] = recs
 			all = append(all, recs...)
@@ -306,6 +317,9 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 		for _, e := range sum.Ecos {
 			p := dynamic.StorePath(ix.stateDir, e)
 			paths = append(paths, p)
+			if len(stores[e]) == 0 {
+				continue // every unit kept by Resume: the store is already current
+			}
 			w, aerr := dynamic.Add(p, stores[e])
 			sum.Warnings = append(sum.Warnings, w...)
 			if aerr != nil && err == nil {
@@ -334,6 +348,47 @@ func (ix *Index) resumeRecords(opt RecordOptions, eco string) []dynamic.Record {
 	return old
 }
 
+// resumable returns the units of current (dynamic.Current's records of one environment) whose record a resumed recording may
+// keep without running the unit again (Python, Node, Ruby, PHP):
+//   - made under the same caller environment (RecordOptions.Env, RunEnv), which the environment fingerprint leaves out;
+//   - made in a tree with exactly the paths of wt (Paths). dynamic.Current only checks the files a record lists; a file added
+//     since (a conftest.py on a test's path, a Jest __mocks__ file, a file in a directory a Ruby unit lists, a PHP file found
+//     by a glob) could be picked up by a new run and become a dependency the old record lacks. With the same paths no such
+//     file exists, and a changed or removed dependency fails dynamic.Current.
+func resumable(opt RecordOptions, wt tree.Tree, current map[string]dynamic.Record) map[string]dynamic.Record {
+	if len(current) == 0 {
+		return current
+	}
+	runEnv, paths := opt.callerEnvKey(), pathsKey(wt)
+	out := map[string]dynamic.Record{}
+	for unit, r := range current {
+		if r.RunEnv == runEnv && r.Paths == paths {
+			out[unit] = r
+		}
+	}
+	return out
+}
+
+// pathsKey is a digest of the paths of t (files, sorted), stored in records as Paths.
+func pathsKey(t tree.Tree) string {
+	h := sha256.New()
+	for _, p := range t.Files() {
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// callerEnvKey identifies the caller's extra environment (Env) of the unit processes: "" for none, else a hash of the
+// variables in order (a later duplicate overrides an earlier one).
+func (o RecordOptions) callerEnvKey() string {
+	if len(o.Env) == 0 {
+		return ""
+	}
+	h := sha256.Sum256([]byte(strings.Join(o.Env, "\x00")))
+	return hex.EncodeToString(h[:])
+}
+
 // recordPython records the Python units (docs/dynamic-layer.md §4).
 func (ix *Index) recordPython(ctx context.Context, opt RecordOptions, rf *rules.File, an *analyzed, wt tree.Tree, head string,
 	now time.Time, keep func(string) bool, sum *RecordSummary) ([]dynamic.Record, []string, error) {
@@ -355,7 +410,7 @@ func (ix *Index) recordPython(ctx context.Context, opt RecordOptions, rf *rules.
 	env := mixEnv(pydyn.Fingerprint(collector, in.Lines, wt), opt.runnerKey)
 	sum.Env = env
 	if opt.Resume {
-		current := dynamic.Current(ix.resumeRecords(opt, python.Name), python.Name, env, collector, wt)
+		current := resumable(opt, wt, dynamic.Current(ix.resumeRecords(opt, python.Name), python.Name, env, collector, wt))
 		var todo []pydyn.Unit
 		for _, u := range units {
 			if _, ok := current[u.ID]; ok {
@@ -450,7 +505,7 @@ func (ix *Index) recordNode(ctx context.Context, opt RecordOptions, rf *rules.Fi
 	env := mixEnv(nodedyn.Fingerprint(collector, probe, installed, wt), opt.runnerKey)
 	sum.Env = env
 	if opt.Resume {
-		current := dynamic.Current(ix.resumeRecords(opt, node.Name), node.Name, env, collector, wt)
+		current := resumable(opt, wt, dynamic.Current(ix.resumeRecords(opt, node.Name), node.Name, env, collector, wt))
 		var todo []nodedyn.Unit
 		for _, u := range units {
 			if _, ok := current[u.ID]; ok {

@@ -639,3 +639,129 @@ func TestRecordPHPCancelResume(t *testing.T) {
 		t.Fatalf("stored shared-state writer must not be reused on resume: err=%v sum=%+v calls=%v", err, sum, readLines(t, logFile))
 	}
 }
+
+// Review fixes of Resume (Python, Node, Ruby and PHP share the rule): an ecosystem kept whole by Resume is in the summary, a
+// record made with another caller Env is run again, and a file added since the record (which a new run could pick up) makes
+// every record of an older tree run again.
+func TestRecordResumeEnvAddedFilesAndSummary(t *testing.T) {
+	fake := buildFakeRuntime(t)
+	t.Setenv("BGRAPH_FAKE_MODE", "node")
+	logFile := filepath.Join(t.TempDir(), "calls.log")
+	t.Setenv("BGRAPH_FAKE_LOG", logFile)
+	root := testRepo(t, map[string]string{
+		"package.json":    `{"name":"x","private":true,"type":"module"}` + "\n",
+		"src/a.mjs":       "export const A = 1;\n",
+		"src/b.mjs":       "export const B = 1;\n",
+		"test/a.test.mjs": "import '../src/a.mjs';\n",
+		"test/b.test.mjs": "import '../src/b.mjs';\n",
+	})
+	state := t.TempDir()
+	ix, err := Open(context.Background(), root, Options{MemoryOnly: true, StateDir: state, Node: fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	record := func(env ...string) RecordSummary {
+		t.Helper()
+		_ = os.Remove(logFile)
+		sum, err := ix.Record(context.Background(), RecordOptions{Eco: "node", Jobs: 2, Timeout: time.Minute, Resume: true, Env: env})
+		if err != nil {
+			t.Fatalf("record: %v (%+v)", err, sum)
+		}
+		return sum
+	}
+	if sum := record(); sum.Units != 2 || sum.Reused != 0 {
+		t.Fatalf("first: %+v", sum)
+	}
+	sum := record()
+	if sum.Units != 0 || sum.Reused != 2 || !slices.Equal(sum.Ecos, []string{"node"}) || sum.Store != dynamic.StorePath(state, "node") {
+		t.Fatalf("all reused: ecos/store must name node: %+v", sum)
+	}
+	if sum := record("X=1"); sum.Units != 2 || sum.Reused != 0 {
+		t.Fatalf("other Env must run again: %+v", sum)
+	}
+	if sum := record("X=1"); sum.Units != 0 || sum.Reused != 2 {
+		t.Fatalf("same Env must be reused: %+v", sum)
+	}
+	recs, _ := dynamic.Load(dynamic.StorePath(state, "node"))
+	for _, r := range recs {
+		if r.RunEnv == "" {
+			t.Errorf("%s: no RunEnv for a recording with Env", r.Unit)
+		}
+	}
+
+	// A file added and committed since the records (here a plain module; a conftest.py or __mocks__ file in real projects).
+	if err := os.WriteFile(filepath.Join(root, "src", "c.mjs"), []byte("export const C = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-q", "-m", "add c"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if sum := record("X=1"); sum.Units != 2 || sum.Reused != 0 {
+		t.Fatalf("records of a tree without src/c.mjs must run again: %+v", sum)
+	}
+	if sum := record("X=1"); sum.Units != 0 || sum.Reused != 2 {
+		t.Fatalf("records of the new tree are reused: %+v", sum)
+	}
+}
+
+// An interrupted PHP recording cannot check shared state: a finished test file that read a file outside the repository is
+// stored incomplete (a writer may not have run), and Resume runs it again.
+func TestRecordPHPInterruptedReaderIsUnchecked(t *testing.T) {
+	fake := buildFakeRuntime(t)
+	t.Setenv("BGRAPH_FAKE_MODE", "php")
+	t.Setenv("BGRAPH_FAKE_PHP_TAINT", "1")
+	logFile := filepath.Join(t.TempDir(), "calls.log")
+	t.Setenv("BGRAPH_FAKE_LOG", logFile)
+	root := testRepo(t, map[string]string{
+		"composer.json": `{"name":"x/y","require-dev":{"phpunit/phpunit":"^11.0"}}` + "\n",
+		"phpunit.xml": `<?xml version="1.0"?>
+<phpunit><testsuites><testsuite name="all"><directory>tests</directory></testsuite></testsuites></phpunit>
+`,
+		".gitignore":      "/vendor/\n",
+		"src/A.php":       "<?php\nfunction fa() { return 1; }\n",
+		"src/B.php":       "<?php\nfunction fb() { return 2; }\n",
+		"tests/ATest.php": "<?php\nrequire_once __DIR__.'/../src/A.php';\n",
+		"tests/BTest.php": "<?php\nrequire_once __DIR__.'/../src/B.php';\n",
+	})
+	for rel, body := range map[string]string{
+		"vendor/bin/phpunit":             "#!/bin/sh\n",
+		"vendor/autoload.php":            "<?php\n",
+		"vendor/composer/installed.json": `{"packages":[{"name":"phpunit/phpunit","version":"11.0.0"}]}` + "\n",
+	} {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := t.TempDir()
+	ix, err := Open(context.Background(), root, Options{MemoryOnly: true, StateDir: state, PHP: fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Only the reader runs, and the recording is cancelled as it finishes: ATest (the writer) never ran.
+	_, err = ix.Record(ctx, RecordOptions{Eco: "php", Units: "*#tests/BTest.php", Jobs: 1, Timeout: time.Minute,
+		Progress: func(done, _ int, _ DynamicRecord, _ time.Duration, _ string) { cancel() }})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel: %v", err)
+	}
+	recs, _ := dynamic.Load(dynamic.StorePath(state, "php"))
+	if len(recs) != 1 || recs[0].Complete || !strings.Contains(recs[0].Incomplete, phpdyn.InterruptedReason) {
+		t.Fatalf("interrupted reader must be stored unchecked: %+v", recs)
+	}
+	_ = os.Remove(logFile)
+	sum, err := ix.Record(context.Background(), RecordOptions{Eco: "php", Jobs: 1, Timeout: time.Minute, Resume: true})
+	if err != nil || sum.Reused != 0 || sum.Units != 2 {
+		t.Fatalf("resume must run the unchecked reader again: err=%v sum=%+v calls=%v", err, sum, readLines(t, logFile))
+	}
+}

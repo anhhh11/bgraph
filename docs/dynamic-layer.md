@@ -1277,7 +1277,9 @@ monitor call by the tests); a file is read by `php_strip_whitespace`, `highlight
 proxy was replaced or removed; the collector could not install itself; a process wrote no output (a crash, `exit` in a
 destructor); an untracked repository file that existed before the run was included, read or stat'ed; the process wrote a
 file outside the repository (or into a vendor directory) and its own temporary directory; it read or included a file
-outside the repository that another test file wrote during the same recording; it read or included a file of a vendor
+outside the repository that another test file wrote during the same recording, or the recording was interrupted (a test
+file that did not run may write it; a record kept by `--resume` while a test file of the recording wrote such a file and
+not run again is stored with the same reason, and `--resume` runs it again); it read or included a file of a vendor
 directory modified after that directory's `composer/installed.json` (a cache written there, outside Composer's own
 `composer/` metadata); the test file was not included (canary); the runner's summary is missing or reports no test; the
 run timed out.
