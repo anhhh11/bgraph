@@ -13,6 +13,7 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic/phpdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/pydyn"
 	"github.com/qxbao/bgraph/internal/dynamic/rbdyn"
+	"github.com/qxbao/bgraph/internal/dynamic/rustdyn"
 	"github.com/qxbao/bgraph/internal/model"
 	"github.com/qxbao/bgraph/internal/rules"
 	"github.com/qxbao/bgraph/internal/selector"
@@ -84,6 +85,9 @@ func (ix *Index) ecoEnv(ctx context.Context, eco string, rf *rules.File, t tree.
 	case godyn.Eco:
 		env, err = ix.goFingerprint(ctx, rf)
 		return env, godyn.CollectorID, err
+	case rustdyn.Eco:
+		env, err = ix.rustFingerprint(ctx, rf)
+		return env, rustdyn.CollectorID, err
 	}
 	return "", "", errors.New("no dynamic layer for ecosystem " + eco)
 }
@@ -153,6 +157,10 @@ func (ix *Index) applyDynamic(ctx context.Context, ch Change, in selector.Input,
 		}
 		if eco == godyn.Eco {
 			sel = ix.applyGoTests(ctx, in, res, sel) // per-test-function layer inside Go packages
+			continue
+		}
+		if eco == rustdyn.Eco {
+			sel = ix.applyRustTests(ctx, in, res, sel) // per-test-function layer inside Cargo targets
 			continue
 		}
 		candidate := false

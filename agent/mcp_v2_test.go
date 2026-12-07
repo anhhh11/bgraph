@@ -307,11 +307,20 @@ func TestRepoStatusTool(t *testing.T) {
 		if len(nodeOnly.Ecosystems) != 1 || nodeOnly.Ecosystems[0].Eco != "node" || len(nodeOnly.Dynamic) != 1 || nodeOnly.Dynamic[0].Eco != "node" {
 			t.Fatalf("node filter = %+v", nodeOnly)
 		}
+		// A static-only ecosystem (no dynamic layer) has no dynamic entry.
+		dartOnly, err := tools.RepoStatus(ctx, RepoStatusInput{Eco: "dart"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(dartOnly.Ecosystems) != 1 || dartOnly.Ecosystems[0].Eco != "dart" || len(dartOnly.Dynamic) != 0 {
+			t.Fatalf("dart filter = %+v", dartOnly)
+		}
+		// Rust has a dynamic layer: an entry even with no unit.
 		rustOnly, err := tools.RepoStatus(ctx, RepoStatusInput{Eco: "rust"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(rustOnly.Ecosystems) != 1 || rustOnly.Ecosystems[0].Eco != "rust" || len(rustOnly.Dynamic) != 0 {
+		if len(rustOnly.Ecosystems) != 1 || rustOnly.Ecosystems[0].Eco != "rust" || len(rustOnly.Dynamic) != 1 || rustOnly.Dynamic[0].Eco != "rust" {
 			t.Fatalf("rust filter = %+v", rustOnly)
 		}
 		if _, err := tools.RepoStatus(ctx, RepoStatusInput{Eco: "cobol"}); err == nil {

@@ -75,3 +75,52 @@ func TestCargoFallbacks(t *testing.T) {
 		t.Fatalf("got\n%v\nwant\n%v", got, want)
 	}
 }
+
+func TestCargoClassFilter(t *testing.T) {
+	libFiltered := cargoUnit("crates/foo::lib", "crates/foo", "foo")
+	libFiltered.ClassFilter = true
+	libFiltered.Classes = []string{"math::tests::adds", "math::tests::subs"}
+
+	emptyFiltered := cargoUnit("crates/foo::test:api", "crates/foo", "foo")
+	emptyFiltered.ClassFilter = true
+	emptyFiltered.Classes = nil
+
+	wholeBin := cargoUnit("crates/foo::bin:cli", "crates/foo", "foo")
+
+	docUnit := cargoUnit("crates/foo::doc", "crates/foo", "foo")
+
+	// A filtered target whose --exact list exceeds MaxArgChars falls back to running that target whole.
+	overflow := cargoUnit("crates/bar::lib", "crates/bar", "bar")
+	overflow.ClassFilter = true
+	overflow.Classes = []string{"very_long_module_name::very_long_test_function_name_one", "very_long_module_name::very_long_test_function_name_two"}
+
+	p, err := Commands(model.Selection{Scope: model.TierGraph, Tests: []model.SelectedTest{
+		emptyFiltered, libFiltered, wholeBin, docUnit, overflow,
+	}}, Options{MaxArgChars: 90})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got [][]string
+	for _, c := range p.Commands {
+		got = append(got, c.Argv)
+	}
+	want := [][]string{
+		{"cargo", "test", "-p", "bar", "--lib"},
+		{"cargo", "test", "-p", "foo", "--bin", "cli"},
+		{"cargo", "test", "-p", "foo", "--doc"},
+		{"cargo", "test", "-p", "foo", "--lib", "--", "--exact", "math::tests::adds", "math::tests::subs"},
+		{"cargo", "test", "-p", "foo", "--test", "api", "--no-run"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got\n%v\nwant\n%v", got, want)
+	}
+	if !strings.Contains(p.Commands[3].Note, "2 test functions") {
+		t.Errorf("lib note %q", p.Commands[3].Note)
+	}
+	if !strings.Contains(p.Commands[4].Note, "still compiled") {
+		t.Errorf("empty note %q", p.Commands[4].Note)
+	}
+	if !strings.Contains(strings.Join(p.Notes, "\n"), "do not fit on one command line") {
+		t.Errorf("missing overflow fallback note: %v", p.Notes)
+	}
+}

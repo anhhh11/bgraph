@@ -70,6 +70,7 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	rubyExe := fs.String("ruby", "", "ruby executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] ruby)")
 	phpExe := fs.String("php", "", "php executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] php)")
 	goExe := fs.String("go", "", "go command of the dynamic layer (overrides bgraph.toml [dynamic_layer] go)")
+	cargoExe := fs.String("cargo", "", "cargo command of the dynamic layer (overrides bgraph.toml [dynamic_layer] cargo)")
 	trust := fs.Bool("trust-native-env", false, "as bgraph.toml [dynamic_layer] trust_native_env = true")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -108,7 +109,7 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ctx := context.Background()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, Cargo: *cargoExe, TrustNativeEnv: *trust})
 	if err != nil {
 		return fail(err)
 	}
