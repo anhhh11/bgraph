@@ -36,6 +36,8 @@ func runMCP(args []string, stderr io.Writer) int {
 		return 1
 	}
 	defer ix.Close()
+	// The server runs until the client leaves: report a degraded cache now (stderr goes to the MCP host log).
+	printCacheWarnings(stderr, ix)
 	if err := mcpserver.Run(ctx, ix, buildVersion()); err != nil && ctx.Err() == nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1

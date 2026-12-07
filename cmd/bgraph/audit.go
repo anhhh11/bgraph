@@ -110,7 +110,7 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	defer ix.Close()
+	defer closeIndex(ix, stderr)
 
 	b := *base
 	if b == "" {

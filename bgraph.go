@@ -129,10 +129,9 @@ func Open(ctx context.Context, root string, opt Options) (*Index, error) {
 			}
 		}
 		if err == nil && dir != "" {
-			if c, oerr := scancache.Open(dir); oerr == nil {
+			// scancache.Open fails only on an empty dir; a store it cannot use degrades to memory with its own warning.
+			if c, err := scancache.Open(dir); err == nil {
 				ix.cache = c
-			} else {
-				ix.cache.Warn("scancache: cannot open cache directory %s, using in-memory cache: %v", dir, oerr)
 			}
 			ix.memo.dir = dir
 			ix.stateDir = dir

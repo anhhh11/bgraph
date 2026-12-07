@@ -291,8 +291,8 @@ bgraph keeps three kinds of state, all outside the repository, in the user cache
 | `dynamic/<eco>.jsonl` | records of the [dynamic layer](dynamic-layer.md) | unit and environment |
 
 The caches are accelerators only: a locked, corrupt or unwritable store degrades to memory with a warning and never
-changes a selection. Unchanged files are not read again; the working tree is re-analyzed on each query (the scan cache
-makes that cheap). A long-lived process (`bgraph mcp`, a library `Index`) also keeps trees and analyses in memory.
+changes a selection; the CLI prints these warnings on stderr. Unchanged files are not read again; the working tree is
+re-analyzed on each query (the scan cache makes that cheap). A long-lived process (`bgraph mcp`, a library `Index`) also keeps trees and analyses in memory.
 
 `bgraph index` analyzes the working tree and prints counts (files, edges, units, unresolved imports, elapsed time).
 

@@ -73,7 +73,7 @@ func TestRunRecordFlagsAndErrors(t *testing.T) {
 	// Repo with no test units → exit 1 ("no test unit to record").
 	out.Reset()
 	errb.Reset()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	isolateUserCache(t)
 	if code := runRecord([]string{"--root", root, "--allow-dirty", "--quiet", "--json"}, &out, &errb); code != 1 || !strings.Contains(errb.String(), "no test unit") {
 		t.Fatalf("record empty repo: exit %d, stderr=%s", code, errb.String())
 	}
@@ -87,8 +87,7 @@ func TestRunRecordFlagsAndErrors(t *testing.T) {
 		"a/a.go":      "package a\nfunc A() int { return 1 }\n",
 		"a/a_test.go": "package a\nimport \"testing\"\nfunc TestA(t *testing.T) { if A() != 1 { t.Fatal() } }\n",
 	})
-	cacheDir := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", cacheDir)
+	isolateUserCache(t)
 
 	// Record into state dir (text output + progress callback).
 	out.Reset()
@@ -212,7 +211,7 @@ func TestRunDynamicImportAndStatus(t *testing.T) {
 		"a/a.go":      "package a\nfunc A() int { return 1 }\n",
 		"a/a_test.go": "package a\nimport \"testing\"\nfunc TestA(t *testing.T) { _ = A() }\n",
 	})
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	isolateUserCache(t)
 
 	// Import missing file → exit 1.
 	out.Reset()
