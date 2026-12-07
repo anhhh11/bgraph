@@ -200,7 +200,7 @@ func (e *Eco) ClassifyChange(p string, base, head tree.Tree, a *eco.Analysis) ([
 		if !isProjectDir(a, base, head, dir) {
 			return nil, false
 		}
-		return []model.Widening{w(model.ReasonLockChanged, p, dir, "Bundler lockfile at level L0 (resolved versions not compared)")}, true
+		return e.classifyLock(p, base, head, a), true
 	case inProj && (name == "cucumber.yml" || name == "cucumber.yaml") && isCucumberProfile(p, proj) && hasCucumber(a, proj):
 		wd := w(model.ReasonTestConfig, p, proj, "Cucumber profiles can change feature paths and loaded support")
 		wd.Exact = true

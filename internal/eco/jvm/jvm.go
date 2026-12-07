@@ -93,7 +93,7 @@ const (
 )
 
 // AnalyzerVersion: bump whenever the analysis rules change to invalidate stored analysis snapshots.
-const AnalyzerVersion = "jvm-9"
+const AnalyzerVersion = "jvm-10"
 
 // Eco is the JVM ecosystem.
 type Eco struct {
@@ -409,6 +409,15 @@ func (b *builder) own(units []*unit) (map[string][]*unit, map[string]func(string
 			// In sbt, <buildRoot>/project/** is the meta-build (claimed by ClassifyChange, with project/target skipped).
 			if kind == RunnerSbt && b.sbtRoots[ud] && strings.HasPrefix(rel, "project/") {
 				continue
+			}
+			// Gradle version catalog files outside src/buildSrc/build-logic are classified structurally by ClassifyChange
+			// (avoiding blind EdgeImplicit edges from every subproject to gradle/libs.versions.toml).
+			if kind == RunnerGradle && !strings.HasPrefix(rel, "src/") && !strings.HasPrefix(rel, "buildSrc/") && !strings.HasPrefix(rel, "build-logic/") {
+				bname := path.Base(rel)
+				if strings.HasSuffix(bname, ".versions.toml") || (path.Dir(rel) == "gradle" && strings.HasSuffix(bname, ".toml")) {
+					b.a.Roles[f] = model.RoleManifest
+					continue
+				}
 			}
 			base := path.Base(f)
 			role := fileRole(rel)

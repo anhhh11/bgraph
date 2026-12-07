@@ -40,17 +40,25 @@ import (
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/glob"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/rules"
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
 // Eco is the Elixir ecosystem.
 type Eco struct {
+	rules *rules.File
 	mu    sync.Mutex
 	cache map[tree.Tree]*repo
 }
 
 // New creates the Elixir ecosystem.
-func New() *Eco { return &Eco{} }
+func New(rf ...*rules.File) *Eco {
+	var r *rules.File
+	if len(rf) > 0 {
+		r = rf[0]
+	}
+	return &Eco{rules: r}
+}
 
 func (*Eco) Name() string    { return Name }
 func (*Eco) Version() string { return AnalyzerVersion }

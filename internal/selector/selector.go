@@ -396,9 +396,29 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 				continue
 			}
 		}
-		// 2. Global inputs. With [options] nested_global_inputs = "subtree", one below the root widens to its subtree only (and the
+		// 2. Global inputs. Delegable global inputs (such as pnpm-workspace.yaml catalog-only edits) give ecosystems
+		// first shot to narrow them safely and fall back to the global widening rule if unclaimed. With
+		// [options] nested_global_inputs = "subtree", one below the root widens to its subtree only (and the
 		// ecosystems still classify it: a go.work also reaches the modules it uses outside its directory).
 		if w, ok := classify.Global(p); ok {
+			if classify.DelegableGlobal(p) {
+				delegated := false
+				for _, e := range in.Ecos {
+					if ws, ok := e.ClassifyChange(p, in.BaseTree, in.HeadTree, headA[e.Name()]); ok {
+						delegated = true
+						info[p].Claimed = append(info[p].Claimed, e.Name())
+						for _, ew := range ws {
+							s.widen(ew)
+							for _, sd := range ew.Seeds {
+								seeds = append(seeds, graph.Seed{Path: sd, Reason: ew.Reason + " " + p})
+							}
+						}
+					}
+				}
+				if delegated {
+					continue
+				}
+			}
 			info[p].Global = true
 			if sw, ok := nestedGlobal(w, in.Rules, projects); ok {
 				s.widen(sw)

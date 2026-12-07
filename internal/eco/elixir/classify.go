@@ -76,25 +76,7 @@ func (e *Eco) ClassifyChange(f string, base, head tree.Tree, a *eco.Analysis) ([
 		return s.widenings(reason, f, detail), true
 
 	case baseName == "mix.lock":
-		s := newScopes(sides)
-		claimed := false
-		for _, r := range sides {
-			if r == nil {
-				continue
-			}
-			for _, owner := range r.lockOwners[f] {
-				claimed = true
-				s.addWithUmbrella(owner)
-				if p := r.projs[owner]; p != nil && p.opaque != "" {
-					s.tree[owner] = true
-				}
-			}
-		}
-		if !claimed {
-			return nil, false
-		}
-		s.dependents()
-		return s.widenings(model.ReasonLockChanged, f, "mix.lock at level L0 (resolved versions not compared)"), true
+		return e.classifyLock(f, base, head, sides)
 
 	case isHarmlessConfig(baseName):
 		for _, r := range sides {
