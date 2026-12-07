@@ -462,9 +462,10 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]*Target, []Ou
 		mu.Lock()
 		defer mu.Unlock()
 		outs[i] = o
+		// A run that ends after ctx is done may have been killed by the cancellation: its outcome says nothing about the test.
 		finished[i] = ctx.Err() == nil
 		done++
-		if opt.Progress != nil {
+		if opt.Progress != nil && finished[i] { // a run cut short by cancellation is not reported (it is not stored)
 			opt.Progress(done, len(jobsList), o)
 		}
 	})
