@@ -191,6 +191,10 @@ func runFakeRustE2E(role string, args []string) int {
 			return 0
 		}
 		if slices.Contains(args, "sysroot") {
+			if s, ok := os.LookupEnv("BGRAPH_FAKE_SYSROOT"); ok {
+				fmt.Println(s) // a toolchain picked by the environment (RUSTUP_TOOLCHAIN...)
+				return 0
+			}
 			fmt.Println(spec.Sysroot)
 			return 0
 		}
@@ -711,6 +715,16 @@ func TestRecordRustRunnerArgs(t *testing.T) {
 	}
 	if lib2 := findLib(s2); lib2.ClassFilter {
 		t.Fatalf("mismatched runner_args must not narrow: lib=%+v", lib2)
+	}
+	// [runner_env] switching the toolchain: the recording probes the toolchain with it (here one without llvm-tools).
+	ix, err := Open(ctx, root, Options{MemoryOnly: true, StateDir: t.TempDir(), Cargo: cargoExe,
+		RunnerEnv: map[string][]string{"cargo": {"BGRAPH_FAKE_SYSROOT=" + filepath.Join(t.TempDir(), "other-toolchain")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	if _, err := ix.Record(ctx, RecordOptions{Eco: "rust", Jobs: 1, Timeout: time.Minute, AllowDirty: true}); err == nil || !strings.Contains(err.Error(), "llvm-profdata") {
+		t.Fatalf("err = %v, want the runner toolchain's missing llvm-tools", err)
 	}
 }
 
