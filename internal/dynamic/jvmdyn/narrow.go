@@ -196,6 +196,7 @@ func Narrow(sel model.Selection, p Params) model.Selection {
 	out.Tests = slices.Clone(sel.Tests)
 	out.Narrowed = slices.Clone(sel.Narrowed)
 	removedTotal := 0
+	var scalaDirs map[string]bool // nonNarrowableDirs of base and head, computed on first use
 	for i, t := range out.Tests {
 		if p.UnitEco[t.Unit] != Eco || t.Whole || (t.Runner != jvm.RunnerMaven && t.Runner != jvm.RunnerGradle) {
 			continue
@@ -215,7 +216,13 @@ func Narrow(sel model.Selection, p Params) model.Selection {
 			continue
 		}
 		dir := unitDir(t)
-		if hasNonNarrowableSources(p.Base, dir) || hasNonNarrowableSources(p.Head, dir) {
+		if scalaDirs == nil {
+			scalaDirs = nonNarrowableDirs(p.Base)
+			for d := range nonNarrowableDirs(p.Head) {
+				scalaDirs[d] = true
+			}
+		}
+		if scalaDirs[dir] {
 			keep("module contains Scala or Groovy sources")
 			continue
 		}
@@ -328,22 +335,30 @@ func sameTestRoots(cl dynamic.Record, base tree.Tree, dir string) string {
 	return ""
 }
 
-// hasNonNarrowableSources reports whether module dir contains any .scala or .groovy source under src/:
-// ScalaTest / Spock suites and compiled Scala/Groovy classes are not mapped by the Java/Kotlin class layer,
-// so any selected module with Scala or Groovy sources stays whole rather than risking a partial class filter.
-func hasNonNarrowableSources(t tree.Tree, dir string) bool {
+// nonNarrowableDirs returns the module directories ("." for the root) that contain a .scala or .groovy source under their
+// src/: ScalaTest / Spock suites and compiled Scala/Groovy classes are not mapped by the Java/Kotlin class layer, so any
+// selected module with Scala or Groovy sources stays whole rather than risking a partial class filter. One pass over the
+// tree: every "src" segment of such a file names a candidate module directory (the path before it).
+func nonNarrowableDirs(t tree.Tree) map[string]bool {
+	dirs := map[string]bool{}
 	if t == nil {
-		return false
+		return dirs
 	}
-	prefix := dirPrefix(dir) + "src/"
 	for _, f := range t.Files() {
-		if !strings.HasPrefix(f, prefix) {
+		if ext := path.Ext(f); ext != ".scala" && ext != ".groovy" {
 			continue
 		}
-		ext := path.Ext(f)
-		if ext == ".scala" || ext == ".groovy" {
-			return true
+		segs := strings.Split(f, "/")
+		for i, s := range segs[:len(segs)-1] {
+			if s != "src" {
+				continue
+			}
+			if i == 0 {
+				dirs["."] = true
+			} else {
+				dirs[strings.Join(segs[:i], "/")] = true
+			}
 		}
 	}
-	return false
+	return dirs
 }
