@@ -197,6 +197,12 @@ func TestActionRunSinglePassAndArgsParsing(t *testing.T) {
 			if err := os.MkdirAll(runnerTemp, 0o755); err != nil {
 				t.Fatal(err)
 			}
+			// GITHUB_WORKSPACE spelled through a symlink (as macOS /var → /private/var) is still the checkout git
+			// reports in its canonical form: the workspace state dir applies.
+			wsLink := filepath.Join(work, "workspace-link")
+			if err := os.Symlink(repo, wsLink); err != nil {
+				t.Fatal(err)
+			}
 
 			cmd := exec.Command(bash, runSh)
 			cmd.Env = append(os.Environ(),
@@ -206,7 +212,7 @@ func TestActionRunSinglePassAndArgsParsing(t *testing.T) {
 				"ROOT="+repo,
 				"BASE=HEAD~1",
 				"CACHE=true",
-				"GITHUB_WORKSPACE="+repo,
+				"GITHUB_WORKSPACE="+wsLink,
 				"RUNNER_TEMP="+runnerTemp,
 				"GITHUB_OUTPUT="+ghOut,
 				"GITHUB_STEP_SUMMARY="+ghSum,

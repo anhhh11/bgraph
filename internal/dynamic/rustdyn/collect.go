@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/qxbao/bgraph/internal/eco/rust"
+	"github.com/qxbao/bgraph/internal/pathx"
 )
 
 // Unit is one narrowable Cargo test target (lib, bin or integration test).
@@ -97,6 +98,38 @@ func within(p, dir string) bool {
 	}
 	dir = strings.TrimSuffix(dir, "/")
 	return p == dir || strings.HasPrefix(p, dir+"/")
+}
+
+// repoRoots are the spellings of the repository root that cargo, dep-info and llvm-cov paths are compared with: the root
+// as given and, when different, its symlink-resolved form.
+type repoRoots struct{ root, real string }
+
+func newRepoRoots(root string) repoRoots {
+	r := repoRoots{root: slash(root)}
+	if ev, err := filepath.EvalSymlinks(root); err == nil && slash(ev) != r.root {
+		r.real = slash(ev)
+	}
+	return r
+}
+
+// has reports whether the absolute slash path p lies in the repository under one of its root spellings.
+func (r repoRoots) has(p string) bool { return within(p, r.root) || within(p, r.real) }
+
+// canon returns the absolute path p in forward slashes, rewritten to its real form (symlinks resolved, Windows 8.3 short
+// names expanded) when only that form lies in the repository: cargo reports paths as its working directory spelled them
+// (macOS /var/... for a root git reports as /private/var/..., C:/Users/RUNNER~1/... on Windows runners). "" stays "".
+func (r repoRoots) canon(p string) string {
+	if p == "" {
+		return ""
+	}
+	p = slash(p)
+	if r.has(p) || !filepath.IsAbs(filepath.FromSlash(p)) {
+		return p
+	}
+	if q := slash(pathx.Real(filepath.FromSlash(p))); r.has(q) {
+		return q
+	}
+	return p
 }
 
 func sameAbsPath(a, b string) bool {
@@ -246,15 +279,13 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 		return
 	}
 
-	root := slash(opt.Root)
-	realRoot := ""
-	if ev, err := filepath.EvalSymlinks(opt.Root); err == nil && slash(ev) != root {
-		realRoot = slash(ev)
+	roots := newRepoRoots(opt.Root)
+	for i := range arts {
+		// Paths cargo reports as it spelled its working directory are compared and recorded in the root's spelling.
+		arts[i].ManifestPath = roots.canon(arts[i].ManifestPath)
+		arts[i].TargetSrc = roots.canon(arts[i].TargetSrc)
 	}
-	inRepo := func(a string) bool {
-		a = slash(a)
-		return within(a, root) || (realRoot != "" && within(a, realRoot))
-	}
+	inRepo := func(a string) bool { return roots.has(slash(a)) }
 	wantManifest := slash(filepath.Join(pkgAbs, "Cargo.toml"))
 	realManifest := ""
 	if ev, err := filepath.EvalSymlinks(filepath.Join(pkgAbs, "Cargo.toml")); err == nil {
@@ -264,12 +295,12 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 	files := map[string]bool{}
 	dirs := map[string]bool{}
 	addFile := func(p string) {
-		p = slash(p)
+		p = roots.canon(p)
 		if !inRepo(p) {
 			return
 		}
 		files[p] = true
-		if repoSourceFile(p, root, realRoot) {
+		if repoSourceFile(p, roots.root, roots.real) {
 			dirs[slash(filepath.Dir(filepath.FromSlash(p)))] = true
 		}
 	}
@@ -328,7 +359,7 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 				deps := ParseDepInfo(b)
 				base := inferDepBase(a.TargetSrc, deps)
 				for _, d := range deps {
-					abs := resolveDepPath(d, base, manifestDir, opt.Root)
+					abs := roots.canon(resolveDepPath(d, base, manifestDir, opt.Root))
 					if inRepo(abs) {
 						addFile(abs)
 					}
@@ -631,15 +662,7 @@ func runTest(ctx context.Context, opt RunOptions, profDir string, tg *Target, na
 		o.Incomplete = append(o.Incomplete, "llvm-cov export: "+err.Error())
 		return o
 	}
-	root := slash(opt.Root)
-	realRoot := ""
-	if ev, err := filepath.EvalSymlinks(opt.Root); err == nil && slash(ev) != root {
-		realRoot = slash(ev)
-	}
-	inRepo := func(a string) bool {
-		a = slash(a)
-		return within(a, root) || (realRoot != "" && within(a, realRoot))
-	}
+	roots := newRepoRoots(opt.Root)
 	o.Lines = map[string]LineSet{}
 	unmapped := map[string]bool{}
 	for fn, ls := range cov {
@@ -647,7 +670,7 @@ func runTest(ctx context.Context, opt RunOptions, profDir string, tg *Target, na
 		if !filepath.IsAbs(fn) {
 			abs = slash(filepath.Join(opt.Root, filepath.FromSlash(fn)))
 		}
-		if !inRepo(abs) {
+		if abs = roots.canon(abs); !roots.has(abs) {
 			continue
 		}
 		if st, err := os.Stat(filepath.FromSlash(abs)); err != nil || st.IsDir() {

@@ -247,10 +247,10 @@ elif [ "${CACHE:-false}" = "true" ]; then
       preset_cache=$BGRAPH_CACHE_DIR
     fi
     if [ -n "${GITHUB_WORKSPACE:-}" ]; then
-      ws_dir=$(cd "$(posix "$GITHUB_WORKSPACE")" 2>/dev/null && pwd || true)
+      ws_dir=$(cd "$(posix "$GITHUB_WORKSPACE")" 2>/dev/null && pwd -P || true)
       repo_top=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)
       if [ -n "$ws_dir" ] && [ -n "$repo_top" ]; then
-        repo_top=$(cd "$repo_top" 2>/dev/null && pwd || printf '%s' "$repo_top")
+        repo_top=$(cd "$repo_top" 2>/dev/null && pwd -P || printf '%s' "$repo_top")
         if [ "$repo_top" = "$ws_dir" ]; then
           mkdir -p "$cache_root/workspace"
           ws_state="$(native "$cache_root/workspace")"

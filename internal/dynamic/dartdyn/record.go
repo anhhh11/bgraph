@@ -12,6 +12,7 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic"
 	"github.com/qxbao/bgraph/internal/eco/dart"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/pathx"
 	dartscan "github.com/qxbao/bgraph/internal/scan/dart"
 	"github.com/qxbao/bgraph/internal/tree"
 )
@@ -33,16 +34,13 @@ func RepoRel(root, raw string) string {
 	if err != nil {
 		return ""
 	}
-	if ev, err := filepath.EvalSymlinks(absRoot); err == nil {
-		absRoot = ev
-	}
+	absRoot = pathx.Real(absRoot)
 	absP, err := filepath.Abs(p)
 	if err != nil {
 		return ""
 	}
-	if ev, err := filepath.EvalSymlinks(absP); err == nil {
-		absP = ev
-	}
+	// The file itself may be gone (a generated file deleted since): resolve its longest existing ancestor.
+	absP = pathx.Real(absP)
 	rel, err := filepath.Rel(absRoot, absP)
 	if err != nil {
 		return ""

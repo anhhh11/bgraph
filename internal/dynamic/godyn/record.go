@@ -12,6 +12,7 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic"
 	"github.com/qxbao/bgraph/internal/glob"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/pathx"
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
@@ -46,6 +47,10 @@ func (m *mapper) rel(abs string) string {
 		if strings.HasPrefix(a, r+"/") {
 			return path.Clean(abs[len(r)+1:])
 		}
+	}
+	// Another spelling of the root (a symlinked directory, a Windows 8.3 short name), also for a file gone since.
+	if ev := filepath.ToSlash(pathx.Real(filepath.FromSlash(abs))); ev != abs && filepath.IsAbs(filepath.FromSlash(abs)) {
+		return m.rel(ev)
 	}
 	return ""
 }

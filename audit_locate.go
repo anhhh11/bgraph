@@ -2,6 +2,7 @@ package bgraph
 
 import (
 	"path"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -22,6 +23,7 @@ import (
 	"github.com/qxbao/bgraph/internal/eco/rust"
 	"github.com/qxbao/bgraph/internal/eco/swift"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/pathx"
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
@@ -1415,7 +1417,22 @@ func (ix *virtualAuditIndex) scopeCPPByResultsDir(units []model.TestUnit, resDir
 	return nearestUnits(units, rel)
 }
 
+// repoRelPath makes the absolute path p (either slash style) relative to the repository root. A path that reaches the
+// repository through another spelling of its root (a symlinked directory, a Windows 8.3 short name) is retried in its
+// real form when it is a native path of this machine.
 func (ix *virtualAuditIndex) repoRelPath(p string) (string, bool) {
+	if rel, ok := ix.repoRelPathAs(p); ok {
+		return rel, true
+	}
+	if native := filepath.FromSlash(strings.TrimSpace(p)); filepath.IsAbs(native) {
+		if real := pathx.Real(native); real != filepath.Clean(native) {
+			return ix.repoRelPathAs(real)
+		}
+	}
+	return "", false
+}
+
+func (ix *virtualAuditIndex) repoRelPathAs(p string) (string, bool) {
 	norm := path.Clean(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
 	if norm == "" || norm == "." {
 		return "", false
