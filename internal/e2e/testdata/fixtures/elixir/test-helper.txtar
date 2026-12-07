@@ -1,0 +1,37 @@
+Editing test/test_helper.exs selects every test file in that Mix project (and not tests in another Mix project).
+-- base/apps/a/mix.exs --
+defmodule A.MixProject do
+  use Mix.Project
+  def project, do: [app: :a, version: "0.1.0", deps: []]
+end
+-- base/apps/a/test/test_helper.exs --
+ExUnit.start()
+-- base/apps/a/test/one_test.exs --
+defmodule A.OneTest do
+  use ExUnit.Case
+  test "one", do: assert true
+end
+-- base/apps/a/test/two_test.exs --
+defmodule A.TwoTest do
+  use ExUnit.Case
+  test "two", do: assert true
+end
+-- base/apps/b/mix.exs --
+defmodule B.MixProject do
+  use Mix.Project
+  def project, do: [app: :b, version: "0.1.0", deps: []]
+end
+-- base/apps/b/test/test_helper.exs --
+ExUnit.start()
+-- base/apps/b/test/b_test.exs --
+defmodule B.Test do
+  use ExUnit.Case
+  test "b", do: assert true
+end
+-- head/apps/a/test/test_helper.exs --
+ExUnit.start(capture_log: true)
+-- want --
+scope graph
+select apps/a/test/one_test.exs
+select apps/a/test/two_test.exs
+noselect apps/b/test/b_test.exs

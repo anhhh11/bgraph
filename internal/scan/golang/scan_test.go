@@ -110,3 +110,63 @@ func TestTooLarge(t *testing.T) {
 		t.Fatal("a file over the size limit must be uncertain")
 	}
 }
+
+func TestNonTestRelativeStrings(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want []string
+	}{
+		{
+			name: "raw backtick dot-slash",
+			src:  "package h\nconst p = `./bin/x`\n",
+			want: []string{"./bin/x"},
+		},
+		{
+			name: "raw backtick dot-dot-slash",
+			src:  "package h\nconst p = `../testdata/y`\n",
+			want: []string{"../testdata/y"},
+		},
+		{
+			name: "raw backtick Join dot-dot",
+			src:  "package h\nimport \"path/filepath\"\nvar p = filepath.Join(`..`, `bin`, `tool`)\n",
+			want: []string{"../bin/tool"},
+		},
+		{
+			name: "raw backtick Join dot",
+			src:  "package h\nimport \"path/filepath\"\nvar p = filepath.Join(`.`, `bin`, `tool`)\n",
+			want: []string{"./bin/tool"},
+		},
+		{
+			name: "quoted Join dot",
+			src:  "package h\nimport \"path/filepath\"\nvar p = filepath.Join(\".\", \"bin\", \"tool\")\n",
+			want: []string{"./bin/tool"},
+		},
+		{
+			name: "mixed quoted and raw",
+			src:  "package h\nconst a = `./bin/x`\nconst b = `../bin/y`\nconst c = `testdata/nonrel.txt`\nconst d = \"./bin/z\"\n",
+			want: []string{"./bin/x", "../bin/y", "./bin/z"},
+		},
+		{
+			name: "non-relative raw backtick ignored",
+			src:  "package h\nconst p = `testdata/x.json`\n",
+			want: nil,
+		},
+		{
+			name: "standalone dot without Join ignored",
+			src:  "package h\nimport \"strings\"\nvar _ = strings.Split(\"a.b\", \".\")\n",
+			want: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Scan("helper/h.go", []byte(tc.src))
+			if r.Uncertain || r.Go == nil {
+				t.Fatalf("unexpected scan result: %+v", r)
+			}
+			if !reflect.DeepEqual(r.Go.Strings, tc.want) {
+				t.Fatalf("Go.Strings = %q, want %q", r.Go.Strings, tc.want)
+			}
+		})
+	}
+}

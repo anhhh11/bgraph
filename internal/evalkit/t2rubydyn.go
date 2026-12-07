@@ -405,7 +405,7 @@ func rbGuardOne(ctx context.Context, ix *bgraph.Index, clone, p, c string) (stag
 		if err1 != nil || err2 != nil {
 			return "error", f + ": cannot read both versions"
 		}
-		if _, bw := rbdyn.BodyGuard(f, []byte(b), []byte(h)); bw != "" {
+		if _, _, _, bw := rbdyn.BodyGuard(f, []byte(b), []byte(h)); bw != "" {
 			continue // test support refused by the body guard: kept as a file, not compiled
 		}
 		files = append(files, rbdyn.ParseFile{Path: f, Base: []byte(b), Head: []byte(h)})

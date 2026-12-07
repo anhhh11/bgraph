@@ -1,5 +1,5 @@
-// Package audit parses test-result files (JUnit XML, Jest/Vitest JSON, Playwright JSON, `go test -json`) into a flat
-// list of failed test cases, and maps each failure to a repo-relative test file (docs/cli.md, audit).
+// Package audit parses test-result files (JUnit XML, VSTest TRX, Jest/Vitest JSON, Playwright JSON, `go test -json`) into
+// a flat list of failed test cases, and maps failures to repo-relative test files (docs/cli.md, audit).
 //
 // It only extracts facts from the results; deciding whether bgraph's selection covers a failure is done by the
 // root package (Index.Audit).
@@ -7,6 +7,7 @@ package audit
 
 import (
 	"bytes"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"os"
@@ -17,13 +18,14 @@ import (
 const (
 	FormatAuto       = "auto"
 	FormatJUnit      = "junit"
+	FormatTRX        = "trx"
 	FormatJestJSON   = "jest-json"
 	FormatPlaywright = "playwright-json"
 	FormatGoJSON     = "go-json"
 )
 
 // Formats lists every format name accepted by Parse, auto first.
-var Formats = []string{FormatAuto, FormatJUnit, FormatJestJSON, FormatPlaywright, FormatGoJSON}
+var Formats = []string{FormatAuto, FormatJUnit, FormatTRX, FormatJestJSON, FormatPlaywright, FormatGoJSON}
 
 // Failure is one failed (or errored; never skipped) test case.
 type Failure struct {
@@ -32,17 +34,71 @@ type Failure struct {
 	// Candidates are the paths that may identify the test file, best first, exactly as written in the results
 	// (not normalized). The mapper tries them in order.
 	Candidates []string
+	// Classname is the structured class, target or suite identifier reported on the test case (JUnit classname/class,
+	// TRX TestMethod.className), when present.
+	Classname string
+	// Suite is the enclosing <testsuite name="..."> (JUnit), when present.
+	Suite string
+	// Case is the leaf test method or registered test name (JUnit testcase name, TRX TestMethod.name), when present.
+	Case string
+	// Storage is the test assembly or binary path (TRX UnitTest.storage / TestMethod.codeBase), when present.
+	Storage string
 	// Package is the Go import path of the failed test's package (go-json only). Go test units are packages, so the
 	// failure maps to the unit by import path instead of by file.
 	Package string
+	// Flaky is true when the test report explicitly flagged this case with <flakyFailure>, <flakyError>, or Playwright
+	// status="flaky" (note: <failure>+<rerunFailure> means failed on initial attempt and every retry, so Flaky is false).
+	Flaky bool
+	// DurationSec is the reported execution duration in seconds when > 0.
+	DurationSec float64
+}
+
+// CaseOutcome is the execution outcome of an observed test case for flake & duration tracking.
+type CaseOutcome string
+
+const (
+	OutcomePass   CaseOutcome = "PASS"
+	OutcomeFail   CaseOutcome = "FAIL"
+	OutcomeFlaked CaseOutcome = "FLAKED"
+)
+
+// TestCase is one executed (non-skipped) test case observed in a results file, used to populate per-unit duration
+// medians for LPT sharding and Git-Tree-SHA pass/fail flake history.
+type TestCase struct {
+	Test        string
+	Outcome     CaseOutcome
+	DurationSec float64
+	Candidates  []string
+	Classname   string
+	Suite       string
+	Case        string
+	Storage     string
+	Package     string
+}
+
+// PassedCase is one passing (never failed, errored, skipped, or flaky-retried) test case parsed from a results file.
+// It carries the same location metadata as Failure so TASTING result caching can attribute passes unambiguously.
+type PassedCase struct {
+	Test       string
+	Candidates []string
+	Classname  string
+	Suite      string
+	Case       string
+	Storage    string
+	Package    string
+	DurationMs int64
 }
 
 // Result is the parsed content of one results file.
 type Result struct {
-	Source   string // path of the results file ("" when parsed from memory)
-	Format   string // the concrete format (never "auto")
-	Total    int    // test cases seen
-	Failures []Failure
+	Source   string       // path of the results file ("" when parsed from memory)
+	Format   string       // the concrete format (never "auto")
+	Total    int          // test cases seen
+	Failures []Failure    // failed or errored test cases
+	Cases    []TestCase   // all executed (non-skipped) test cases with outcome and duration
+	Passed   []PassedCase // passing (never failed, errored, skipped, or flaky-retried) test cases
+	Flaky    []Failure    // retried-and-passed / flaky test cases (never in Failures or Passed)
+	Skipped  []Failure    // skipped / pending / disabled / not-executed test cases (never in Failures or Passed)
 }
 
 // Parse reads and parses a results file. format is one of Formats.
@@ -78,6 +134,8 @@ func ParseBytes(data []byte, format string) (Result, error) {
 	switch format {
 	case FormatJUnit:
 		r, err = parseJUnit(data)
+	case FormatTRX:
+		r, err = parseTRX(data)
 	case FormatJestJSON:
 		r, err = parseJest(data)
 	case FormatPlaywright:
@@ -91,8 +149,9 @@ func ParseBytes(data []byte, format string) (Result, error) {
 	return r, err
 }
 
-// Detect guesses the format from the content: XML → junit; JSON lines whose first object has an Action key → go-json;
-// JSON with testResults → jest-json; JSON with suites and config → playwright-json.
+// Detect guesses the format from the content: XML <TestRun> → trx; XML <testsuite>/<testsuites> → junit; JSON lines
+// whose first object has an Action key → go-json; JSON with testResults → jest-json; JSON with suites and config →
+// playwright-json.
 func Detect(data []byte) (string, error) {
 	t := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 	t = bytes.TrimSpace(t)
@@ -101,7 +160,7 @@ func Detect(data []byte) (string, error) {
 	}
 	switch t[0] {
 	case '<':
-		return FormatJUnit, nil
+		return detectXML(t)
 	case '{':
 		if isGoJSON(t) {
 			return FormatGoJSON, nil
@@ -119,6 +178,37 @@ func Detect(data []byte) (string, error) {
 		return "", errors.New("unrecognized JSON results (no testResults, or suites+config)")
 	}
 	return "", errors.New("unrecognized results format (neither XML nor JSON)")
+}
+
+func detectXML(data []byte) (string, error) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return "", fmt.Errorf("xml: %w", err)
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		switch se.Name.Local {
+		case "testsuite", "testsuites":
+			return FormatJUnit, nil
+		case "TestRun":
+			return FormatTRX, nil
+		default:
+			return "", fmt.Errorf("unrecognized XML results root <%s> (want <testsuite>, <testsuites> or <TestRun>)", se.Name.Local)
+		}
+	}
+}
+
+func firstNonEmpty(ss ...string) string {
+	for _, s := range ss {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func clip(s string) string {

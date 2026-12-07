@@ -1,0 +1,34 @@
+Changing build.zig.zon widens only the Zig project (Eco=zig) and does not select a nested Node project.
+-- base/build.zig.zon --
+.{
+    .name = .demo,
+    .version = "0.1.0",
+    .dependencies = .{
+        .ext = .{ .url = "https://example.com/v1.tar.gz", .hash = "1220aaa" },
+    },
+}
+-- base/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addTest(.{ .root_source_file = b.path("src/a_test.zig") });
+}
+-- base/src/a_test.zig --
+test "a" {}
+-- base/web/package.json --
+{"name":"web","devDependencies":{"vitest":"^1.0.0"}}
+-- base/web/src/app.test.ts --
+console.log("ok")
+-- head/build.zig.zon --
+.{
+    .name = .demo,
+    .version = "0.1.0",
+    .dependencies = .{
+        .ext = .{ .url = "https://example.com/v2.tar.gz", .hash = "1220bbb" },
+    },
+}
+-- want --
+scope module
+widen manifest_changed
+select zig:.::test:src/a_test.zig
+noselect web/src/app.test.ts
+notfull

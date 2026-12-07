@@ -112,8 +112,12 @@ func (r *Resolver) loadEff(cfg, rootDir string, stack []string) (*tsEff, error) 
 		}
 	}
 	for _, e := range exts {
-		pp, ok := r.resolveExtends(cfg, e)
-		if !ok {
+		pp, err := r.resolveExtends(cfg, e)
+		if err != nil {
+			r.recordErr(cfg, err)
+			return nil, err
+		}
+		if pp == "" {
 			continue
 		}
 		if slices.Contains(stack, pp) {
@@ -123,6 +127,7 @@ func (r *Resolver) loadEff(cfg, rootDir string, stack []string) (*tsEff, error) 
 		}
 		pe, err := r.loadEff(pp, rootDir, append(slices.Clone(stack), pp))
 		if err != nil {
+			r.recordErr(cfg, fmt.Errorf("extends %s: %w", pp, err))
 			return nil, err
 		}
 		eff.merge(pe)
@@ -179,8 +184,8 @@ func (r *Resolver) loadEff(cfg, rootDir string, stack []string) (*tsEff, error) 
 	return eff, nil
 }
 
-// resolveExtends finds the extended file. A missing relative path → ConfigError; a package name → try the workspace, otherwise ignore.
-func (r *Resolver) resolveExtends(cfg, e string) (string, bool) {
+// resolveExtends finds the extended file. A missing relative path → error; a package name → try the workspace, otherwise ignore.
+func (r *Resolver) resolveExtends(cfg, e string) (string, error) {
 	try := func(c string) (string, bool) {
 		for _, x := range []string{c, c + ".json", c + "/tsconfig.json"} {
 			if r.t.Has(x) {
@@ -193,25 +198,24 @@ func (r *Resolver) resolveExtends(cfg, e string) (string, bool) {
 		c, ok := join(path.Dir(cfg), strings.TrimPrefix(e, "/"))
 		if ok {
 			if p, ok := try(c); ok {
-				return p, true
+				return p, nil
 			}
 		}
-		r.recordErr(cfg, fmt.Errorf("extends %q does not exist", e))
-		return "", false
+		return "", fmt.Errorf("extends %q does not exist", e)
 	}
 	name, sub, ok := splitPkg(e)
 	if !ok {
-		return "", false
+		return "", nil
 	}
 	if dir, ok := r.opt.Workspaces[name]; ok {
 		c, ok := join(dir, strings.TrimPrefix(sub, "/"))
 		if ok {
 			if p, ok := try(c); ok {
-				return p, true
+				return p, nil
 			}
 		}
 	}
-	return "", false // package outside the tree: ignore
+	return "", nil // package outside the tree: ignore
 }
 
 // tsMatch picks a paths entry: exact key first, then a '*' pattern with the longest prefix.

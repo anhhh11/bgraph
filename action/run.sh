@@ -2,8 +2,8 @@
 # Runs bgraph for the composite action (action.yml) and writes the step outputs.
 #
 # Environment: BGRAPH (binary), MODE (command | affected | audit | record), BASE (optional), ROOT, ARGS (extra flags,
-# split on whitespace), RECORDS (optional records file: written by mode record, imported before the other modes),
-# EVENT_NAME, BASE_REF, BEFORE, MERGE_GROUP_BASE.
+# split with shell-style quotes and newlines), RECORDS (optional records file: written by mode record, imported before
+# the other modes), CACHE (optional "true"|"false"), EVENT_NAME, BASE_REF, BEFORE, MERGE_GROUP_BASE.
 set -euo pipefail
 
 err() { echo "::error title=bgraph::$*"; exit 1; }
@@ -12,6 +12,163 @@ native() {
 }
 posix() {
   if [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then cygpath -u "$1"; else printf '%s' "$1"; fi
+}
+
+# split_args splits $1 into `extra` with single/double quotes and newlines, without eval, globbing, or expansion.
+# Backslashes before ordinary characters (such as Windows paths D:\a\_temp\out.trx) stay literal.
+extra=()
+split_args() {
+  local s="$1" len=${#1} i=0 ch next tok="" in_tok=0 quote=""
+  while [ "$i" -lt "$len" ]; do
+    ch="${s:i:1}"
+    if [ -z "$quote" ]; then
+      case "$ch" in
+        ' ' | $'\t' | $'\n' | $'\r')
+          if [ "$in_tok" -eq 1 ]; then
+            extra[${#extra[@]}]="$tok"
+            tok=""
+            in_tok=0
+          fi
+          ;;
+        "#")
+          if [ "$in_tok" -eq 0 ]; then
+            while [ "$i" -lt "$len" ] && [ "${s:i:1}" != $'\n' ]; do
+              i=$((i + 1))
+            done
+          else
+            tok="${tok}#"
+          fi
+          ;;
+        "'" | '"')
+          quote="$ch"
+          in_tok=1
+          ;;
+        "\\")
+          if [ $((i + 1)) -lt "$len" ]; then
+            next="${s:i+1:1}"
+            case "$next" in
+              $'\n')
+                i=$((i + 1))
+                ;;
+              $'\r')
+                i=$((i + 1))
+                if [ $((i + 1)) -lt "$len" ] && [ "${s:i+1:1}" = $'\n' ]; then
+                  i=$((i + 1))
+                fi
+                ;;
+              ' ' | $'\t' | "'" | '"')
+                tok="${tok}${next}"
+                in_tok=1
+                i=$((i + 1))
+                ;;
+              *)
+                tok="${tok}\\"
+                in_tok=1
+                ;;
+            esac
+          else
+            tok="${tok}\\"
+            in_tok=1
+          fi
+          ;;
+        *)
+          tok="${tok}${ch}"
+          in_tok=1
+          ;;
+      esac
+    elif [ "$quote" = "'" ]; then
+      if [ "$ch" = "'" ]; then
+        quote=""
+      else
+        tok="${tok}${ch}"
+      fi
+    else
+      if [ "$ch" = '"' ]; then
+        quote=""
+      elif [ "$ch" = "\\" ] && [ $((i + 1)) -lt "$len" ]; then
+        next="${s:i+1:1}"
+        if [ "$next" = '"' ] || [ "$next" = "\\" ]; then
+          tok="${tok}${next}"
+          i=$((i + 1))
+        else
+          tok="${tok}\\"
+        fi
+      else
+        tok="${tok}${ch}"
+      fi
+    fi
+    i=$((i + 1))
+  done
+  if [ -n "$quote" ]; then
+    err "unterminated quote ($quote) in args"
+  fi
+  if [ "$in_tok" -eq 1 ]; then
+    extra[${#extra[@]}]="$tok"
+  fi
+}
+
+# json_array_lines extracts string lines from indented JSON when jq is unavailable, decoding JSON escapes.
+# mode="shell" extracts `      "shell": "..."` values; mode="notes" extracts elements inside `  "notes": [ ... ]`.
+json_array_lines() {
+  awk -v target="$1" '
+    function unescape(s,    out, i, n, c, nx, hx, hi, lo) {
+      out = ""
+      n = length(s)
+      i = 1
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c != "\\") {
+          out = out c
+          i++
+          continue
+        }
+        if (i == n) {
+          out = out "\\"
+          break
+        }
+        nx = substr(s, i + 1, 1)
+        if (nx == "\"" || nx == "\\" || nx == "/") { out = out nx; i += 2; continue }
+        if (nx == "n") { out = out "\n"; i += 2; continue }
+        if (nx == "r") { out = out "\r"; i += 2; continue }
+        if (nx == "t") { out = out "\t"; i += 2; continue }
+        if (nx == "b") { out = out "\b"; i += 2; continue }
+        if (nx == "f") { out = out "\f"; i += 2; continue }
+        if (nx == "u" && i + 5 <= n) {
+          hx = tolower(substr(s, i + 2, 4))
+          if (substr(hx, 1, 2) == "00") {
+            hi = index("0123456789abcdef", substr(hx, 3, 1)) - 1
+            lo = index("0123456789abcdef", substr(hx, 4, 1)) - 1
+            if (hi >= 0 && lo >= 0) {
+              out = out sprintf("%c", hi * 16 + lo)
+              i += 6
+              continue
+            }
+          }
+        }
+        out = out "\\" nx
+        i += 2
+      }
+      return out
+    }
+    target == "shell" && /^      "shell": "/ {
+      line = $0
+      sub(/\r$/, "", line)
+      sub(/^      "shell": "/, "", line)
+      sub(/",?$/, "", line)
+      print unescape(line)
+    }
+    target == "notes" {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^  "notes": \[/) { in_notes = 1; next }
+      if (in_notes && line ~ /^  \]/) { in_notes = 0; next }
+      if (in_notes && line ~ /^    "/) {
+        sub(/^    "/, "", line)
+        sub(/",?$/, "", line)
+        print unescape(line)
+      }
+    }
+  ' "$2"
 }
 
 bin=$(posix "${BGRAPH:-bgraph}")
@@ -51,13 +208,61 @@ elif [ -z "$base" ]; then
 fi
 [ "$mode" = "record" ] || echo "bgraph $mode: base $base"
 
-extra=()
 if [ -n "${ARGS:-}" ]; then
-  read -r -a extra <<<"$ARGS"
+  split_args "$ARGS"
 fi
 
 tmp="$(posix "${RUNNER_TEMP:-${TMPDIR:-/tmp}}")"
 mkdir -p "$tmp"
+
+# Extract any explicit --state-dir from `extra` so `dynamic import` uses the same store, or configure a portable
+# workspace cache directory when `cache: true` is enabled.
+user_state_dir=""
+is_matrix=0
+idx=0
+while [ "$idx" -lt "${#extra[@]}" ]; do
+  arg="${extra[$idx]}"
+  case "$arg" in
+    --state-dir=* | -state-dir=*)
+      user_state_dir="${arg#*=}"
+      ;;
+    --state-dir | -state-dir)
+      if [ $((idx + 1)) -lt "${#extra[@]}" ]; then
+        user_state_dir="${extra[$((idx + 1))]}"
+      fi
+      ;;
+    --matrix-json | -matrix-json | --matrix-json=true | -matrix-json=true)
+      is_matrix=1
+      ;;
+  esac
+  idx=$((idx + 1))
+done
+
+import_state_flags=()
+cmd_state_flags=()
+if [ -n "$user_state_dir" ]; then
+  import_state_flags=(--state-dir "$(native "$user_state_dir")")
+elif [ "${CACHE:-false}" = "true" ]; then
+  cache_root="$tmp/bgraph-cache"
+  mkdir -p "$cache_root"
+  if [ -z "${BGRAPH_CACHE_DIR:-}" ]; then
+    export BGRAPH_CACHE_DIR="$(native "$cache_root")"
+  fi
+  if [ -n "${GITHUB_WORKSPACE:-}" ]; then
+    ws_dir=$(cd "$(posix "$GITHUB_WORKSPACE")" 2>/dev/null && pwd || true)
+    repo_top=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)
+    if [ -n "$ws_dir" ] && [ -n "$repo_top" ]; then
+      repo_top=$(cd "$repo_top" 2>/dev/null && pwd || printf '%s' "$repo_top")
+      if [ "$repo_top" = "$ws_dir" ]; then
+        mkdir -p "$cache_root/workspace"
+        ws_state="$(native "$cache_root/workspace")"
+        import_state_flags=(--state-dir "$ws_state")
+        cmd_state_flags=(--state-dir "$ws_state")
+      fi
+    fi
+  fi
+fi
+
 out=$(mktemp -d "$tmp/bgraph-XXXXXX") # one directory per invocation: several steps may use the action
 json="$out/bgraph.json"
 script="$out/commands.sh"
@@ -66,6 +271,8 @@ scope=""
 commands=""
 clean=""
 records=""
+matrix=""
+shard_count=""
 if [ -n "${RECORDS:-}" ]; then
   records=$(posix "$RECORDS")
 fi
@@ -74,31 +281,84 @@ fi
 # optional: without them nothing is narrowed, which is always safe, so a missing or unreadable file is not an error.
 if [ "$mode" != "record" ] && [ -n "$records" ]; then
   if [ -f "$records" ]; then
-    "$bin" dynamic import --root "$root" "$records" ||
+    "$bin" dynamic import --root "$root" ${import_state_flags[@]+"${import_state_flags[@]}"} "$records" ||
       echo "::warning title=bgraph::cannot import the records in $RECORDS; the dynamic layer will not narrow"
   else
     echo "::notice title=bgraph::no records file at $RECORDS (nothing to import)"
   fi
 fi
 
+# Top-level fields of the JSON output (jq when available; the output is indented by two spaces otherwise).
+field() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg k "$1" 'if .[$k] == null then empty else .[$k] | tostring end' "$json" | tr -d '\r'
+  else
+    sed -n "s/^  \"$1\": \"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" "$json" | head -n 1 | tr -d '\r'
+  fi
+}
+
 code=0
 case "$mode" in
   command)
-    "$bin" command --root "$root" --base "$base" ${extra[@]+"${extra[@]}"} >"$out/commands.txt" || code=$?
-    [ "$code" -eq 0 ] || err "bgraph command failed (exit $code)"
-    "$bin" command --root "$root" --base "$base" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
-    [ "$code" -eq 0 ] || err "bgraph command --json failed (exit $code)"
-    cat "$out/commands.txt"
-    scope=$(sed -n 's/^# scope: *//p' "$out/commands.txt" | head -n 1 | tr -d '\r')
-    commands=$(grep -v '^#' "$out/commands.txt" | grep -v '^[[:space:]]*$' | tr -d '\r' || true)
-    { echo "set -e"; [ -z "$commands" ] || printf '%s\n' "$commands"; } >"$script"
+    if [ "$is_matrix" -eq 1 ]; then
+      "$bin" command --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" ${extra[@]+"${extra[@]}"} >"$json" || code=$?
+      [ "$code" -eq 0 ] || err "bgraph command --matrix-json failed (exit $code)"
+      scope=$(field scope)
+      shard_count=$(field shard_count)
+      if command -v jq >/dev/null 2>&1; then
+        notes=$(jq -r '.notes[]? // empty' "$json" | tr -d '\r')
+        matrix=$(jq -c '{scope, full, shard_count, total_units, include}' "$json" | tr -d '\r')
+      else
+        notes=$(json_array_lines notes "$json")
+        matrix=$(tr -d '\r\n' <"$json" | sed 's/[[:space:]]\{1,\}/ /g')
+      fi
+      printf '# scope: %s (matrix: %s shards)\n' "$scope" "${shard_count:-0}"
+      if [ -n "$notes" ]; then
+        while IFS= read -r n; do
+          printf '# %s\n' "$n"
+        done <<<"$notes"
+      fi
+      { echo "set -e"; } >"$script"
+    else
+      "$bin" command --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
+      [ "$code" -eq 0 ] || err "bgraph command failed (exit $code)"
+      scope=$(field scope)
+      has_cmds=0
+      if command -v jq >/dev/null 2>&1; then
+        notes=$(jq -r '.notes[]? // empty' "$json" | tr -d '\r')
+        commands=$(jq -r '.commands[]?.shell // empty' "$json" | tr -d '\r')
+        if [ -z "$commands" ] && jq -e '(.commands // [] | length) > 0' "$json" >/dev/null 2>&1; then
+          has_cmds=1
+        fi
+      else
+        notes=$(json_array_lines notes "$json")
+        commands=$(json_array_lines shell "$json")
+        if [ -z "$commands" ] && grep -q '^      "argv": \[' "$json"; then
+          has_cmds=1
+        fi
+      fi
+      # Backward compatibility with older bgraph releases whose `command --json` omits `shell`.
+      if [ -z "$commands" ] && [ "$has_cmds" -eq 1 ]; then
+        "$bin" command --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" ${extra[@]+"${extra[@]}"} >"$out/commands.txt" || code=$?
+        [ "$code" -eq 0 ] || err "bgraph command failed (exit $code)"
+        commands=$(grep -v '^#' "$out/commands.txt" | grep -v '^[[:space:]]*$' | tr -d '\r' || true)
+      fi
+      printf '# scope: %s\n' "$scope"
+      if [ -n "$notes" ]; then
+        while IFS= read -r n; do
+          printf '# %s\n' "$n"
+        done <<<"$notes"
+      fi
+      [ -z "$commands" ] || printf '%s\n' "$commands"
+      { echo "set -e"; [ -z "$commands" ] || printf '%s\n' "$commands"; } >"$script"
+    fi
     ;;
   affected)
-    "$bin" affected --root "$root" --base "$base" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
+    "$bin" affected --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
     [ "$code" -eq 0 ] || err "bgraph affected failed (exit $code)"
     ;;
   audit)
-    "$bin" audit --root "$root" --base "$base" --head HEAD --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
+    "$bin" audit --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --base "$base" --head HEAD --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
     case "$code" in
       0) ;;
       3) echo "::warning title=bgraph audit::a failed test lies outside the selection (or, with --strict, could not be mapped); see $(native "$json")" ;;
@@ -110,20 +370,12 @@ case "$mode" in
     [ -n "$records" ] || records="$out/records.jsonl"
     mkdir -p "$(dirname "$records")"
     records="$(cd "$(dirname "$records")" && pwd)/$(basename "$records")"
-    "$bin" record --root "$root" --out "$records" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
+    "$bin" record --root "$root" ${cmd_state_flags[@]+"${cmd_state_flags[@]}"} --out "$records" --json ${extra[@]+"${extra[@]}"} >"$json" || code=$?
     [ "$code" -eq 0 ] || err "bgraph record failed (exit $code)"
     cat "$json"
     ;;
 esac
 
-# Top-level fields of the JSON output (jq when available; the output is indented by two spaces otherwise).
-field() {
-  if command -v jq >/dev/null 2>&1; then
-    jq -r --arg k "$1" '.[$k] // empty | tostring' "$json" | tr -d '\r'
-  else
-    sed -n "s/^  \"$1\": \"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" "$json" | head -n 1 | tr -d '\r'
-  fi
-}
 full=""
 if [ "$mode" != "record" ]; then
   if [ -z "${scope:-}" ]; then
@@ -142,11 +394,70 @@ delim="bgraph_$(date +%s)_$RANDOM$RANDOM"
   echo "json=$(native "$json")"
   echo "script=$(native "$script")"
   echo "clean=$clean"
+  echo "shard_count=$shard_count"
+  echo "matrix=$matrix"
   if [ "$mode" = "record" ]; then echo "records=$(native "$records")"; else echo "records="; fi
   echo "commands<<$delim"
   [ -z "$commands" ] || printf '%s\n' "$commands"
   echo "$delim"
 } >>"$GITHUB_OUTPUT"
+
+widening_remedy() {
+  case "$1" in
+    no_base) printf '%s' 'Checkout full git history (`fetch-depth: 0`)' ;;
+    lock_changed) printf '%s' 'Set `[lockfile] level = "L2"` in `bgraph.toml`' ;;
+    global_input) printf '%s' 'Set `[options] nested_global_inputs = "subtree"` or add `[[rule]]` in `bgraph.toml`' ;;
+    unknown_file | unreferenced_file) printf '%s' 'Declare `[[rule]]` (`affects = "none"` or owning project) in `bgraph.toml`' ;;
+    dynamic_import) printf '%s' 'Declare `[[dynamic]]` `loads` in `bgraph.toml`' ;;
+    config_is_code | test_config_changed) printf '%s' 'Declare `[[config]]` or enable `[dynamic_layer]` recording' ;;
+    generated_output) printf '%s' 'Declare `[[generated]]` in `bgraph.toml`' ;;
+    manifest_changed) printf '%s' 'Enable `[dynamic_layer]` recording (`bgraph record`) to narrow manifest changes' ;;
+    unknown_import | ambiguous_import) printf '%s' 'Run `bgraph unresolved` and scope in `bgraph.toml`' ;;
+    diff_too_large) printf '%s' 'Adjust `[options] max_changed` in `bgraph.toml`' ;;
+    *) printf '%s' 'Enable `[dynamic_layer]` recording or add a scoping `[[rule]]` in `bgraph.toml`' ;;
+  esac
+}
+
+widening_rows() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '(.widening // [])[:15][] | [(.reason // ""), (.tier // ""), ((if (.path // "") != "" then .path elif (.scope // "") != "" then .scope else "(repo)" end) | gsub("\\|"; "\\|"))] | join("\u001f")' "$json" 2>/dev/null | tr -d '\r' || true
+  else
+    awk '
+      function unesc(s,    out, i, n, c, nx) {
+        out = ""
+        n = length(s)
+        i = 1
+        while (i <= n) {
+          c = substr(s, i, 1)
+          if (c != "\\" || i == n) { out = out c; i++; continue }
+          nx = substr(s, i + 1, 1)
+          if (nx == "\"" || nx == "\\" || nx == "/") { out = out nx; i += 2; continue }
+          if (nx == "t") { out = out " "; i += 2; continue }
+          out = out "\\" nx
+          i += 2
+        }
+        return out
+      }
+      /^  "widening": \[\]/ { next }
+      /^  "widening": \[/ { in_w = 1; next }
+      in_w && /^  \]/ { in_w = 0; next }
+      !in_w { next }
+      /^    \{/ { r = ""; t = ""; p = ""; s = ""; next }
+      /^      "reason": "/ { line = $0; sub(/\r$/, "", line); sub(/^      "reason": "/, "", line); sub(/",?$/, "", line); r = unesc(line); next }
+      /^      "tier": "/ { line = $0; sub(/\r$/, "", line); sub(/^      "tier": "/, "", line); sub(/",?$/, "", line); t = unesc(line); next }
+      /^      "path": "/ { line = $0; sub(/\r$/, "", line); sub(/^      "path": "/, "", line); sub(/",?$/, "", line); p = unesc(line); next }
+      /^      "scope": "/ { line = $0; sub(/\r$/, "", line); sub(/^      "scope": "/, "", line); sub(/",?$/, "", line); s = unesc(line); next }
+      /^    \}/ {
+        loc = (p != "" ? p : (s != "" ? s : "(repo)"))
+        gsub(/\|/, "\\|", loc)
+        if (r != "" && count < 15) {
+          printf "%s\037%s\037%s\n", r, t, loc
+          count++
+        }
+      }
+    ' "$json" | tr -d '\r'
+  fi
+}
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
@@ -156,6 +467,10 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
       echo "Recorded $(field recorded) of $(field units) units: $(field complete) complete, $(field incomplete) incomplete, $(field failed) failed (records: \`$(native "$records")\`)"
     else
       echo "Scope: \`$scope\` (base \`$base\`)"
+      if [ "$is_matrix" -eq 1 ]; then
+        echo
+        echo "Active matrix shards: \`${shard_count:-0}\`"
+      fi
       if [ "$full" = "true" ]; then
         echo
         echo "The full test suite must run."
@@ -164,6 +479,21 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         echo '```sh'
         printf '%s\n' "$commands"
         echo '```'
+      fi
+      wrows=$(widening_rows)
+      if [ -n "$wrows" ]; then
+        echo
+        echo "<details>"
+        echo "<summary>Why selection widened &amp; how to shrink it</summary>"
+        echo
+        echo "| Reason | Tier | Path / Scope | How to shrink |"
+        echo "|---|---|---|---|"
+        while IFS=$'\037' read -r wr wt wp; do
+          [ -n "$wr" ] || continue
+          printf '| `%s` | `%s` | `%s` | %s |\n' "$wr" "$wt" "$wp" "$(widening_remedy "$wr")"
+        done <<<"$wrows"
+        echo
+        echo "</details>"
       fi
       [ -z "$clean" ] || { echo; echo "Audit clean: \`$clean\`"; }
     fi

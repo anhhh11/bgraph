@@ -1,0 +1,15 @@
+An unreferenced .zig file outside every Zig project widens to full when the repository has Zig projects.
+-- base/packages/app/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addTest(.{ .root_source_file = b.path("src/app_test.zig") });
+}
+-- base/packages/app/src/app_test.zig --
+test "app" {}
+-- base/orphan/helper.zig --
+pub fn f() i32 { return 1; }
+-- head/orphan/helper.zig --
+pub fn f() i32 { return 2; }
+-- want --
+full
+widen unreferenced_file

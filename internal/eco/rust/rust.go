@@ -105,6 +105,9 @@ func ParseUnitID(id string) (pkgDir, kind, name string, ok bool) {
 // Node returns the virtual graph node of a unit ID.
 func Node(id string) string { return "<rust:" + id + ">" }
 
+// DynamicSource reports whether p is a Rust source file kind the dynamic layer observes (.rs).
+func DynamicSource(p string) bool { return path.Ext(p) == ".rs" }
+
 // pkgNode is the virtual node of a package-level group ("pkg", "tests", "benches", "examples", "all").
 func pkgNode(dir, group string) string { return "<rust:" + dir + "::" + group + ">" }
 

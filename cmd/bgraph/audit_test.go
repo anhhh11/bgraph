@@ -109,11 +109,53 @@ func TestAuditUnmapped(t *testing.T) {
 	res := filepath.Join(t.TempDir(), "junit.xml")
 	os.WriteFile(res, []byte(`<testsuites><testsuite name="math"><testcase classname="math adds" name="adds"><failure/></testcase></testsuite></testsuites>`), 0o644)
 	code, out, _ := runCLI("audit", "--root", root, "--base", "HEAD", "--results", res)
-	if code != 0 || !strings.Contains(out, "unmapped (1)") {
+	if code != 0 || !strings.Contains(out, "unmapped (1)") || !strings.Contains(out, "warning: all 1 failed test case(s) are unmapped") {
 		t.Fatalf("exit %d\n%s", code, out)
+	}
+	code, jout, jerr := runCLI("audit", "--root", root, "--base", "HEAD", "--results", res, "--json")
+	var rep bgraph.AuditReport
+	if code != 0 || json.Unmarshal([]byte(jout), &rep) != nil || len(rep.Warnings) != 1 || !strings.Contains(jerr, "warning: all 1 failed test case(s) are unmapped") {
+		t.Fatalf("json warning: code=%d err=%q rep=%+v", code, jerr, rep)
 	}
 	if code, _, _ = runCLI("audit", "--root", root, "--base", "HEAD", "--results", res, "--strict"); code != 3 {
 		t.Errorf("--strict: exit %d, want 3", code)
+	}
+}
+
+func TestAuditCLITRX(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	gitEnvFor(t)
+	root := t.TempDir()
+	git(t, root, "init", "-q", "-b", "main")
+	git(t, root, "config", "core.autocrlf", "false")
+	write(t, root, "src/A/A.csproj", `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>`)
+	write(t, root, "src/A/A.cs", "namespace A; public class Svc { public static int X() => 1; }\n")
+	write(t, root, "tests/A.Tests/A.Tests.csproj", `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="../../src/A/A.csproj" /></ItemGroup></Project>`)
+	write(t, root, "tests/A.Tests/ATests.cs", "namespace A.Tests; public class ATests {}\n")
+	write(t, root, "tests/B.Tests/B.Tests.csproj", `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>`)
+	write(t, root, "tests/B.Tests/BTests.cs", "namespace B.Tests; public class BTests {}\n")
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-q", "-m", "init")
+	write(t, root, "src/A/A.cs", "namespace A; public class Svc { public static int X() => 2; }\n")
+
+	trx := filepath.Join(t.TempDir(), "results.trx")
+	os.WriteFile(trx, []byte(`<?xml version="1.0" encoding="utf-8"?>
+<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <TestDefinitions>
+    <UnitTest id="1"><TestMethod className="A.Tests.ATests" name="PassCovered" /></UnitTest>
+    <UnitTest id="2"><TestMethod className="B.Tests.BTests" name="MissedFailure" /></UnitTest>
+  </TestDefinitions>
+  <Results>
+    <UnitTestResult testId="1" testName="PassCovered" outcome="Failed" />
+    <UnitTestResult testId="2" testName="MissedFailure" outcome="Failed" />
+  </Results>
+</TestRun>`), 0o644)
+
+	code, out, errs := runCLI("audit", "--root", root, "--base", "HEAD", "--results", trx, "--format", "trx")
+	if code != 3 || !strings.Contains(out, "MISSED (1)") || !strings.Contains(out, "tests/B.Tests/BTests.cs :: B.Tests.BTests.MissedFailure") {
+		t.Fatalf("trx cli: exit %d\nout:\n%s\nerr:\n%s", code, out, errs)
 	}
 }
 

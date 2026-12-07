@@ -8,16 +8,20 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/qxbao/bgraph/internal/dynamic"
+	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/dotnetdyn"
+	"github.com/qxbao/bgraph/internal/dynamic/elixirdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
 	"github.com/qxbao/bgraph/internal/dynamic/nodedyn"
 	"github.com/qxbao/bgraph/internal/dynamic/phpdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/pydyn"
 	"github.com/qxbao/bgraph/internal/dynamic/rbdyn"
+	"github.com/qxbao/bgraph/internal/dynamic/rustdyn"
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/eco/jvm"
 	"github.com/qxbao/bgraph/internal/eco/node"
@@ -34,7 +38,7 @@ type DynamicRecord = dynamic.Record
 
 // RecordOptions configures Index.Record.
 type RecordOptions struct {
-	// Eco: the ecosystem to record ("python", "node", "jvm", "dotnet", "ruby", "php" or "go"). Empty: the ecosystems of bgraph.toml [dynamic_layer] ecosystems when
+	// Eco: the ecosystem to record ("python", "node", "jvm", "dotnet", "ruby", "php", "go", "rust", "dart" or "elixir"). Empty: the ecosystems of bgraph.toml [dynamic_layer] ecosystems when
 	// set, otherwise every ecosystem with a dynamic layer that has test units.
 	Eco        string
 	Units      string        // glob on unit IDs (test files); empty: every unit
@@ -51,10 +55,15 @@ type RecordOptions struct {
 	BuildArgs []string
 	// KeepLogs keeps the JVM collector logs (for debugging; they are removed by default).
 	KeepLogs bool
-	// Resume (Go): do not run again the test functions whose stored record (in the state directory, or Out) is still current at
-	// the recorded tree: same environment and collector, passed, dependencies unchanged. Their records stay as they are. With a
-	// recording cancelled midway (whose finished records are stored), the next Resume run only runs what is left.
+	// Resume (Python, Node, Ruby, PHP, Go, Rust, Dart, Elixir): do not run again the units or test functions whose stored record (in the state
+	// directory, or Out) is still current at the recorded tree: same environment and collector, passed, dependencies unchanged.
+	// Their records stay as they are. With a recording cancelled midway (whose finished records are stored), the next Resume run
+	// only runs what is left.
 	Resume bool
+	// ShardIndex and ShardTotal partition candidate test units deterministically across parallel CI recorders (1-based: 1 <= ShardIndex <= ShardTotal;
+	// both 0 means no sharding). Every matching unit belongs to exactly one shard.
+	ShardIndex int
+	ShardTotal int
 	// Progress is called after each unit.
 	Progress func(done, total int, rec DynamicRecord, elapsed time.Duration, tail string)
 
@@ -71,7 +80,7 @@ type RecordOptions struct {
 type RecordSummary struct {
 	Ecos       []string       `json:"ecos"`
 	Units      int            `json:"units"`
-	Reused     int            `json:"reused,omitempty"` // test functions not run because their record is current (Resume)
+	Reused     int            `json:"reused,omitempty"` // units not run because their record is current (Resume)
 	Recorded   int            `json:"recorded"`
 	Complete   int            `json:"complete"`   // complete and passed: usable at the recorded commit
 	Incomplete int            `json:"incomplete"` // not complete (passed or not)
@@ -103,6 +112,10 @@ func (ix *Index) recordUnits(an *analyzed) ([]pydyn.Unit, []string) {
 	for _, u := range selector.DedupUnits(units) {
 		if u.Whole {
 			skipped = append(skipped, u.ID+": whole-project unit (test files unknown)")
+			continue
+		}
+		if u.Runner == python.RunnerUnittest {
+			skipped = append(skipped, u.ID+": stdlib unittest runner (not recorded by pytest collector)")
 			continue
 		}
 		if !an.Tree.Has(u.ID) {
@@ -157,6 +170,9 @@ func (ix *Index) nodeRecordUnits(an *analyzed) ([]nodedyn.Unit, []string) {
 		case u.Runner == "playwright":
 			skipped = append(skipped, u.ID+": browser runner (playwright)")
 			continue
+		case u.Runner == "bun":
+			skipped = append(skipped, u.ID+": bun runtime runner (bun)")
+			continue
 		}
 		nu := nodedyn.Unit{ID: u.ID, Project: u.Project, Runner: u.Runner, Files: u.Files}
 		if u.Runner == "vitest" && related(u.Project, badVite) {
@@ -195,7 +211,7 @@ func recordEcos(opt RecordOptions, rf *rules.File, an *analyzed) ([]string, erro
 
 // Record runs every test unit of the working tree in its own process (tree) with the collector of its ecosystem and stores the
 // records (docs/dynamic-layer.md §4, §8). It refuses a working tree that differs from HEAD unless AllowDirty. When ctx is
-// cancelled, the records already made (Go: those of the test functions that finished) are stored before the error is returned.
+// cancelled, the records of the units that finished before cancellation are stored before the error is returned.
 func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, error) {
 	t0 := time.Now()
 	sum := RecordSummary{Reasons: map[string]int{}}
@@ -230,6 +246,11 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	if err != nil {
 		return sum, err
 	}
+	if opt.ShardIndex != 0 || opt.ShardTotal != 0 {
+		if opt.ShardTotal < 1 || opt.ShardIndex < 1 || opt.ShardIndex > opt.ShardTotal {
+			return sum, fmt.Errorf("invalid shard %d/%d (want 1 <= index <= total)", opt.ShardIndex, opt.ShardTotal)
+		}
+	}
 	keep := func(string) bool { return true }
 	if opt.Units != "" {
 		pat, err := glob.Compile(opt.Units)
@@ -246,13 +267,31 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	now := time.Now()
 	stores := map[string][]dynamic.Record{}
 	var all []dynamic.Record
+	totalMatched := 0
 	// stopped: ctx was cancelled; the records made so far (an ecosystem may hand back those of the units that finished) are
 	// stored and the cancellation is returned.
 	var stopped error
 	for _, e := range ecos {
+		ecoKeep := keep
+		if opt.ShardTotal > 0 {
+			var ids []string
+			for _, a := range an.Analyses {
+				for _, u := range a.Tests {
+					if u.Eco == e && !u.Whole && keep(u.ID) {
+						ids = append(ids, u.ID)
+					}
+				}
+			}
+			totalMatched += len(ids)
+			selected := ShardUnits(ids, opt.ShardIndex, opt.ShardTotal)
+			if len(selected) == 0 {
+				continue
+			}
+			ecoKeep = func(id string) bool { return keep(id) && selected[id] }
+		}
 		var recs []dynamic.Record
 		var skipped []string
-		recs, skipped, err = ix.recordWithRunners(ctx, e, opt, rf, an, wt, head, now, keep, &sum)
+		recs, skipped, err = ix.recordWithRunners(ctx, e, opt, rf, an, wt, head, now, ecoKeep, &sum)
 		sum.Skipped = append(sum.Skipped, skipped...)
 		if err != nil && ctx.Err() == nil {
 			return sum, err
@@ -271,6 +310,20 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 		return sum, stopped
 	}
 	if stopped == nil && sum.Units == 0 && sum.Reused == 0 {
+		if opt.ShardTotal > 0 && totalMatched > 0 {
+			if opt.Out != "" {
+				sum.Store = opt.Out
+				var old []dynamic.Record
+				if opt.Resume {
+					old, _ = dynamic.Load(opt.Out)
+				}
+				if serr := dynamic.Save(opt.Out, dynamic.Merge(old, nil)); serr != nil {
+					return sum, serr
+				}
+			}
+			sum.Elapsed = time.Since(t0)
+			return sum, nil
+		}
 		return sum, errors.New("no test unit to record")
 	}
 	for _, r := range all {
@@ -321,6 +374,19 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	return sum, err
 }
 
+// resumeRecords loads existing stored records for ecosystem eco when opt.Resume is set.
+func (ix *Index) resumeRecords(opt RecordOptions, eco string) []dynamic.Record {
+	if !opt.Resume {
+		return nil
+	}
+	store := opt.Out
+	if store == "" {
+		store = dynamic.StorePath(ix.stateDir, eco)
+	}
+	old, _ := dynamic.Load(store)
+	return old
+}
+
 // recordPython records the Python units (docs/dynamic-layer.md §4).
 func (ix *Index) recordPython(ctx context.Context, opt RecordOptions, rf *rules.File, an *analyzed, wt tree.Tree, head string,
 	now time.Time, keep func(string) bool, sum *RecordSummary) ([]dynamic.Record, []string, error) {
@@ -339,9 +405,23 @@ func (ix *Index) recordPython(ctx context.Context, opt RecordOptions, rf *rules.
 		return nil, skipped, fmt.Errorf("python interpreter: %w", err)
 	}
 	collector := pydyn.Collector(trust)
-	env := pydyn.Fingerprint(collector, in.Lines, wt)
-	sum.Units += len(units)
+	env := mixEnv(pydyn.Fingerprint(collector, in.Lines, wt), opt.runnerKey)
 	sum.Env = env
+	if opt.Resume {
+		current := dynamic.Current(ix.resumeRecords(opt, python.Name), python.Name, env, collector, wt)
+		var todo []pydyn.Unit
+		for _, u := range units {
+			if _, ok := current[u.ID]; ok {
+				sum.Reused++
+				continue
+			}
+			todo = append(todo, u)
+		}
+		units = todo
+		if len(units) == 0 {
+			return nil, dedupe(skipped), nil
+		}
+	}
 	jobs := opt.Jobs
 	if jobs <= 0 {
 		jobs = pydyn.DefaultJobs()
@@ -358,14 +438,16 @@ func (ix *Index) recordPython(ctx context.Context, opt RecordOptions, rf *rules.
 		}
 	}
 	outs, err := pydyn.Collect(ctx, ropt, units)
-	if err != nil {
-		return nil, skipped, err
+	partial := err != nil && ctx.Err() != nil && len(outs) > 0
+	if err != nil && !partial {
+		return nil, dedupe(skipped), err
 	}
+	sum.Units += len(outs)
 	recs := make([]dynamic.Record, 0, len(outs))
-	for i, o := range outs {
-		recs = append(recs, pydyn.RecordOf(o, units[i], wt, ix.repo.Root, env, collector, head, now))
+	for _, o := range outs {
+		recs = append(recs, pydyn.RecordOf(o, byID[o.Unit], wt, ix.repo.Root, env, collector, head, now))
 	}
-	return recs, dedupe(skipped), nil
+	return recs, dedupe(skipped), err
 }
 
 // dedupe drops repeated entries, keeping the first (each group's recorder call lists the units it can never record again).
@@ -418,9 +500,23 @@ func (ix *Index) recordNode(ctx context.Context, opt RecordOptions, rf *rules.Fi
 		return nil, skipped, err
 	}
 	collector := nodedyn.Collector(trust)
-	env := nodedyn.Fingerprint(collector, probe, installed, wt)
-	sum.Units += len(units)
+	env := mixEnv(nodedyn.Fingerprint(collector, probe, installed, wt), opt.runnerKey)
 	sum.Env = env
+	if opt.Resume {
+		current := dynamic.Current(ix.resumeRecords(opt, node.Name), node.Name, env, collector, wt)
+		var todo []nodedyn.Unit
+		for _, u := range units {
+			if _, ok := current[u.ID]; ok {
+				sum.Reused++
+				continue
+			}
+			todo = append(todo, u)
+		}
+		units = todo
+		if len(units) == 0 {
+			return nil, skipped, nil
+		}
+	}
 	jobs := opt.Jobs
 	if jobs <= 0 {
 		jobs = nodedyn.DefaultJobs()
@@ -437,14 +533,16 @@ func (ix *Index) recordNode(ctx context.Context, opt RecordOptions, rf *rules.Fi
 		}
 	}
 	outs, err := nodedyn.Collect(ctx, ropt, units)
-	if err != nil {
+	partial := err != nil && ctx.Err() != nil && len(outs) > 0
+	if err != nil && !partial {
 		return nil, skipped, err
 	}
+	sum.Units += len(outs)
 	recs := make([]dynamic.Record, 0, len(outs))
-	for i, o := range outs {
-		recs = append(recs, nodedyn.RecordOf(o, units[i], wt, ix.repo.Root, env, collector, head, now))
+	for _, o := range outs {
+		recs = append(recs, nodedyn.RecordOf(o, byID[o.Unit], wt, ix.repo.Root, env, collector, head, now))
 	}
-	return recs, skipped, nil
+	return recs, skipped, err
 }
 
 // reasonKey drops the file name from per-file reasons so that the histogram groups them.
@@ -465,12 +563,84 @@ func reasonKey(why string) string {
 		"starts a process the collector does not observe (", "a covered file maps to no tracked repository file: ",
 		"compiles untracked repository file ", "a covered file is not among the compiled files: ", "go tool covdata textfmt: ",
 		"builds module ", "builds with a go.work outside the repository: ", "go list: ", "go test -c: ", "-test.list: ",
-		"malformed coverage profile line "} {
+		"malformed coverage profile line ", "executed process-spawning call ", "llvm-profdata merge: ", "llvm-cov export: ",
+		"cargo test --no-run: ", "--list: ", "builds path dependency outside the repository: ", "cannot inspect executed file ",
+		"missing dep-info (.d) for compiled artifact ",
+		"uses dart:io or process I/O (unobserved by Dart VM coverage): ", "uses dart:ffi (native code is unobserved by Dart VM coverage): ",
+		"spawns isolate or loads dynamic URI (unobserved by Dart VM coverage): ", "uses dart:mirrors (reflection is unobserved by Dart VM coverage): ",
+		"reads Flutter assets or goldens (unobserved by Dart VM coverage): ", "executed untracked repository file ",
+		"missing coverage canary for ", "missing test suite canary for ", "empty LCOV coverage report for ",
+		"non-VM test platform ", "uncertain scan of ", "escaped import URI (unobserved by Dart VM coverage): ",
+		"unverified external package ",
+		"uses unobserved I/O (", "uses unobserved native/port I/O (", "uses dynamic code loading (", "uses dynamic code/priv loading (",
+		"opened external port or OS command: ", "unmapped BEAM module ", "loaded untracked repository file ",
+		"malformed coverage entry for ", "mix compile failed: "} {
 		if strings.HasPrefix(why, pre) {
 			return strings.TrimSpace(pre)
 		}
 	}
 	return why
+}
+
+// ParseShard parses a 1-based shard specification "I/N" (empty string -> 0, 0, nil).
+func ParseShard(spec string) (index, total int, err error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return 0, 0, nil
+	}
+	a, b, ok := strings.Cut(spec, "/")
+	if !ok {
+		return 0, 0, fmt.Errorf("invalid --shard %q (want I/N, e.g. 1/4)", spec)
+	}
+	index, err1 := strconv.Atoi(strings.TrimSpace(a))
+	total, err2 := strconv.Atoi(strings.TrimSpace(b))
+	if err1 != nil || err2 != nil || total < 1 || index < 1 || index > total {
+		return 0, 0, fmt.Errorf("invalid --shard %q (want 1 <= I <= N)", spec)
+	}
+	return index, total, nil
+}
+
+// ShardUnits partitions unique sorted unit IDs deterministically across shardTotal shards (1-based shardIndex),
+// guaranteeing an exact disjoint union across shardIndex = 1..shardTotal.
+func ShardUnits(ids []string, shardIndex, shardTotal int) map[string]bool {
+	if shardTotal <= 0 || shardIndex < 1 || shardIndex > shardTotal || len(ids) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	out := map[string]bool{}
+	for i, id := range sorted {
+		if i%shardTotal == shardIndex-1 {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// MergeRecordFiles merges one or more dynamic JSONL record files (typically from sharded CI recordings) into out,
+// keeping the newest record per (eco, unit, env) via dynamic.Merge. Fails closed if any input file is missing.
+func MergeRecordFiles(files []string, out string) (int, []string, error) {
+	if len(files) == 0 {
+		return 0, nil, errors.New("dynamic merge: at least one input file is required")
+	}
+	if strings.TrimSpace(out) == "" {
+		return 0, nil, errors.New("dynamic merge: output file (-o) is required")
+	}
+	var merged []dynamic.Record
+	var warns []string
+	for _, f := range files {
+		if _, err := os.Stat(f); err != nil {
+			return 0, warns, err
+		}
+		recs, w := dynamic.Load(f)
+		warns = append(warns, w...)
+		merged = dynamic.Merge(merged, recs)
+	}
+	if err := dynamic.Save(out, merged); err != nil {
+		return 0, warns, err
+	}
+	return len(merged), warns, nil
 }
 
 // ImportRecords merges the records of a JSONL file (made by Record with Out, typically on CI) into the state directory.
@@ -579,6 +749,16 @@ func (ix *Index) DynamicStatusOf(ctx context.Context, eco string) (DynamicStatus
 			}
 		}
 		envOf = func(unit string) string { u, _, _ := strings.Cut(unit, "#"); return envs[u] }
+	} else if eco == dartdyn.Eco {
+		collector = dartdyn.CollectorID
+		envs, envErr := ix.dartStatusEnvs(ctx, an, ht)
+		st.EnvError = envErr
+		envOf = func(unit string) string { return envs[unit] }
+	} else if eco == elixirdyn.Eco {
+		collector = elixirdyn.CollectorID
+		envs, envErr := ix.elixirStatusEnvs(ctx, an, ht)
+		st.EnvError = envErr
+		envOf = func(unit string) string { return envs[unit] }
 	} else {
 		env, c, err := ix.ecoEnv(ctx, eco, an.Rules, ht)
 		if err != nil {
@@ -616,7 +796,7 @@ func (ix *Index) DynamicStatusOf(ctx context.Context, eco string) (DynamicStatus
 		switch {
 		case eco == jvm.Name || eco == dotnetdyn.Eco:
 			files = nil // class and class-list records: the class's file is among its dependencies, not named by the unit
-		case eco == godyn.Eco:
+		case eco == godyn.Eco || eco == rustdyn.Eco:
 			files = nil // function-list and function records: the canary is checked when recording
 		case eco == phpdyn.Eco:
 			files = nil // file-list record
@@ -673,6 +853,12 @@ func (ix *Index) recordEco(ctx context.Context, e string, opt RecordOptions, rf 
 		return ix.recordPHP(ctx, opt, rf, an, wt, head, now, keep, sum)
 	case godyn.Eco:
 		return ix.recordGo(ctx, opt, rf, an, wt, head, now, keep, sum)
+	case rustdyn.Eco:
+		return ix.recordRust(ctx, opt, rf, an, wt, head, now, keep, sum)
+	case dartdyn.Eco:
+		return ix.recordDart(ctx, opt, rf, an, wt, head, now, keep, sum)
+	case elixirdyn.Eco:
+		return ix.recordElixir(ctx, opt, rf, an, wt, head, now, keep, sum)
 	}
 	return nil, nil, nil
 }
@@ -680,11 +866,11 @@ func (ix *Index) recordEco(ctx context.Context, e string, opt RecordOptions, rf 
 // argsRecorders are the ecosystems whose recorder applies runner arguments: to the build tool (runnerBuild: JVM, .NET) or to each
 // unit's runner command (runnerArgs: Python, Node, Ruby, PHP). Go splits them itself (splitGoArgs). An ecosystem missing here
 // records the runner environment only and skips units whose runner arguments are not neutral; every recorder applies them today.
-var argsRecorders = map[string]bool{godyn.Eco: true, jvm.Name: true, dotnetdyn.Eco: true, python.Name: true, node.Name: true,
-	rbdyn.Eco: true, phpdyn.Eco: true}
+var argsRecorders = map[string]bool{godyn.Eco: true, rustdyn.Eco: true, jvm.Name: true, dotnetdyn.Eco: true, python.Name: true, node.Name: true,
+	rbdyn.Eco: true, phpdyn.Eco: true, dartdyn.Eco: true, elixirdyn.Eco: true}
 
 // commandArgsRecorders are the ecosystems of argsRecorders that apply them to each unit's runner command rather than to a build.
-var commandArgsRecorders = map[string]bool{python.Name: true, node.Name: true, rbdyn.Eco: true, phpdyn.Eco: true}
+var commandArgsRecorders = map[string]bool{python.Name: true, node.Name: true, rbdyn.Eco: true, phpdyn.Eco: true, dartdyn.Eco: true, elixirdyn.Eco: true}
 
 // recordWithRunners records ecosystem e one group of units at a time, a group sharing the same runner arguments and environment
 // (runnerargs.go): each group runs with them and its records carry them in their environment.
@@ -734,6 +920,8 @@ func (ix *Index) recordWithRunners(ctx context.Context, e string, opt RecordOpti
 		switch {
 		case e == godyn.Eco:
 			g.runnerBuild, g.runnerTest, why = splitGoArgs(s.args)
+		case e == rustdyn.Eco:
+			g.runnerBuild, g.runnerTest, why = splitCargoArgs(s.args)
 		case commandArgsRecorders[e]:
 			g.runnerArgs = s.args
 		case argsRecorders[e]:
@@ -750,7 +938,7 @@ func (ix *Index) recordWithRunners(ctx context.Context, e string, opt RecordOpti
 			continue
 		}
 		rs, sk, err := ix.recordEco(ctx, e, g, rf, an, wt, head, now, func(id string) bool { return keyOf(id) == k && keep(id) }, sum)
-		if e != godyn.Eco { // the Go recorder mixes the key itself (its Resume compares environments)
+		if e == jvm.Name || e == dotnetdyn.Eco { // Python, Node, Ruby, PHP, Go, Rust and Dart mix the key themselves so Resume compares environments
 			for i := range rs {
 				rs[i].Env = mixEnv(rs[i].Env, k)
 			}

@@ -150,12 +150,78 @@ func TestParseModFile(t *testing.T) {
 
 func TestForeignRoots(t *testing.T) {
 	got := foreignRoots([]string{"go.mod", "main.go", "package.json", "web/package.json", "web/src/a.ts", "py/pyproject.toml",
-		"svc/App.csproj", "mixed/package.json", "mixed/tools/gen.go", "node_modules/x/package.json"})
-	want := map[string]bool{"web": true, "py": true, "svc": true}
+		"svc/App.csproj", "vb/App.vbproj", "mixed/package.json", "mixed/tools/gen.go", "node_modules/x/package.json",
+		"rb/Gemfile", "php/composer.json", "ios/Package.swift", "mobile/pubspec.yaml", "cpp/CMakeLists.txt",
+		"cpp2/meson.build", "zig/build.zig", "ex/mix.exs", "scala/build.sbt", "mill/build.mill", "mill2/build.sc"})
+	want := map[string]bool{
+		"web": true, "py": true, "svc": true, "vb": true,
+		"rb": true, "php": true, "ios": true, "mobile": true, "cpp": true,
+		"cpp2": true, "zig": true, "ex": true, "scala": true, "mill": true, "mill2": true,
+	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("foreign roots %v, want %v", got, want)
 	}
-	if !underForeign("web/src", got) || underForeign("mixed/tools", got) || underForeign(".", got) {
+	if !underForeign("web/src", got) || !underForeign("ex/lib", got) || !underForeign("mobile/lib", got) || underForeign("mixed/tools", got) || underForeign(".", got) {
 		t.Fatal("underForeign")
+	}
+}
+
+func TestHelperRawBacktickBinaryLiteral(t *testing.T) {
+	tr := tree.NewMapTree(map[string]string{
+		"go.mod":                 "module example.com/m\n\ngo 1.22\n",
+		"cmd/rawtool/main.go":    "package main\nfunc main() {}\n",
+		"cmd/parenttool/main.go": "package main\nfunc main() {}\n",
+		"cmd/jointool/main.go":   "package main\nfunc main() {}\n",
+		"cmd/dottool/main.go":    "package main\nfunc main() {}\n",
+		"helper/run.go": "package helper\n\nimport \"path/filepath\"\n\n" +
+			"var (\n" +
+			"\ta = `./bin/rawtool`\n" +
+			"\tb = `../parenttool`\n" +
+			"\tc = filepath.Join(`..`, `out`, `jointool`)\n" +
+			"\td = filepath.Join(\".\", \"bin\", \"dottool\")\n" +
+			")\n",
+		"app/app_test.go": "package app_test\nimport (\n\t\"testing\"\n\t_ \"example.com/m/helper\"\n)\nfunc TestApp(t *testing.T) {}\n",
+	})
+	a, err := New(nil).Analyze(context.Background(), tr, scancache.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func(from, to string, kind model.EdgeKind) bool {
+		return slices.ContainsFunc(a.Edges, func(e model.Edge) bool { return e.From == from && e.To == to && e.Kind == kind })
+	}
+	for _, target := range []string{"<golib:cmd/rawtool>", "<golib:cmd/parenttool>", "<golib:cmd/jointool>", "<golib:cmd/dottool>"} {
+		if !has("<golib:helper>", target, model.EdgeImplicit) {
+			t.Errorf("missing helper binary edge <golib:helper> -> %s", target)
+		}
+	}
+}
+
+func TestIdenticalGoAndTestFileFixtureEdge(t *testing.T) {
+	// Identical content in a/a.go and a/a_test.go must not poison the scancache entry for a/a_test.go.
+	src := "package a\n\nimport \"os\"\n\nfunc readFixture() {\n\t_, _ = os.ReadFile(\"testdata/in.json\")\n\t_ = \"go run example.com/m/cmd/x\"\n}\n"
+	tr := tree.NewMapTree(map[string]string{
+		"go.mod":             "module example.com/m\n\ngo 1.22\n",
+		"a/a.go":             src,
+		"a/a_test.go":        src,
+		"a/testdata/in.json": "{}",
+		"cmd/x/main.go":      "package main\nfunc main() {}\n",
+	})
+	sc := scancache.New()
+	// Warm the cache with a/a.go first (same blob key as a/a_test.go).
+	if _, err := sc.Scan(tr, "a/a.go"); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(nil).Analyze(context.Background(), tr, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func(from, to string, kind model.EdgeKind) bool {
+		return slices.ContainsFunc(a.Edges, func(e model.Edge) bool { return e.From == from && e.To == to && e.Kind == kind })
+	}
+	if !has("<go:a>", "a/testdata/in.json", model.EdgeFixtureData) {
+		t.Fatalf("missing fixture edge <go:a> -> a/testdata/in.json after scanning identical a/a.go first; edges=%+v", a.Edges)
+	}
+	if !has("<go:a>", "<golib:cmd/x>", model.EdgeImplicit) {
+		t.Fatalf("missing import-literal edge <go:a> -> <golib:cmd/x> after scanning identical a/a.go first; edges=%+v", a.Edges)
 	}
 }

@@ -8,10 +8,12 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/qxbao/bgraph"
+	"github.com/qxbao/bgraph/internal/rules"
 )
 
 // runRecord implements `bgraph record` (docs/dynamic-layer.md §4, §8): run every test file (Python, Node) in its own process (tree)
@@ -20,20 +22,26 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bgraph record", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
+	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 	python := fs.String("python", "", "interpreter (overrides bgraph.toml [dynamic_layer] python; default python on PATH)")
 	nodeExe := fs.String("node", "", "node executable (overrides bgraph.toml [dynamic_layer] node; default node on PATH)")
 	rubyExe := fs.String("ruby", "", "ruby executable (overrides bgraph.toml [dynamic_layer] ruby; default ruby on PATH)")
 	phpExe := fs.String("php", "", "php executable, with Xdebug 3 (overrides bgraph.toml [dynamic_layer] php; default php on PATH)")
 	goExe := fs.String("go", "", "go command (overrides bgraph.toml [dynamic_layer] go; default go on PATH)")
-	ecoName := fs.String("eco", "", "record only this ecosystem: python, node, jvm, dotnet, ruby, php or go (default: [dynamic_layer] ecosystems, else every one with test units)")
-	buildArgs := fs.String("build-args", "", "jvm: extra Maven/Gradle arguments of the recording build; dotnet: extra dotnet build/test arguments (e.g. -c Release); go: extra go list / go test -c build flags (records made with them are used only when GOFLAGS carries the same flags); space-separated")
+	cargoExe := fs.String("cargo", "", "cargo command (overrides bgraph.toml [dynamic_layer] cargo; default cargo on PATH)")
+	dartExe := fs.String("dart", "", "dart executable (overrides bgraph.toml [dynamic_layer] dart; default dart on PATH)")
+	flutterExe := fs.String("flutter", "", "flutter executable (overrides bgraph.toml [dynamic_layer] flutter; default flutter on PATH)")
+	elixirExe := fs.String("elixir", "", "elixir executable (overrides bgraph.toml [dynamic_layer] elixir; default elixir on PATH)")
+	ecoName := fs.String("eco", "", "record only this ecosystem: python, node, jvm, dotnet, ruby, php, go, rust, dart or elixir (default: [dynamic_layer] ecosystems, else every one with test units)")
+	buildArgs := fs.String("build-args", "", "jvm: extra Maven/Gradle arguments of the recording build; dotnet: extra dotnet build/test arguments (e.g. -c Release); go: extra go list / go test -c build flags; rust: extra cargo test --no-run build flags (e.g. --features ...); space-separated")
 	keepLogs := fs.Bool("keep-logs", false, "jvm: keep the collector logs (debugging)")
 	trust := fs.Bool("trust-native-env", false, "as bgraph.toml [dynamic_layer] trust_native_env = true")
 	units := fs.String("units", "", "only the test units (files) matching this glob")
+	shard := fs.String("shard", "", "record only shard I/N (1-based) of sorted test units per ecosystem (e.g. 1/4)")
 	jobs := fs.Int("jobs", 0, "units run in parallel (default: half the CPUs for Python, a quarter for Node; jvm and dotnet: parallel test JVMs or test hosts, default min(4, CPUs/2))")
 	timeout := fs.Duration("timeout", 10*time.Minute, "per-unit timeout (a unit that times out gets an incomplete record)")
 	allowDirty := fs.Bool("allow-dirty", false, "record a working tree that differs from HEAD")
-	resume := fs.Bool("resume", false, "go: do not run again the test functions whose stored record is still current (same environment, passed, dependencies unchanged); an interrupted recording stores what finished, so --resume continues it")
+	resume := fs.Bool("resume", false, "python, node, ruby, php, go, rust, dart, elixir: do not run again the units or test functions whose stored record is still current (same environment, passed, dependencies unchanged); an interrupted recording stores what finished, so --resume continues it")
 	out := fs.String("out", "", "write the records to this JSONL file instead of the state directory (import elsewhere with `bgraph dynamic import`)")
 	quiet := fs.Bool("quiet", false, "no per-unit progress")
 	asJSON := fs.Bool("json", false, "print the summary in JSON")
@@ -47,17 +55,22 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "record: extra arguments: %v\n", fs.Args())
 		return 2
 	}
+	shardIdx, shardTotal, err := bgraph.ParseShard(*shard)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 2
+	}
 	// Ctrl+C cancels the recording: the records of the units that finished are stored (Index.Record) before exiting.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, Cargo: *cargoExe, Dart: *dartExe, Flutter: *flutterExe, Elixir: *elixirExe, TrustNativeEnv: *trust})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
 	defer ix.Close()
 	opt := bgraph.RecordOptions{Eco: *ecoName, Units: *units, Jobs: *jobs, Timeout: *timeout, AllowDirty: *allowDirty, Out: *out,
-		BuildArgs: strings.Fields(*buildArgs), KeepLogs: *keepLogs, Resume: *resume}
+		BuildArgs: strings.Fields(*buildArgs), KeepLogs: *keepLogs, Resume: *resume, ShardIndex: shardIdx, ShardTotal: shardTotal}
 	if !*quiet {
 		opt.Progress = func(done, total int, r bgraph.DynamicRecord, elapsed time.Duration, tail string) {
 			state := "complete"
@@ -84,7 +97,11 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	sum, err := ix.Record(ctx, opt)
 	if err != nil {
 		if sum.Recorded > 0 && ctx.Err() != nil {
-			fmt.Fprintf(stderr, "interrupted: %d records of the finished units stored in %s (continue with --resume)\n", sum.Recorded, sum.Store)
+			hint := ""
+			if slices.ContainsFunc(sum.Ecos, func(e string) bool { return e != "jvm" && e != "dotnet" }) || (*ecoName != "" && *ecoName != "jvm" && *ecoName != "dotnet") {
+				hint = " (continue with --resume)"
+			}
+			fmt.Fprintf(stderr, "interrupted: %d records of the finished units stored in %s%s\n", sum.Recorded, sum.Store, hint)
 		}
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
@@ -118,32 +135,48 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// runDynamic implements `bgraph dynamic import FILE` and `bgraph dynamic status`.
+// runDynamic implements `bgraph dynamic import FILE`, `bgraph dynamic merge FILE... -o OUT`, and `bgraph dynamic status`.
 func runDynamic(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: bgraph dynamic import [--root DIR] FILE | bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--json]")
+		fmt.Fprintln(stderr, "usage: bgraph dynamic import [--root DIR] [--state-dir DIR] FILE | bgraph dynamic merge -o OUT [--json] FILE [FILE ...] | bgraph dynamic status [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust|dart|elixir] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env] [--json]")
 		return 2
 	}
 	sub, rest := args[0], args[1:]
 	fs := flag.NewFlagSet("bgraph dynamic "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	root := fs.String("root", ".", "directory inside the repo")
-	var python, nodeExe, rubyExe, phpExe, goExe, ecoName *string
+	var root, stateDir, outFile *string
+	var python, nodeExe, rubyExe, phpExe, goExe, cargoExe, dartExe, flutterExe, elixirExe, ecoName *string
 	var asJSON, trust *bool
 	switch sub {
 	case "import":
+		root = fs.String("root", ".", "directory inside the repo")
+		stateDir = fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
+	case "merge":
+		outFile = fs.String("o", "", "output JSONL file path for merged dynamic records (required)")
+		fs.StringVar(outFile, "out", "", "alias for -o")
+		asJSON = fs.Bool("json", false, "in JSON")
 	case "status":
+		root = fs.String("root", ".", "directory inside the repo")
+		stateDir = fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 		python = fs.String("python", "", "interpreter (overrides bgraph.toml [dynamic_layer] python)")
 		nodeExe = fs.String("node", "", "node executable (overrides bgraph.toml [dynamic_layer] node)")
 		rubyExe = fs.String("ruby", "", "ruby executable (overrides bgraph.toml [dynamic_layer] ruby)")
 		phpExe = fs.String("php", "", "php executable (overrides bgraph.toml [dynamic_layer] php)")
 		goExe = fs.String("go", "", "go command (overrides bgraph.toml [dynamic_layer] go)")
-		ecoName = fs.String("eco", "", "only this ecosystem (python, node, jvm, dotnet, ruby, php or go); default: every one with records or test units; JSON: an object with --eco, else an array")
+		cargoExe = fs.String("cargo", "", "cargo command (overrides bgraph.toml [dynamic_layer] cargo)")
+		dartExe = fs.String("dart", "", "dart executable (overrides bgraph.toml [dynamic_layer] dart)")
+		flutterExe = fs.String("flutter", "", "flutter executable (overrides bgraph.toml [dynamic_layer] flutter)")
+		elixirExe = fs.String("elixir", "", "elixir executable (overrides bgraph.toml [dynamic_layer] elixir)")
+		ecoName = fs.String("eco", "", "only this ecosystem (python, node, jvm, dotnet, ruby, php, go, rust, dart or elixir); default: every one with records or test units; JSON: an object with --eco, else an array")
 		trust = fs.Bool("trust-native-env", false, "as bgraph.toml [dynamic_layer] trust_native_env = true")
 		asJSON = fs.Bool("json", false, "in JSON")
 	default:
-		fmt.Fprintf(stderr, "dynamic: unknown subcommand %q (import, status)\n", sub)
+		fmt.Fprintf(stderr, "dynamic: unknown subcommand %q (import, merge, status)\n", sub)
 		return 2
+	}
+	if sub == "merge" {
+		// Accept both `merge -o OUT FILE...` and `merge FILE... -o OUT`.
+		rest = reorderMergeArgs(rest)
 	}
 	if err := fs.Parse(rest); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -151,13 +184,37 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	if sub == "merge" {
+		if *outFile == "" || fs.NArg() == 0 {
+			fmt.Fprintln(stderr, "usage: bgraph dynamic merge -o OUT [--json] FILE [FILE ...]")
+			return 2
+		}
+		n, warn, err := bgraph.MergeRecordFiles(fs.Args(), *outFile)
+		for _, w := range warn {
+			fmt.Fprintln(stderr, "warning:", w)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(stdout, stderr, struct {
+				Files    int      `json:"files"`
+				Records  int      `json:"records"`
+				Out      string   `json:"out"`
+				Warnings []string `json:"warnings,omitempty"`
+			}{Files: fs.NArg(), Records: n, Out: *outFile, Warnings: warn})
+		}
+		fmt.Fprintf(stdout, "merged %d records from %d files into %s\n", n, fs.NArg(), *outFile)
+		return 0
+	}
 	if (sub == "import" && fs.NArg() != 1) || (sub == "status" && fs.NArg() != 0) {
 		fmt.Fprintf(stderr, "dynamic %s: wrong arguments: %v\n", sub, fs.Args())
 		return 2
 	}
-	opt := bgraph.Options{}
+	opt := bgraph.Options{StateDir: *stateDir}
 	if python != nil {
-		opt.Python, opt.Node, opt.Ruby, opt.PHP, opt.Go, opt.TrustNativeEnv = *python, *nodeExe, *rubyExe, *phpExe, *goExe, *trust
+		opt.Python, opt.Node, opt.Ruby, opt.PHP, opt.Go, opt.Cargo, opt.Dart, opt.Flutter, opt.Elixir, opt.TrustNativeEnv = *python, *nodeExe, *rubyExe, *phpExe, *goExe, *cargoExe, *dartExe, *flutterExe, *elixirExe, *trust
 	}
 	ctx := context.Background()
 	ix, err := bgraph.Open(ctx, *root, opt)
@@ -180,7 +237,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 	}
 	ecos := []string{*ecoName}
 	if *ecoName == "" {
-		ecos = []string{"python", "node", "ruby", "php", "go"}
+		ecos = rules.DynamicEcosystems
 	}
 	var sts []bgraph.DynamicStatus
 	for _, e := range ecos {
@@ -189,7 +246,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "error:", err)
 			return 1
 		}
-		if *ecoName == "" && st.Records == 0 && st.TestUnits == 0 {
+		if *ecoName == "" && st.Records == 0 && st.TestUnits == 0 && !st.Enabled {
 			continue
 		}
 		for _, w := range st.Warnings {
@@ -216,8 +273,12 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 }
 
 func printStatus(stdout io.Writer, st bgraph.DynamicStatus) {
-	fmt.Fprintf(stdout, "%s: %s\nrecords: %d (units %d of %d test units)\ncurrent environment: %d records\nusable at HEAD: %d\n",
-		st.Eco, st.Store, st.Records, st.Units, st.TestUnits, st.CurrentEnv, st.Usable)
+	enabled := "no"
+	if st.Enabled {
+		enabled = "yes"
+	}
+	fmt.Fprintf(stdout, "%s: %s\nenabled: %s\nrecords: %d (units %d of %d test units)\ncurrent environment: %d records\nusable at HEAD: %d\n",
+		st.Eco, st.Store, enabled, st.Records, st.Units, st.TestUnits, st.CurrentEnv, st.Usable)
 	if st.EnvError != "" {
 		fmt.Fprintf(stdout, "environment: %s (no record is usable)\n", st.EnvError)
 	}
@@ -233,4 +294,32 @@ func printStatus(stdout io.Writer, st bgraph.DynamicStatus) {
 			fmt.Fprintf(stdout, "  %4d  %s\n", st.Reasons[k], k)
 		}
 	}
+}
+
+// reorderMergeArgs moves recognized flags (-o, --out, --json, -h, --help) ahead of positional FILE arguments so both
+// `bgraph dynamic merge -o OUT FILE...` and `bgraph dynamic merge FILE... -o OUT` work cleanly.
+func reorderMergeArgs(args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i:]...)
+			break
+		}
+		switch {
+		case a == "-o" || a == "--out":
+			flags = append(flags, a)
+			if i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		case strings.HasPrefix(a, "-o=") || strings.HasPrefix(a, "--out="),
+			a == "--json" || a == "-json" || strings.HasPrefix(a, "--json=") || strings.HasPrefix(a, "-json="),
+			a == "-h" || a == "--help" || a == "-help":
+			flags = append(flags, a)
+		default:
+			pos = append(pos, a)
+		}
+	}
+	return append(flags, pos...)
 }

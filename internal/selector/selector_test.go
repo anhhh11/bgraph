@@ -2,11 +2,25 @@ package selector_test
 
 import (
 	"context"
+	"errors"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/qxbao/bgraph/internal/eco"
+	"github.com/qxbao/bgraph/internal/eco/cpp"
+	"github.com/qxbao/bgraph/internal/eco/dart"
+	"github.com/qxbao/bgraph/internal/eco/dotnet"
+	"github.com/qxbao/bgraph/internal/eco/golang"
+	"github.com/qxbao/bgraph/internal/eco/jvm"
+	"github.com/qxbao/bgraph/internal/eco/node"
+	"github.com/qxbao/bgraph/internal/eco/php"
 	"github.com/qxbao/bgraph/internal/eco/python"
+	"github.com/qxbao/bgraph/internal/eco/ruby"
+	"github.com/qxbao/bgraph/internal/eco/rust"
+	"github.com/qxbao/bgraph/internal/eco/swift"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/rules"
 	"github.com/qxbao/bgraph/internal/scancache"
 	"github.com/qxbao/bgraph/internal/selector"
 	"github.com/qxbao/bgraph/internal/tree"
@@ -96,5 +110,386 @@ func TestChangedSeedsAliases(t *testing.T) {
 	}
 	if !seeds["pkg/a.py"] || !seeds["alias/a.py"] {
 		t.Errorf("changed seeds %v (tests %+v)", res.ChangedSeeds, res.Selection.Tests)
+	}
+}
+
+type stubEco struct {
+	name string
+	a    *eco.Analysis
+}
+
+func (e stubEco) Name() string    { return e.name }
+func (e stubEco) Version() string { return "1" }
+func (e stubEco) Analyze(context.Context, tree.Tree, eco.Scanner) (*eco.Analysis, error) {
+	return e.a, nil
+}
+func (e stubEco) ClassifyChange(string, tree.Tree, tree.Tree, *eco.Analysis) ([]model.Widening, bool) {
+	return nil, false
+}
+
+func TestOrphanConfigUnresolvedFallback(t *testing.T) {
+	base := tree.NewMapTree(map[string]string{
+		"app/broken.cfg":   "bad",
+		"app/dead.src":     "dyn",
+		"app/consumer.src": "uses a",
+		"app/src/a.txt":    "1",
+		"app/a.test":       "test a",
+		"app/b.test":       "test b",
+		"other/o.test":     "test o",
+	})
+	head := tree.NewMapTree(map[string]string{
+		"app/broken.cfg":   "bad",
+		"app/dead.src":     "dyn",
+		"app/consumer.src": "uses a",
+		"app/src/a.txt":    "2",
+		"app/a.test":       "test a",
+		"app/b.test":       "test b",
+		"other/o.test":     "test o",
+	})
+	// consumer.src depends on a.txt so a.txt is referenced and does not trigger unreferenced_file widening.
+	refEdge := model.Edge{From: "app/consumer.src", To: "app/src/a.txt", Kind: model.EdgeImport, Spec: "a"}
+	runStub := func(a *eco.Analysis) selector.Result {
+		res := selector.Run(context.Background(), selector.Input{
+			Base: "b", Head: "h", BaseTree: base, HeadTree: head,
+			Changed: []selector.Changed{{Path: "app/src/a.txt", Status: 'M', OldMode: "100644", NewMode: "100644"}},
+			Ecos:    []eco.Ecosystem{stubEco{name: "stub", a: a}},
+			Scanner: scancache.New(),
+		})
+		for _, w := range res.Selection.Widening {
+			if w.Reason == model.ReasonUnreferenced {
+				t.Fatalf("unexpected unreferenced_file widening: %+v", w)
+			}
+		}
+		return res
+	}
+	baseUnits := []model.TestUnit{
+		{Eco: "stub", ID: "app/a.test", Project: "app", Files: []string{"app/a.test"}},
+		{Eco: "stub", ID: "app/b.test", Project: "app", Files: []string{"app/b.test"}},
+		{Eco: "stub", ID: "other/o.test", Project: "other", Files: []string{"other/o.test"}},
+	}
+	baseProjects := []eco.Project{{Eco: "stub", Dir: "app"}, {Eco: "stub", Dir: "other"}}
+
+	t.Run("orphan RoleConfig widens scope", func(t *testing.T) {
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    baseUnits,
+			Edges:    []model.Edge{refEdge},
+			Roles: map[string]model.Role{
+				"app/broken.cfg":   model.RoleConfig,
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Unresolved: []model.Unresolved{{
+				File: "app/broken.cfg", Spec: "broken.cfg", Class: model.UnresolvedUnknown,
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable",
+			}},
+		})
+		if res.Selection.Scope != model.TierModule {
+			t.Fatalf("scope = %s, want module", res.Selection.Scope)
+		}
+		if len(res.Selection.Tests) != 2 || res.Selection.Tests[0].Unit != "app/a.test" || res.Selection.Tests[1].Unit != "app/b.test" {
+			t.Fatalf("tests = %+v, want [app/a.test, app/b.test]", res.Selection.Tests)
+		}
+		for _, st := range res.Selection.Tests {
+			if !st.Widened {
+				t.Errorf("%s: expected Widened=true", st.Unit)
+			}
+		}
+	})
+
+	t.Run("orphan RoleManifest widens scope", func(t *testing.T) {
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    baseUnits,
+			Edges:    []model.Edge{refEdge},
+			Roles: map[string]model.Role{
+				"app/broken.cfg":   model.RoleManifest,
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Unresolved: []model.Unresolved{{
+				File: "app/broken.cfg", Spec: "manifest", Class: model.UnresolvedUnknown,
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "manifest unreadable",
+			}},
+		})
+		if res.Selection.Scope != model.TierModule || len(res.Selection.Tests) != 2 {
+			t.Fatalf("scope = %s, tests = %+v; want module with 2 app tests", res.Selection.Scope, res.Selection.Tests)
+		}
+	})
+
+	t.Run("orphan untagged virtual or config node widens scope", func(t *testing.T) {
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    baseUnits,
+			Edges:    []model.Edge{refEdge},
+			Roles: map[string]model.Role{
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Unresolved: []model.Unresolved{{
+				File: "<untagged:app>", Spec: "manifest", Class: model.UnresolvedUnknown,
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "untagged module error",
+			}},
+		})
+		if res.Selection.Scope != model.TierModule {
+			t.Fatalf("scope = %s, want module", res.Selection.Scope)
+		}
+		if len(res.Selection.Tests) != 2 || res.Selection.Tests[0].Unit != "app/a.test" || res.Selection.Tests[1].Unit != "app/b.test" {
+			t.Fatalf("tests = %+v, want [app/a.test, app/b.test]", res.Selection.Tests)
+		}
+		for _, st := range res.Selection.Tests {
+			if !st.Widened {
+				t.Errorf("%s: expected Widened=true", st.Unit)
+			}
+		}
+	})
+
+	t.Run("unreferenced RoleSource does not widen module", func(t *testing.T) {
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    baseUnits,
+			Edges:    []model.Edge{refEdge},
+			Roles: map[string]model.Role{
+				"app/dead.src":     model.RoleSource,
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Unresolved: []model.Unresolved{{
+				File: "app/dead.src", Spec: "dyn", Class: model.UnresolvedDynamic,
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "dynamic import",
+			}},
+		})
+		if res.Selection.Scope != model.TierNone || len(res.Selection.Tests) != 0 {
+			t.Fatalf("scope = %s, tests = %+v; want none with 0 tests", res.Selection.Scope, res.Selection.Tests)
+		}
+	})
+
+	t.Run("attached RoleConfig uses graph walk without module widening", func(t *testing.T) {
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    baseUnits,
+			Roles: map[string]model.Role{
+				"app/broken.cfg":   model.RoleConfig,
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Edges: []model.Edge{
+				refEdge,
+				{From: "app/a.test", To: "app/broken.cfg", Kind: model.EdgeImplicit, Spec: "broken config"},
+			},
+			Unresolved: []model.Unresolved{{
+				File: "app/broken.cfg", Spec: "broken.cfg", Class: model.UnresolvedUnknown,
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable",
+			}},
+		})
+		if res.Selection.Scope != model.TierGraph {
+			t.Fatalf("scope = %s, want graph", res.Selection.Scope)
+		}
+		if len(res.Selection.Tests) != 1 || res.Selection.Tests[0].Unit != "app/a.test" {
+			t.Fatalf("tests = %+v, want only [app/a.test]", res.Selection.Tests)
+		}
+	})
+}
+
+func TestNeedsAnalysis(t *testing.T) {
+	bt := tree.NewMapTree(map[string]string{"a.go": "package a\n"})
+	ch1 := []selector.Changed{{Path: "a.go", Status: 'M'}}
+	ch2 := []selector.Changed{{Path: "a.go", Status: 'M'}, {Path: "b.go", Status: 'M'}}
+	chDup := []selector.Changed{{Path: "a.go", Status: 'M'}, {Path: "./a.go", Status: 'M'}}
+
+	if selector.NeedsAnalysis(selector.Input{BaseTree: bt}) {
+		t.Error("empty changed must not need analysis")
+	}
+	if selector.NeedsAnalysis(selector.Input{BaseTree: bt, Changed: ch1, RulesErr: errors.New("bad toml")}) {
+		t.Error("RulesErr must not need analysis")
+	}
+	if selector.NeedsAnalysis(selector.Input{Changed: ch1}) {
+		t.Error("nil BaseTree must not need analysis")
+	}
+	if selector.NeedsAnalysis(selector.Input{BaseTree: bt, Changed: ch2, MaxChanged: 1}) {
+		t.Error("oversized diff (Input.MaxChanged) must not need analysis")
+	}
+	rf, err := rules.Parse("bgraph.toml", []byte("[options]\nmax_changed = 1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selector.NeedsAnalysis(selector.Input{BaseTree: bt, Changed: ch2, Rules: rf}) {
+		t.Error("oversized diff (Rules.Options.MaxChanged) must not need analysis")
+	}
+	if !selector.NeedsAnalysis(selector.Input{BaseTree: bt, Changed: chDup, Rules: rf}) {
+		t.Error("deduped single changed path within max_changed should need analysis")
+	}
+	if !selector.NeedsAnalysis(selector.Input{BaseTree: bt, Changed: ch1}) {
+		t.Error("normal change should need analysis")
+	}
+}
+
+func TestParallelAnalyzeDeterminism(t *testing.T) {
+	base := map[string]string{
+		"web/package.json":        `{"name":"web","devDependencies":{"vitest":"1.0.0"}}`,
+		"web/src/util.ts":         `export const x = 1`,
+		"web/src/util.test.ts":    `import { x } from "./util"; export const t = x`,
+		"py/pyproject.toml":       "[project]\nname = \"py\"\nversion = \"1\"\n",
+		"py/pkg/__init__.py":      "",
+		"py/pkg/loader.py":        "import importlib\ndef load(n): return importlib.import_module(n)\n",
+		"py/pkg/a.py":             "X = 1\n",
+		"py/tests/test_a.py":      "import pkg.a\n",
+		"py/tests/test_loader.py": "from pkg.loader import load\n",
+		"srv/go.mod":              "module example.com/srv\ngo 1.25\n",
+		"srv/lib/lib.go":          "package lib\nfunc V() int { return 1 }\n",
+		"srv/lib/lib_test.go":     "package lib\nimport \"testing\"\nfunc TestV(t *testing.T) { _ = V() }\n",
+	}
+	head := map[string]string{}
+	for k, v := range base {
+		head[k] = v
+	}
+	head["web/src/util.ts"] = `export const x = 2`
+	head["py/pkg/a.py"] = "X = 2\n"
+	head["srv/lib/lib.go"] = "package lib\nfunc V() int { return 2 }\n"
+
+	changed := []selector.Changed{
+		{Path: "web/src/util.ts", Status: 'M', OldMode: "100644", NewMode: "100644"},
+		{Path: "py/pkg/a.py", Status: 'M', OldMode: "100644", NewMode: "100644"},
+		{Path: "srv/lib/lib.go", Status: 'M', OldMode: "100644", NewMode: "100644"},
+	}
+	allEcos := func() []eco.Ecosystem {
+		return []eco.Ecosystem{
+			node.New(nil), rust.New(nil), python.New(nil), dotnet.New(nil),
+			jvm.New(nil), golang.New(nil), php.New(nil), ruby.New(nil),
+			swift.New(), cpp.New(), dart.New(nil),
+		}
+	}
+	bt := tree.NewMapTree(base)
+	ht := tree.NewMapTree(head)
+	first := selector.Run(context.Background(), selector.Input{
+		Base: "b", Head: "h", BaseTree: bt, HeadTree: ht,
+		Changed: changed, Ecos: allEcos(), Scanner: scancache.New(),
+	})
+	if len(first.Selection.Tests) != 4 {
+		t.Fatalf("got %d tests (%+v), want 4", len(first.Selection.Tests), first.Selection.Tests)
+	}
+	for i := range 10 {
+		got := selector.Run(context.Background(), selector.Input{
+			Base: "b", Head: "h", BaseTree: bt, HeadTree: ht,
+			Changed: changed, Ecos: allEcos(), Scanner: scancache.New(),
+		})
+		if !reflect.DeepEqual(got.Selection, first.Selection) {
+			t.Fatalf("run %d selection differed:\ngot:  %+v\nwant: %+v", i, got.Selection, first.Selection)
+		}
+	}
+}
+
+type errEco struct {
+	name string
+	err  error
+	wait bool
+}
+
+func (e errEco) Name() string    { return e.name }
+func (e errEco) Version() string { return "1" }
+func (e errEco) Analyze(ctx context.Context, _ tree.Tree, _ eco.Scanner) (*eco.Analysis, error) {
+	if e.wait {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return &eco.Analysis{Roles: map[string]model.Role{}}, e.err
+}
+func (e errEco) ClassifyChange(string, tree.Tree, tree.Tree, *eco.Analysis) ([]model.Widening, bool) {
+	return nil, false
+}
+
+func TestParallelAnalyzeErrorPrecedence(t *testing.T) {
+	tr := tree.NewMapTree(map[string]string{"a.txt": "1"})
+	res := selector.Run(context.Background(), selector.Input{
+		Base: "b", Head: "h", BaseTree: tr, HeadTree: tr,
+		Changed: []selector.Changed{{Path: "a.txt", Status: 'M', OldMode: "100644", NewMode: "100644"}},
+		Ecos: []eco.Ecosystem{
+			errEco{name: "slow", wait: true},
+			errEco{name: "boom", err: errors.New("broken analyzer")},
+		},
+		Scanner: scancache.New(),
+	})
+	if res.Selection.Scope != model.TierFull || len(res.Selection.Widening) == 0 {
+		t.Fatalf("expected TierFull error widening, got %+v", res.Selection)
+	}
+	if !strings.Contains(res.Selection.Widening[0].Detail, "broken analyzer") {
+		t.Fatalf("expected non-cancel root error, got %q", res.Selection.Widening[0].Detail)
+	}
+}
+
+type baseHeadStubEco struct {
+	name        string
+	baseA, head *eco.Analysis
+	baseTree    tree.Tree
+}
+
+func (e baseHeadStubEco) Name() string    { return e.name }
+func (e baseHeadStubEco) Version() string { return "1" }
+func (e baseHeadStubEco) Analyze(_ context.Context, t tree.Tree, _ eco.Scanner) (*eco.Analysis, error) {
+	if t == e.baseTree {
+		return e.baseA, nil
+	}
+	return e.head, nil
+}
+func (e baseHeadStubEco) ClassifyChange(string, tree.Tree, tree.Tree, *eco.Analysis) ([]model.Widening, bool) {
+	return nil, false
+}
+
+func TestUnclaimedDeletedManifestConfigLockWidensFailClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+		role model.Role
+	}{
+		{"manifest", "app/Manifest.toml", model.RoleManifest},
+		{"config", "app/runner.cfg", model.RoleConfig},
+		{"lock", "app/deps.lock", model.RoleLock},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bt := tree.NewMapTree(map[string]string{
+				tc.path:      "v=1\n",
+				"app/a.test": "test\n",
+			})
+			ht := tree.NewMapTree(map[string]string{
+				"app/a.test": "test\n",
+			})
+			unit := model.TestUnit{Eco: "stub", ID: "app/a.test", Project: "app", Files: []string{"app/a.test"}}
+			proj := eco.Project{Eco: "stub", Dir: "app"}
+			baseA := &eco.Analysis{
+				Projects: []eco.Project{proj},
+				Tests:    []model.TestUnit{unit},
+				Roles:    map[string]model.Role{tc.path: tc.role, "app/a.test": model.RoleTest},
+			}
+			headA := &eco.Analysis{
+				Projects: []eco.Project{proj},
+				Tests:    []model.TestUnit{unit},
+				Roles:    map[string]model.Role{"app/a.test": model.RoleTest},
+			}
+			res := selector.Run(context.Background(), selector.Input{
+				Base: "b", Head: "h", BaseTree: bt, HeadTree: ht,
+				Changed: []selector.Changed{{Path: tc.path, Status: 'D', OldMode: "100644"}},
+				Ecos:    []eco.Ecosystem{baseHeadStubEco{name: "stub", baseA: baseA, head: headA, baseTree: bt}},
+				Scanner: scancache.New(),
+			})
+			if res.Selection.Scope != model.TierModule || len(res.Selection.Tests) != 1 || res.Selection.Tests[0].Unit != "app/a.test" {
+				t.Fatalf("unclaimed %s must widen fail-closed, got scope=%s tests=%+v widening=%+v",
+					tc.name, res.Selection.Scope, res.Selection.Tests, res.Selection.Widening)
+			}
+		})
 	}
 }

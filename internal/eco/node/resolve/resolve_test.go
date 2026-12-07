@@ -727,3 +727,26 @@ func TestImportsStopsAtNodeModules(t *testing.T) {
 		{name: "outside", from: "a.ts", spec: "#a", class: ClassInternal, files: ss("a.ts")},
 	})
 }
+
+func TestTsconfigMissingExtendsAndBrokenParent(t *testing.T) {
+	files := map[string]string{
+		"package.json":        `{"name":"r","dependencies":{"react":"1"}}`,
+		"pkg1/tsconfig.json":  `{"extends":"./missing.json"}`,
+		"pkg1/a.ts":           "",
+		"configs/broken.json": `{"compilerOptions": {`,
+		"pkg2/tsconfig.json":  `{"extends":"../configs/broken.json"}`,
+		"pkg2/a.ts":           "",
+	}
+	r := run(t, files, Options{}, []tc{
+		{name: "missing extends blocks declared bare dep", from: "pkg1/a.ts", spec: "react", class: ClassUnknown, detail: "config error"},
+		{name: "missing extends blocks alias spec with config error", from: "pkg1/a.ts", spec: "@alias/x", class: ClassUnknown, detail: "config error"},
+		{name: "broken parent tsconfig blocks declared bare dep", from: "pkg2/a.ts", spec: "react", class: ClassUnknown, detail: "config error"},
+	})
+	var paths []string
+	for _, e := range r.ConfigErrors() {
+		paths = append(paths, e.Path)
+	}
+	if !slices.Equal(paths, ss("configs/broken.json", "pkg1/tsconfig.json", "pkg2/tsconfig.json")) {
+		t.Fatalf("ConfigErrors = %v", paths)
+	}
+}

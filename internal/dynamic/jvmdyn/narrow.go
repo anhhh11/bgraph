@@ -153,6 +153,8 @@ type Params struct {
 	Records        []dynamic.Record
 	Base, Head     tree.Tree
 	UnitEco        map[string]string
+	// ArtifactRoots overrides DefaultArtifactRoots when verifying portable external artifact keys.
+	ArtifactRoots *ArtifactRoots
 }
 
 // unitDir returns the module directory of a selected JVM unit ("." for the root).
@@ -195,6 +197,10 @@ func Narrow(sel model.Selection, p Params) model.Selection {
 	out := sel
 	out.Tests = slices.Clone(sel.Tests)
 	out.Narrowed = slices.Clone(sel.Narrowed)
+	roots := DefaultArtifactRoots(nil)
+	if p.ArtifactRoots != nil {
+		roots = *p.ArtifactRoots
+	}
 	removedTotal := 0
 	for i, t := range out.Tests {
 		if p.UnitEco[t.Unit] != Eco || t.Whole || (t.Runner != jvm.RunnerMaven && t.Runner != jvm.RunnerGradle) {
@@ -215,6 +221,10 @@ func Narrow(sel model.Selection, p Params) model.Selection {
 			continue
 		}
 		dir := unitDir(t)
+		if hasNonNarrowableSources(p.Base, dir) || hasNonNarrowableSources(p.Head, dir) {
+			keep("module contains Scala or Groovy sources")
+			continue
+		}
 		if why := sameTestRoots(cl, p.Base, dir); why != "" {
 			keep("class list not usable: " + why)
 			continue
@@ -254,7 +264,7 @@ func Narrow(sel model.Selection, p Params) model.Selection {
 				run[c] = true
 				continue
 			}
-			if dynamic.Usable(r, nil, bp) != "" || len(r.Artifacts) == 0 || ArtifactsUnchanged(r.Artifacts) != "" {
+			if dynamic.Usable(r, nil, bp) != "" || len(r.Artifacts) == 0 || ArtifactsUnchangedWithRoots(r.Artifacts, roots) != "" {
 				run[c] = true // not usable: incomplete, failed, stale, or an external artifact missing or changed
 				continue
 			}
@@ -322,4 +332,24 @@ func sameTestRoots(cl dynamic.Record, base tree.Tree, dir string) string {
 		}
 	}
 	return ""
+}
+
+// hasNonNarrowableSources reports whether module dir contains any .scala or .groovy source under src/:
+// ScalaTest / Spock suites and compiled Scala/Groovy classes are not mapped by the Java/Kotlin class layer,
+// so any selected module with Scala or Groovy sources stays whole rather than risking a partial class filter.
+func hasNonNarrowableSources(t tree.Tree, dir string) bool {
+	if t == nil {
+		return false
+	}
+	prefix := dirPrefix(dir) + "src/"
+	for _, f := range t.Files() {
+		if !strings.HasPrefix(f, prefix) {
+			continue
+		}
+		ext := path.Ext(f)
+		if ext == ".scala" || ext == ".groovy" {
+			return true
+		}
+	}
+	return false
 }

@@ -20,6 +20,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/qxbao/bgraph/internal/tree"
 )
 
 // Record is what one isolated run of one test unit saw (docs/dynamic-layer.md §3).
@@ -65,6 +67,13 @@ type Record struct {
 	// Dirs: Go function records list the repository package directories of the test binary's build closure; the record is
 	// usable only while each holds, at the base, no .go file that is not among Deps (a file added to a compiled package).
 	Dirs []string `json:"dirs,omitempty"`
+	// EnvKeys: optional sorted environment variable keys accessed during recording (uRTS parameter-level config slicing).
+	EnvKeys []string `json:"env_keys,omitempty"`
+	// ConfigKeys: optional sorted declarative config parameter keys accessed during recording ("key" or "path:key", uRTS).
+	ConfigKeys []string `json:"config_keys,omitempty"`
+	// WildcardEnv: true when the test enumerated or bulk-read the environment/config (e.g. os.Environ(), conf.getAll()):
+	// uRTS parameter-level slicing fails closed and keeps this unit.
+	WildcardEnv bool `json:"wildcard_env,omitempty"`
 }
 
 // valid reports whether r is well formed enough to be stored and considered at all.
@@ -112,6 +121,16 @@ func (r Record) valid() error {
 	}
 	if strings.ContainsAny(r.Runner, " \t\r\n") {
 		return fmt.Errorf("runner %q is malformed", r.Runner)
+	}
+	for _, k := range r.EnvKeys {
+		if strings.TrimSpace(k) == "" {
+			return errors.New("env_keys contains an empty key")
+		}
+	}
+	for _, k := range r.ConfigKeys {
+		if strings.TrimSpace(k) == "" {
+			return errors.New("config_keys contains an empty key")
+		}
 	}
 	return nil
 }
@@ -327,4 +346,40 @@ func Fingerprint(collector string, interp []string, files map[string]string) str
 		fmt.Fprintf(h, "file %q %s\n", p, files[p])
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Current returns the latest records of ecosystem eco for environment env and collector that are still current in tree t:
+// passed, non-empty Deps, and every dependency present in t with the same content key.
+// Running such a unit again would produce the same record, so a resumed recording (--resume) skips it. Completeness is not
+// required: an incomplete record never narrows, and recording it again with identical inputs gives the same verdict.
+func Current(recs []Record, eco, env, collector string, t tree.Tree) map[string]Record {
+	if t == nil || eco == "" || env == "" || collector == "" {
+		return nil
+	}
+	byUnit := map[string]Record{}
+	for _, r := range recs {
+		if r.Eco != eco || r.Env != env {
+			continue
+		}
+		if cur, ok := byUnit[r.Unit]; !ok || newer(r, cur) {
+			byUnit[r.Unit] = r
+		}
+	}
+	out := map[string]Record{}
+	for unit, r := range byUnit {
+		if r.Collector != collector || !r.Pass || len(r.Deps) == 0 {
+			continue
+		}
+		stale := false
+		for f, k := range r.Deps {
+			if !t.Has(f) || t.Key(f) != k {
+				stale = true
+				break
+			}
+		}
+		if !stale {
+			out[unit] = r
+		}
+	}
+	return out
 }

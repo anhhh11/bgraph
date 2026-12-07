@@ -5,6 +5,7 @@ import (
 
 	"github.com/qxbao/bgraph/internal/explain"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/rules"
 	"github.com/qxbao/bgraph/internal/runner"
 )
 
@@ -17,15 +18,48 @@ type (
 	Command = runner.Command
 	// CommandOptions configures Commands: ListDir (where list files are written; "" passes arguments directly),
 	// MaxArgChars (default 8000), FullThreshold (0 = off; a selected/total unit ratio above it makes the plan full),
-	// and the native runner options BuildDir and BuildConfig.
+	// NoRunnerArgs (true omits [runner_args] and [runner_env]), ShardIndex/ShardTotal, StripCoverage,
+	// RustRunner ("auto"|"cargo"|"nextest"), PythonLauncher ("python"|"uv"|"poetry"), and the native runner
+	// options BuildDir and BuildConfig.
 	CommandOptions = runner.Options
+	// ShardInfo describes a single CI shard in Plan.Shard.
+	ShardInfo = runner.ShardInfo
+	// MatrixPlan is the dynamic CI shard matrix produced by Matrix (bgraph command --matrix-json).
+	MatrixPlan = runner.MatrixPlan
+	// MatrixShard is one active shard entry in MatrixPlan.Include.
+	MatrixShard = runner.MatrixShard
+	// MatrixOptions configures Matrix.
+	MatrixOptions = runner.MatrixOptions
 )
 
 // Commands builds the run plan of sel. A plan whose Scope is TierFull has no commands: the caller runs its full suite.
-func Commands(sel Selection, opt CommandOptions) (Plan, error) { return runner.Commands(sel, opt) }
+func Commands(sel Selection, opt CommandOptions) (Plan, error) {
+	plan, err := runner.Commands(sel, opt)
+	if err != nil {
+		return Plan{}, err
+	}
+	for i := range plan.Commands {
+		plan.Commands[i].Shell = ShellLine(plan.Commands[i])
+	}
+	return plan, nil
+}
+
+// Matrix builds a dynamic LPT shard matrix for sel, collapsing empty shards.
+func Matrix(sel Selection, opt MatrixOptions) (MatrixPlan, error) {
+	return runner.BuildMatrix(sel, opt)
+}
 
 // Explain explains target (a test unit or a file path) against sel, one line per element, as `bgraph explain` prints it.
 func Explain(sel Selection, target string) []string { return explain.Lines(sel, target) }
+
+// Test ordering modes (Change.Order, CommandOptions.Order, ImpactOptions.Order, bgraph.toml [options] order).
+const (
+	OrderAlpha    = rules.OrderAlpha
+	OrderFailFast = rules.OrderFailFast
+)
+
+// NormalizeOrder validates and canonicalizes a test ordering mode ("", "alpha", "fail-fast", or "fail_fast").
+func NormalizeOrder(s string) (string, bool) { return rules.NormalizeOrder(s) }
 
 // Scope tiers, narrowest first (Selection.Scope, Widening.Tier).
 const (
@@ -71,9 +105,24 @@ func ShellLine(c Command) string {
 		q[i] = shellQuote(a)
 	}
 	line := strings.Join(q, " ")
-	for i := len(c.Env) - 1; i >= 0; i-- {
-		k, v, _ := strings.Cut(c.Env[i], "=")
-		line = k + "=" + shellQuote(v) + " " + line
+	var envPrefix []string
+	var nonIdentEnv []string
+	for _, entry := range c.Env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if isShellVarName(k) {
+			envPrefix = append(envPrefix, k+"="+shellQuote(v))
+		} else {
+			nonIdentEnv = append(nonIdentEnv, shellQuote(entry))
+		}
+	}
+	if len(nonIdentEnv) > 0 {
+		line = "env " + strings.Join(nonIdentEnv, " ") + " " + line
+	}
+	if len(envPrefix) > 0 {
+		line = strings.Join(envPrefix, " ") + " " + line
 	}
 	if c.Project != "." && c.Project != "" {
 		line = "(cd " + shellQuote(c.Project) + " && " + line + ")"
@@ -88,4 +137,17 @@ func shellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func isShellVarName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i > 0 && c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
 }

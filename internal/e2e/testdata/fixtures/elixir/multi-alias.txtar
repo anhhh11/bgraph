@@ -1,0 +1,42 @@
+Multi-alias expansion `alias Demo.Core.{Math, Billing.Tax}` and `as:` short alias resolution.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: []]
+end
+-- base/lib/core/math.ex --
+defmodule Demo.Core.Math do
+  def sum(a, b), do: a + b
+end
+-- base/lib/core/billing/tax.ex --
+defmodule Demo.Core.Billing.Tax do
+  def rate, do: 10
+end
+-- base/lib/unrelated.ex --
+defmodule Demo.Unrelated do
+  def v, do: 1
+end
+-- base/test/billing_test.exs --
+defmodule Demo.BillingTest do
+  use ExUnit.Case
+  alias Demo.Core.{Math, Billing.Tax}
+  test "tax" do
+    assert Math.sum(Tax.rate(), 1) == 11
+  end
+end
+-- base/test/unrelated_test.exs --
+defmodule Demo.UnrelatedTest do
+  use ExUnit.Case
+  alias Demo.Unrelated, as: U
+  test "v" do
+    assert U.v() == 1
+  end
+end
+-- head/lib/core/billing/tax.ex --
+defmodule Demo.Core.Billing.Tax do
+  def rate, do: 15
+end
+-- want --
+scope graph
+select test/billing_test.exs
+noselect test/unrelated_test.exs

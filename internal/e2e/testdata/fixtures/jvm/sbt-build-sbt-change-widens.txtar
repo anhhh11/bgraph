@@ -1,0 +1,34 @@
+Changing root build.sbt widens across all sbt units (with Eco = jvm) without selecting unrelated Node packages.
+-- base/project/build.properties --
+sbt.version=1.10.2
+-- base/build.sbt --
+ThisBuild / scalaVersion := "3.3.3"
+
+lazy val root = (project in file(".")).aggregate(core, api)
+lazy val core = (project in file("core"))
+lazy val api = (project in file("api"))
+-- base/core/src/main/scala/Core.scala --
+object Core
+-- base/api/src/main/scala/Api.scala --
+object Api
+-- base/web/package.json --
+{"name":"web","devDependencies":{"vitest":"^2.0.0"}}
+-- base/web/src/a.ts --
+export const a = 1
+-- base/web/src/a.test.ts --
+import { a } from './a'
+console.log(a)
+-- head/build.sbt --
+ThisBuild / scalaVersion := "3.4.2"
+
+lazy val root = (project in file(".")).aggregate(core, api)
+lazy val core = (project in file("core"))
+lazy val api = (project in file("api"))
+-- want --
+scope module
+notfull
+widen manifest_changed
+select sbt::root
+select sbt::core
+select sbt::api
+noselect web/src/a.test.ts

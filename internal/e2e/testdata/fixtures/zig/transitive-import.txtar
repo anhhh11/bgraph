@@ -1,0 +1,24 @@
+Transitive relative @import chain reaches only the importing Zig test root.
+-- base/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addTest(.{ .root_source_file = b.path("src/a_test.zig") });
+    _ = b.addTest(.{ .root_source_file = b.path("src/b_test.zig") });
+}
+-- base/src/leaf.zig --
+pub const val: i32 = 1;
+-- base/src/mid.zig --
+const leaf = @import("./leaf.zig");
+pub fn get() i32 { return leaf.val; }
+-- base/src/a_test.zig --
+const mid = @import("./mid.zig");
+test "a" { _ = mid.get(); }
+-- base/src/b_test.zig --
+test "b" {}
+-- head/src/leaf.zig --
+pub const val: i32 = 2;
+-- want --
+scope graph
+select zig:.::test:src/a_test.zig
+noselect zig:.::test:src/b_test.zig
+notfull

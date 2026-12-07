@@ -3,6 +3,7 @@ package runner
 import (
 	"path"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -39,9 +40,9 @@ func pathWithDot(rel string) string {
 	return rel
 }
 
-type jvmKey struct{ root, wrapper, kind string }
+type jvmKey struct{ root, wrapper, kind, setup string }
 
-// jvmCommands turns selected Maven modules and Gradle projects into build-tool commands, grouped by the build they belong to.
+// jvmCommands turns selected Maven, Gradle, sbt and Mill units into build-tool commands, grouped by the build they belong to.
 func jvmCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) {
 	groups := map[jvmKey][]model.SelectedTest{}
 	var keys []jvmKey
@@ -51,28 +52,38 @@ func jvmCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) 
 		if buildFile != "" {
 			root = cleanProject(path.Dir(buildFile))
 		}
-		k := jvmKey{root, wrapper, t.Runner}
+		k := jvmKey{root, wrapper, t.Runner, setupKey(t)}
 		if _, ok := groups[k]; !ok {
 			keys = append(keys, k)
 		}
 		groups[k] = append(groups[k], t)
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		a, b := keys[i], keys[j]
-		if a.root != b.root {
-			return a.root < b.root
-		}
-		return a.kind < b.kind
-	})
+	if !opt.failFast() {
+		sort.Slice(keys, func(i, j int) bool {
+			a, b := keys[i], keys[j]
+			if a.root != b.root {
+				return a.root < b.root
+			}
+			if a.kind != b.kind {
+				return a.kind < b.kind
+			}
+			return a.setup < b.setup
+		})
+	}
 	var cmds []Command
 	var notes []string
 	seen := map[string]bool{}
 	for _, k := range keys {
 		var c []Command
 		var ns []string
-		if k.kind == jvm.RunnerMaven {
+		switch k.kind {
+		case jvm.RunnerMaven:
 			c, ns = mavenCommands(k, groups[k], opt)
-		} else {
+		case jvm.RunnerSbt:
+			c, ns = sbtCommands(k, groups[k], opt)
+		case jvm.RunnerMill:
+			c, ns = millCommands(k, groups[k], opt)
+		default:
 			c, ns = gradleCommands(k, groups[k], opt)
 		}
 		cmds = append(cmds, c...)
@@ -90,7 +101,10 @@ func jvmCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) 
 // directories relative to the root. A list too long for the command line (or a directory Maven cannot take in -pl) is replaced by
 // the whole reactor.
 func mavenCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Command, []string) {
+	rArgs, rEnv := tests[0].RunnerArgs, tests[0].RunnerEnv
+	env := mergeEnv(rEnv)
 	tool := launcher(k.root, k.wrapper, "mvn", ".cmd")
+	base := append([]string{tool}, rArgs...)
 	var mods []string
 	whole := false
 	for _, t := range tests {
@@ -103,15 +117,15 @@ func mavenCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Command
 		}
 		mods = append(mods, rel)
 	}
-	mods = dedupe(mods)
+	mods = dedupeOrder(mods, opt.failFast())
 	list := strings.Join(mods, ",")
-	size := len(tool) + len(" -pl  -am -DskipTests install") + len(list)
+	size := argLen(base) + len("-pl  -am -DskipTests install") + len(list)
 	if whole || size > maxArgs(opt) {
-		return []Command{{Runner: jvm.RunnerMaven, Project: k.root, Argv: []string{tool, "verify"},
+		return []Command{{Runner: jvm.RunnerMaven, Project: k.root, Argv: append(slices.Clone(base), "verify"), Env: env,
 			Note: "the module list does not fit the command line (or cannot be passed to -pl): running the whole reactor"}}, []string{mavenNote}
 	}
 	cmds := []Command{
-		{Runner: jvm.RunnerMaven, Project: k.root, Argv: []string{tool, "-pl", list, "-am", "-DskipTests", "install"},
+		{Runner: jvm.RunnerMaven, Project: k.root, Argv: append(slices.Clone(base), "-pl", list, "-am", "-DskipTests", "install"), Env: slices.Clone(env),
 			Note: "step 1 of 2: build and install the selected modules and their upstream modules without running tests"},
 	}
 	// The JVM class layer (docs/dynamic-layer.md §9.6): modules narrowed to some test classes run in a separate invocation, because
@@ -131,15 +145,15 @@ func mavenCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Command
 			}
 		}
 	}
-	plain, filtered = dedupe(plain), dedupe(filtered)
+	plain, filtered = dedupeOrder(plain, opt.failFast()), dedupeOrder(filtered, opt.failFast())
 	if len(plain) > 0 {
-		cmds = append(cmds, Command{Runner: jvm.RunnerMaven, Project: k.root, Argv: []string{tool, "-pl", strings.Join(plain, ","), "verify"},
+		cmds = append(cmds, Command{Runner: jvm.RunnerMaven, Project: k.root, Argv: append(slices.Clone(base), "-pl", strings.Join(plain, ","), "verify"), Env: slices.Clone(env),
 			Note: "step 2 of 2: test the selected modules only (verify keeps Failsafe integration tests)"})
 	}
 	if len(filtered) > 0 {
 		cmds = append(cmds, Command{Runner: jvm.RunnerMaven, Project: k.root,
-			Argv: []string{tool, "-pl", strings.Join(filtered, ","), "-Dsurefire.failIfNoSpecifiedTests=false", "verify"},
-			Env:  []string{"MAVEN_ARGS=-Dtest=" + strings.Join(dedupe(classes), ",")},
+			Argv: append(slices.Clone(base), "-pl", strings.Join(filtered, ","), "-Dsurefire.failIfNoSpecifiedTests=false", "verify"),
+			Env:  mergeMavenArgsEnv(rEnv, "-Dtest="+strings.Join(dedupe(classes), ",")),
 			Note: "step 2 of 2: test only the classes the dynamic class layer kept in these modules (class list in MAVEN_ARGS)"})
 	}
 	notes := []string{mavenNote}
@@ -148,6 +162,17 @@ func mavenCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Command
 			" reaches a changed file (dynamic class layer): step 1 builds and compiles them, nothing runs there")
 	}
 	return cmds, notes
+}
+
+func mergeMavenArgsEnv(rEnv []string, dtest string) []string {
+	merged := mergeEnv(rEnv)
+	prev := ""
+	for _, kv := range merged {
+		if v, ok := strings.CutPrefix(kv, "MAVEN_ARGS="); ok {
+			prev = v
+		}
+	}
+	return mergeEnv(merged, "MAVEN_ARGS="+strings.TrimSpace(prev+" "+dtest))
 }
 
 // plEntry is the -pl entry of a unit (as in the module list above).

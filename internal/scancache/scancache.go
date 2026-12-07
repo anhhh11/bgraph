@@ -22,19 +22,22 @@ import (
 	"github.com/qxbao/bgraph/internal/model"
 	cppscan "github.com/qxbao/bgraph/internal/scan/cpp"
 	dartscan "github.com/qxbao/bgraph/internal/scan/dart"
+	exscan "github.com/qxbao/bgraph/internal/scan/elixir"
 	goscan "github.com/qxbao/bgraph/internal/scan/golang"
 	jsscan "github.com/qxbao/bgraph/internal/scan/js"
+	jvmscan "github.com/qxbao/bgraph/internal/scan/jvm"
 	phpscan "github.com/qxbao/bgraph/internal/scan/php"
 	pyscan "github.com/qxbao/bgraph/internal/scan/python"
 	rbscan "github.com/qxbao/bgraph/internal/scan/ruby"
 	rsscan "github.com/qxbao/bgraph/internal/scan/rust"
 	sfcscan "github.com/qxbao/bgraph/internal/scan/sfc"
 	swiftscan "github.com/qxbao/bgraph/internal/scan/swift"
+	zigscan "github.com/qxbao/bgraph/internal/scan/zig"
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
 // ScannerVersion: bump this string whenever scanner behavior changes (lexer, import recognition rules) to invalidate the durable cache.
-const ScannerVersion = "js-1+sfc-1+rs-2+py-2+go-2+php-5+rb-9+swift-6+cpp-3+dart-4"
+const ScannerVersion = "js-2+sfc-1+rs-2+py-2+go-3+php-5+rb-9+swift-6+cpp-3+dart-4+zig-1+ex-1+jvm-3"
 
 // Cache is a caching eco.Scanner, safe for concurrent use.
 type Cache struct {
@@ -43,6 +46,7 @@ type Cache struct {
 	dirty    map[string]struct{} // keys in m not yet written to the store
 	db       *sql.DB             // nil: memory-only
 	get      *sql.Stmt
+	getBatch *sql.Stmt
 	getLink  *sql.Stmt
 	links    map[string]string   // blob OID of a symbolic link → its target (see LinkTarget)
 	newLinks map[string]struct{} // links not yet written to the store
@@ -89,23 +93,116 @@ func (c *Cache) PutLinkTarget(oid, target string) {
 	c.newLinks[oid] = struct{}{}
 }
 
-// DefaultDir returns the repo's cache directory: os.UserCacheDir()/bgraph/<first 16 hex of sha256(absolute path)>.
-// Never inside the repo.
+// DefaultDir returns the repo's cache directory: $BGRAPH_CACHE_DIR/<first 16 hex of sha256(canonical repo key)> when
+// BGRAPH_CACHE_DIR is set, else os.UserCacheDir()/bgraph/<first 16 hex of sha256(canonical repo key)>.
+// Linked git worktrees resolve to their shared git-common-dir so all worktrees reuse the same content-addressed
+// scan.sqlite and commit snapshots without spawning a git subprocess.
+// Never inside the repo unless BGRAPH_CACHE_DIR points there.
 func DefaultDir(repoRoot string) (string, error) {
 	abs, err := filepath.Abs(repoRoot)
 	if err != nil {
 		return "", err
 	}
-	base, err := os.UserCacheDir()
-	if err != nil {
-		return "", err
+	var base string
+	if env := strings.TrimSpace(os.Getenv("BGRAPH_CACHE_DIR")); env != "" {
+		base, err = filepath.Abs(env)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		u, err := os.UserCacheDir()
+		if err != nil {
+			return "", err
+		}
+		base = filepath.Join(u, "bgraph")
 	}
-	h := sha256.Sum256([]byte(abs))
-	dir := filepath.Join(base, "bgraph", hex.EncodeToString(h[:])[:16])
+	key := cacheRootKey(abs)
+	h := sha256.Sum256([]byte(key))
+	dir := filepath.Join(base, hex.EncodeToString(h[:])[:16])
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	return dir, nil
+}
+
+// cacheRootKey maps repoRoot to a canonical identity key so a main checkout and all of its
+// linked git worktrees hash to the same cache directory.
+func cacheRootKey(absRoot string) string {
+	if common := gitCommonDir(absRoot); common != "" {
+		if real, err := filepath.EvalSymlinks(common); err == nil {
+			common = real
+		}
+		common = filepath.Clean(common)
+		if filepath.Base(common) == ".git" {
+			return filepath.Dir(common)
+		}
+		return common
+	}
+	if real, err := filepath.EvalSymlinks(absRoot); err == nil {
+		return filepath.Clean(real)
+	}
+	return filepath.Clean(absRoot)
+}
+
+// gitCommonDir resolves the shared Git common directory purely in Go by inspecting .git and
+// (for linked worktrees) the commondir file. Returns "" if absRoot is not a Git checkout or
+// its metadata is missing or malformed.
+func gitCommonDir(absRoot string) string {
+	dotGit := filepath.Join(absRoot, ".git")
+	info, err := os.Stat(dotGit)
+	if err != nil {
+		return ""
+	}
+	if info.IsDir() {
+		return dotGit
+	}
+	if !info.Mode().IsRegular() || info.Size() > 64*1024 {
+		return ""
+	}
+	raw, err := os.ReadFile(dotGit)
+	if err != nil {
+		return ""
+	}
+	line := firstLineTrimmed(string(raw))
+	rest, ok := strings.CutPrefix(line, "gitdir:")
+	if !ok {
+		return ""
+	}
+	gitDir := filepath.FromSlash(strings.TrimSpace(rest))
+	if gitDir == "" {
+		return ""
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(absRoot, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+	if st, err := os.Stat(gitDir); err != nil || !st.IsDir() {
+		return ""
+	}
+	commonFile := filepath.Join(gitDir, "commondir")
+	if cinfo, err := os.Stat(commonFile); err == nil && cinfo.Mode().IsRegular() && cinfo.Size() <= 64*1024 {
+		if craw, err := os.ReadFile(commonFile); err == nil {
+			if cl := firstLineTrimmed(string(craw)); cl != "" {
+				common := filepath.FromSlash(cl)
+				if !filepath.IsAbs(common) {
+					common = filepath.Join(gitDir, common)
+				}
+				common = filepath.Clean(common)
+				if st, err := os.Stat(common); err == nil && st.IsDir() {
+					return common
+				}
+			}
+		}
+	}
+	return gitDir
+}
+
+func firstLineTrimmed(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	return s
 }
 
 // Warnings returns a copy of the warnings about the durable store (degraded to memory, corrupt DB renamed, ...).
@@ -113,6 +210,13 @@ func (c *Cache) Warnings() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]string(nil), c.warnings...)
+}
+
+// Warn records a non-fatal warning about the durable store (safe for concurrent use).
+func (c *Cache) Warn(format string, a ...any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.warn(format, a...)
 }
 
 // warn records a warning; call while holding c.mu (or before c is shared).
@@ -147,6 +251,18 @@ func lang(p string) string {
 		return "swift"
 	case ".dart":
 		return "dart"
+	case ".zig":
+		return "zig"
+	case ".ex", ".exs":
+		return "elixir"
+	case ".scala", ".sc":
+		return "scala"
+	case ".groovy":
+		return "groovy"
+	case ".java", ".kt":
+		if jvmscan.IsTestSourcePath(p) {
+			return "jvm_lit"
+		}
 	case ".rb", ".rake", ".ru", ".gemspec":
 		return "rb"
 	}
@@ -157,15 +273,57 @@ func lang(p string) string {
 	return ""
 }
 
+// NeedsPrefetch reports whether file p has a scanner whose owning ecosystem is not yet in cachedEcos.
+// Callers use it to skip prefetching commit-tree files whose ecosystem analysis is already cached.
+func NeedsPrefetch(p string, cachedEcos map[string]bool) bool {
+	switch lang(p) {
+	case "":
+		return false
+	case "js", "sfc":
+		return !cachedEcos["node"]
+	case "rs":
+		return !cachedEcos["rust"]
+	case "py":
+		return !cachedEcos["python"]
+	case "go":
+		return !cachedEcos["go"]
+	case "rb":
+		return !cachedEcos["ruby"]
+	case "php":
+		return !cachedEcos["php"]
+	case "cpp":
+		return !cachedEcos["cpp"]
+	case "swift":
+		return !cachedEcos["swift"]
+	case "dart":
+		return !cachedEcos["dart"]
+	case "zig":
+		return !cachedEcos["zig"]
+	case "elixir":
+		return !cachedEcos["elixir"]
+	case "scala", "groovy", "jvm_lit":
+		return !cachedEcos["jvm"]
+	case "inc":
+		return !cachedEcos["php"] || !cachedEcos["cpp"]
+	default:
+		return true
+	}
+}
+
 // phpInclude reports whether an .inc file holds PHP code: PHP is only parsed
 // inside an open tag, so a file without one has no PHP references.
 func phpInclude(b []byte) bool {
 	return bytes.Contains(bytes.ToLower(b), []byte("<?php")) || bytes.Contains(b, []byte("<?="))
 }
 
-// cacheKey: the key combines scanner version, language, file extension (the extension changes how lexing works: JSX in .tsx/.ts) and the content key.
+// cacheKey: the key combines scanner version, language, file extension (the extension changes how lexing works: JSX in .tsx/.ts),
+// path-dependent scanner mode (Go _test.go files extract fixture/path literals), and the content key.
 func cacheKey(l, p, key string) string {
-	return ScannerVersion + ":" + l + ":" + strings.ToLower(path.Ext(p)) + ":" + key
+	ext := strings.ToLower(path.Ext(p))
+	if l == "go" && strings.HasSuffix(path.Base(p), "_test.go") {
+		return ScannerVersion + ":" + l + ":" + ext + ":test:" + key
+	}
+	return ScannerVersion + ":" + l + ":" + ext + ":" + key
 }
 
 // lookup searches memory, then the durable store. Does not touch Hits/Misses.
@@ -248,6 +406,16 @@ func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) {
 		r = swiftscan.Scan(b)
 	case "dart":
 		r = dartscan.Scan(b)
+	case "zig":
+		r = zigscan.Scan(b)
+	case "elixir":
+		r = exscan.Scan(b)
+	case "scala":
+		r = jvmscan.ScanScala(b)
+	case "groovy":
+		r = jvmscan.ScanGroovy(b)
+	case "jvm_lit":
+		r = jvmscan.ScanPathLiterals(b)
 	default:
 		r = jsscan.Scan(p, b)
 	}
@@ -262,11 +430,91 @@ func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) {
 }
 
 // Prefetch scans in parallel (workers goroutines, default 16) every file in paths whose key is not yet in the cache (memory or
-// store), so later Scan calls all hit. Files with no scanner are skipped; file read errors are non-fatal (Scan will return them later).
-// Returns an error only when ctx is cancelled.
+// store), so later Scan calls all hit. Store lookups are batched in chunks before spawning scan workers. Files with no scanner are
+// skipped; file read errors are non-fatal (Scan will return them later). Returns an error only when ctx is cancelled.
 func (c *Cache) Prefetch(ctx context.Context, t tree.Tree, paths []string, workers int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if workers <= 0 {
 		workers = 16
+	}
+	type item struct {
+		p  string
+		ck string
+	}
+	items := make([]item, 0, len(paths))
+	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		l := lang(p)
+		if l == "" {
+			continue
+		}
+		ck := ""
+		if key := t.Key(p); key != "" {
+			ck = cacheKey(l, p, key)
+		}
+		items = append(items, item{p: p, ck: ck})
+	}
+	if len(items) == 0 {
+		return ctx.Err()
+	}
+
+	c.mu.Lock()
+	hasDB := c.db != nil
+	var needDB []string
+	var seenNeed map[string]struct{}
+	if hasDB {
+		seenNeed = make(map[string]struct{}, len(items))
+		for _, it := range items {
+			if it.ck == "" {
+				continue
+			}
+			if _, ok := c.m[it.ck]; ok {
+				continue
+			}
+			if _, dup := seenNeed[it.ck]; !dup {
+				seenNeed[it.ck] = struct{}{}
+				needDB = append(needDB, it.ck)
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	if hasDB && len(needDB) > 0 {
+		c.lookupBatch(ctx, needDB)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	c.mu.Lock()
+	hits := 0
+	var misses []string
+	seenMiss := map[string]struct{}{}
+	for _, it := range items {
+		if it.ck != "" {
+			if _, ok := c.m[it.ck]; ok {
+				hits++
+				continue
+			}
+			if _, dup := seenMiss[it.ck]; dup {
+				continue
+			}
+			seenMiss[it.ck] = struct{}{}
+		}
+		misses = append(misses, it.p)
+	}
+	c.Hits += hits
+	c.mu.Unlock()
+
+	if len(misses) == 0 {
+		return ctx.Err()
+	}
+	if workers > len(misses) {
+		workers = len(misses)
 	}
 	ch := make(chan string)
 	var wg sync.WaitGroup
@@ -278,14 +526,11 @@ func (c *Cache) Prefetch(ctx context.Context, t tree.Tree, paths []string, worke
 				if ctx.Err() != nil {
 					continue
 				}
-				_, _ = c.Scan(t, p) // Scan skips the read itself on a cache hit; read errors are left for a later Scan to report
+				_, _ = c.Scan(t, p) // read errors are left for a later Scan to report
 			}
 		}()
 	}
-	for _, p := range paths {
-		if lang(p) == "" {
-			continue
-		}
+	for _, p := range misses {
 		select {
 		case ch <- p:
 		case <-ctx.Done():

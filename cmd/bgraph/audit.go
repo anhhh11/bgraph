@@ -32,17 +32,22 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 // auditLogLine is one line of the --log file.
 type auditLogLine struct {
-	Time     string              `json:"time"`
-	Base     string              `json:"base"`
-	Head     string              `json:"head"`
-	Scope    bgraph.Tier         `json:"scope"`
-	Selected int                 `json:"selected"`
-	Total    int                 `json:"total"`
-	Full     bool                `json:"full"`
-	Failed   int                 `json:"failed"`
-	Missed   []bgraph.FailedTest `json:"missed"`
-	Unmapped []bgraph.FailedTest `json:"unmapped"`
-	Clean    bool                `json:"clean"`
+	Time     string                 `json:"time"`
+	Base     string                 `json:"base"`
+	Head     string                 `json:"head"`
+	Tree     string                 `json:"tree,omitempty"`
+	Status   string                 `json:"status,omitempty"`
+	Scope    bgraph.Tier            `json:"scope"`
+	Selected int                    `json:"selected"`
+	Total    int                    `json:"total"`
+	Full     bool                   `json:"full"`
+	Widening []bgraph.AuditWidening `json:"widening,omitempty"`
+	Narrowed int                    `json:"narrowed,omitempty"`
+	Failed   int                    `json:"failed"`
+	Missed   []bgraph.FailedTest    `json:"missed"`
+	Unmapped []bgraph.FailedTest    `json:"unmapped"`
+	Warnings []string               `json:"warnings,omitempty"`
+	Clean    bool                   `json:"clean"`
 }
 
 // runAudit implements `bgraph audit` (shadow mode): the full suite already ran; report failures the selection would
@@ -51,8 +56,9 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bgraph audit", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
+	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 	var results multiFlag
-	fs.Var(&results, "results", "test results file (repeatable): JUnit XML, Jest/Vitest JSON, Playwright JSON, go test -json")
+	fs.Var(&results, "results", "test results file (repeatable): JUnit XML, VSTest TRX, Jest/Vitest JSON, Playwright JSON, go test -json")
 	format := fs.String("format", audit.FormatAuto, "results format: "+strings.Join(audit.Formats, "|"))
 	base := fs.String("base", "", "base ref (default: merge-base with origin/HEAD, origin/main, main, master)")
 	head := fs.String("head", "", "target commit (default: working tree)")
@@ -60,14 +66,22 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	asJSON := fs.Bool("json", false, "in JSON")
 	logPath := fs.String("log", "", "append one JSON line per run to this file and print the clean-run streak")
 	strict := fs.Bool("strict", false, "also exit 3 when a failure cannot be mapped to a test file")
+	recordResults := fs.Bool("record-results", false, "persist verified passing unit fingerprints (TASTING verifying traces) to the state directory for --reuse-passed")
 	summary := fs.Bool("summary", false, "print aggregates over the --log file instead of auditing (no --results)")
+	markdown := fs.Bool("markdown", false, "format --summary as GitHub-Flavored Markdown (for $GITHUB_STEP_SUMMARY)")
+	gateSpec := fs.String("gate", "", "graduation gate for --summary, comma-separated (e.g. min_streak=50,max_missed=0,max_share=0.5)")
 	var dyn dynamicFlag
 	dyn.register(fs)
+	skipNoop := fs.Bool("skip-noop", false, "skip provably comment/formatting-only edits (as bgraph.toml [precision] semantic_noop = true)")
 	python := fs.String("python", "", "interpreter of the dynamic layer (overrides bgraph.toml [dynamic_layer] python)")
 	nodeExe := fs.String("node", "", "node executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] node)")
 	rubyExe := fs.String("ruby", "", "ruby executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] ruby)")
 	phpExe := fs.String("php", "", "php executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] php)")
 	goExe := fs.String("go", "", "go command of the dynamic layer (overrides bgraph.toml [dynamic_layer] go)")
+	cargoExe := fs.String("cargo", "", "cargo command of the dynamic layer (overrides bgraph.toml [dynamic_layer] cargo)")
+	dartExe := fs.String("dart", "", "dart executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] dart)")
+	flutterExe := fs.String("flutter", "", "flutter executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] flutter)")
+	elixirExe := fs.String("elixir", "", "elixir executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] elixir)")
 	trust := fs.Bool("trust-native-env", false, "as bgraph.toml [dynamic_layer] trust_native_env = true")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -79,12 +93,20 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "audit: extra arguments: %v\n", fs.Args())
 		return 2
 	}
+	if (*markdown || *gateSpec != "") && !*summary {
+		fmt.Fprintln(stderr, "audit: --markdown and --gate require --summary")
+		return 2
+	}
+	if *asJSON && *markdown {
+		fmt.Fprintln(stderr, "audit --summary: --json and --markdown are mutually exclusive")
+		return 2
+	}
 	if *summary {
 		if *logPath == "" || len(results) > 0 {
 			fmt.Fprintln(stderr, "audit --summary: needs --log FILE and no --results")
 			return 2
 		}
-		return runAuditSummary(*logPath, *asJSON, stdout, stderr)
+		return runAuditSummary(*logPath, *asJSON, *markdown, *gateSpec, stdout, stderr)
 	}
 	if len(results) == 0 {
 		fmt.Fprintln(stderr, "audit: --results is required")
@@ -106,7 +128,7 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ctx := context.Background()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, OneShot: true, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, Cargo: *cargoExe, Dart: *dartExe, Flutter: *flutterExe, Elixir: *elixirExe, TrustNativeEnv: *trust})
 	if err != nil {
 		return fail(err)
 	}
@@ -120,7 +142,7 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 		}
 		b = d // empty → full (no_base): every failure is covered
 	}
-	ch := bgraph.Change{Base: b, Head: *head, Worktree: *head == "", Dynamic: dyn.mode}
+	ch := bgraph.Change{Base: b, Head: *head, Worktree: *head == "", Dynamic: dyn.mode, SkipNoop: *skipNoop}
 	if *failed != "" {
 		ch.PreviouslyFailed = strings.Split(*failed, ",")
 	}
@@ -128,9 +150,23 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
+	if *recordResults {
+		n, rerr := ix.RecordAuditResults(ctx, ch, parsed)
+		if rerr != nil {
+			return fail(rerr)
+		}
+		if *asJSON {
+			fmt.Fprintf(stderr, "recorded %d verified passing unit result(s) in result cache\n", n)
+		} else {
+			fmt.Fprintf(stdout, "recorded %d verified passing unit result(s) in result cache\n", n)
+		}
+	}
 	ok := rep.Clean && (!*strict || len(rep.Unmapped) == 0)
 
 	if *asJSON {
+		for _, w := range rep.Warnings {
+			fmt.Fprintln(stderr, "warning:", w)
+		}
 		if code := printJSON(stdout, stderr, rep); code != 0 {
 			return code
 		}
@@ -138,8 +174,24 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 		printAudit(stdout, rep, parsed)
 	}
 	if *logPath != "" {
-		n, err := appendAuditLog(*logPath, auditLogLine{Time: time.Now().UTC().Format(time.RFC3339), Base: rep.Base, Head: rep.Head,
-			Scope: rep.Scope, Selected: rep.Selected, Total: rep.Total, Full: rep.Full, Failed: rep.Failed, Missed: rep.Missed, Unmapped: rep.Unmapped, Clean: ok})
+		n, err := appendAuditLog(*logPath, auditLogLine{
+			Time:     time.Now().UTC().Format(time.RFC3339),
+			Base:     rep.Base,
+			Head:     rep.Head,
+			Tree:     rep.Tree,
+			Status:   rep.Status,
+			Scope:    rep.Scope,
+			Selected: rep.Selected,
+			Total:    rep.Total,
+			Full:     rep.Full,
+			Widening: rep.Widening,
+			Narrowed: rep.Narrowed,
+			Failed:   rep.Failed,
+			Missed:   rep.Missed,
+			Unmapped: rep.Unmapped,
+			Warnings: rep.Warnings,
+			Clean:    ok,
+		})
 		if err != nil {
 			return fail(err)
 		}
@@ -157,6 +209,9 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 
 func printAudit(w io.Writer, rep bgraph.AuditReport, parsed []audit.Result) {
 	fmt.Fprintf(w, "scope: %s\n", rep.Scope)
+	if rep.Status != "" {
+		fmt.Fprintf(w, "status: %s\n", rep.Status)
+	}
 	if rep.Base != "" {
 		fmt.Fprintf(w, "base: %s\n", rep.Base)
 	}
@@ -185,13 +240,28 @@ func printAudit(w io.Writer, rep bgraph.AuditReport, parsed []audit.Result) {
 			if name == "" {
 				name = "(unknown file)"
 			}
-			fmt.Fprintf(w, "  %s :: %s\n      %s\n", name, f.Test, f.Reason)
+			tag := ""
+			if f.Flaky {
+				tag = "  [flaky"
+				if f.FlakeReason != "" {
+					tag += ": " + f.FlakeReason
+				}
+				tag += "]"
+			}
+			fmt.Fprintf(w, "  %s :: %s%s\n      %s\n", name, f.Test, tag, f.Reason)
 		}
 	}
 	section("MISSED", "failed, but the selection would not have run them (unsafe miss, flaky or pre-existing failure: judge)", rep.Missed)
-	section("unmapped", "failed, but not attributable to a known test file", rep.Unmapped)
+	section("unmapped", "failed, but not attributable to a known test file or unit", rep.Unmapped)
+	for _, warn := range rep.Warnings {
+		fmt.Fprintf(w, "\nwarning: %s\n", warn)
+	}
 	if rep.Clean {
-		fmt.Fprintln(w, "\nno missed failure")
+		if len(rep.Warnings) > 0 {
+			fmt.Fprintln(w, "\nno missed failure (all failed test cases were unmapped)")
+		} else {
+			fmt.Fprintln(w, "\nno missed failure")
+		}
 	}
 }
 

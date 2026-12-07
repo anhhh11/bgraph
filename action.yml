@@ -1,5 +1,5 @@
 name: bgraph affected tests
-description: "Run only the tests your change can affect, in 11 language ecosystems. Fail-closed: when unsure, it runs more."
+description: "Run only the tests your change can affect, in 13 language ecosystems. Fail-closed: when unsure, it runs more."
 author: qxbao
 branding:
   icon: filter
@@ -30,9 +30,17 @@ inputs:
     required: false
     default: .
   args:
-    description: Extra flags for the bgraph command, split on whitespace (e.g. "--list-dir .bgraph-lists" or "--dynamic=false").
+    description: >-
+      Extra flags for the bgraph command, split with shell-style single/double quotes and newlines
+      (e.g. '--list-dir .bgraph-lists' or '--build-args "-c Release -p:Foo=Bar"').
     required: false
     default: ""
+  cache:
+    description: >-
+      Persist bgraph's scan cache and commit-analysis snapshots across workflow runs with actions/cache
+      ("true" or "false").
+    required: false
+    default: "false"
   records:
     description: >-
       Path of a dynamic-layer records file. Mode record writes it (default: a file in the runner's temporary
@@ -68,6 +76,12 @@ outputs:
   records:
     description: 'Mode record: path to the records file written.'
     value: ${{ steps.run.outputs.records }}
+  matrix:
+    description: 'Mode command with --matrix-json: compact JSON shard matrix ({"scope":...,"full":...,"shard_count":...,"include":[...]}) for dynamic strategy.matrix.'
+    value: ${{ steps.run.outputs.matrix }}
+  shard_count:
+    description: 'Mode command with --matrix-json: number of non-empty test shards ("0" for scope none or full).'
+    value: ${{ steps.run.outputs.shard_count }}
   path:
     description: Path to the installed bgraph binary (its directory is also added to PATH).
     value: ${{ steps.install.outputs.path }}
@@ -81,8 +95,17 @@ runs:
       env:
         BGRAPH_VERSION: ${{ inputs.version }}
         BGRAPH_BINARY: ${{ inputs.binary }}
-        BGRAPH_REPO: qxbao/bgraph
+        BGRAPH_REPO: ${{ env.BGRAPH_REPO || 'qxbao/bgraph' }}
       run: bash "$GITHUB_ACTION_PATH/action/install.sh"
+
+    - name: Cache bgraph state
+      if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bgraph-cache
+        key: bgraph-state-${{ runner.os }}-${{ github.sha }}
+        restore-keys: |
+          bgraph-state-${{ runner.os }}-
 
     - name: Run bgraph
       id: run
@@ -94,6 +117,7 @@ runs:
         ROOT: ${{ inputs.root }}
         ARGS: ${{ inputs.args }}
         RECORDS: ${{ inputs.records }}
+        CACHE: ${{ inputs.cache }}
         EVENT_NAME: ${{ github.event_name }}
         BASE_REF: ${{ github.base_ref }}
         BEFORE: ${{ github.event.before }}

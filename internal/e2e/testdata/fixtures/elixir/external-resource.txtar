@@ -1,0 +1,37 @@
+@external_resource links a non-Elixir data file to the module that embeds it at compile time.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: []]
+end
+-- base/priv/schema.json --
+{"v": 1}
+-- base/lib/schema.ex --
+defmodule Demo.Schema do
+  @external_resource "priv/schema.json"
+  def raw, do: File.read!("priv/schema.json")
+end
+-- base/lib/other.ex --
+defmodule Demo.Other do
+  def ok, do: :ok
+end
+-- base/test/schema_test.exs --
+defmodule Demo.SchemaTest do
+  use ExUnit.Case
+  test "schema" do
+    assert Demo.Schema.raw() != ""
+  end
+end
+-- base/test/other_test.exs --
+defmodule Demo.OtherTest do
+  use ExUnit.Case
+  test "other" do
+    assert Demo.Other.ok() == :ok
+  end
+end
+-- head/priv/schema.json --
+{"v": 2}
+-- want --
+scope graph
+select test/schema_test.exs
+noselect test/other_test.exs

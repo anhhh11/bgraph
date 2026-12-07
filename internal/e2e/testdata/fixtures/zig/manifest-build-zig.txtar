@@ -1,0 +1,27 @@
+Semantic edit to build.zig widens only that Zig package, not a sibling Zig package.
+-- base/packages/a/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addTest(.{ .root_source_file = b.path("src/a_test.zig") });
+}
+-- base/packages/a/src/a_test.zig --
+test "a" {}
+-- base/packages/b/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addTest(.{ .root_source_file = b.path("src/b_test.zig") });
+}
+-- base/packages/b/src/b_test.zig --
+test "b" {}
+-- head/packages/a/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const t = b.addTest(.{ .root_source_file = b.path("src/a_test.zig") });
+    t.linkLibC();
+}
+-- want --
+scope module
+widen manifest_changed
+select zig:packages/a::test:src/a_test.zig
+noselect zig:packages/b::test:src/b_test.zig
+notfull

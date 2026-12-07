@@ -1,0 +1,26 @@
+Comment-only edit to mix.exs is harmless and selects no tests.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: []]
+end
+-- base/lib/math.ex --
+defmodule Demo.Math do
+  def add(a, b), do: a + b
+end
+-- base/test/math_test.exs --
+defmodule Demo.MathTest do
+  use ExUnit.Case
+  test "add", do: assert Demo.Math.add(1, 2) == 3
+end
+-- head/mix.exs --
+# Top comment explaining the Mix project
+defmodule Demo.MixProject do
+  use Mix.Project
+  # Inline comment
+  def project, do: [app: :demo, version: "0.1.0", deps: []] # trailing comment
+end
+-- want --
+scope none
+nowiden manifest_changed
+noselect test/math_test.exs

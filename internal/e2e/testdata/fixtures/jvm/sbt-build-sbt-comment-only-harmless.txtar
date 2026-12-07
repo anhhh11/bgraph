@@ -1,0 +1,14 @@
+A comment-only edit in root build.sbt changes no tokens and selects nothing.
+-- base/build.sbt --
+ThisBuild / scalaVersion := "3.3.3"
+lazy val core = (project in file("core"))
+-- base/core/src/main/scala/Core.scala --
+object Core
+-- head/build.sbt --
+// Formatting and documentation comment only
+ThisBuild / scalaVersion := "3.3.3"
+/* nested /* comment */ */
+lazy val core = (project in file("core"))
+-- want --
+scope none
+noselect sbt::core

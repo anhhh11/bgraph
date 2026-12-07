@@ -6,9 +6,10 @@
 //   - vitest: a substring of the path → over-selection (aa.test.ts matches a.test.ts) is acceptable.
 //   - jest: uses --runTestsByPath, so it is an exact path, not a regex.
 //   - playwright: a regex → escaped with regexp.QuoteMeta; prefers --test-list when ListDir is set.
+//   - bun: a regex → escaped with regexp.QuoteMeta (`bun test` matches positional filters as regular expressions).
 //   - mocha, ava: paths/globs; a file name with glob characters → fall back to a whole-project command.
-//   - pytest, django: see python.go (rootdir/config pinned, @argfile for long lists, dotted labels).
-//   - cargo: units are Cargo targets addressed by package (-p) and target flags (--lib, --test, ...); see cargo.go.
+//   - pytest, django, unittest: see python.go (rootdir/config pinned, @argfile for long lists, dotted labels/modules, optional uv/poetry launcher).
+//   - cargo, nextest: units are Cargo targets addressed by package (-p) and target flags (--lib, --test, ...); see cargo.go.
 //   - dotnet: units are MSBuild projects, one `dotnet test <project>` each; see dotnet.go.
 //   - maven, gradle: units are modules/projects built by the build tool; see maven.go and gradle.go.
 //   - go: units are package directories, one `go test ./<dir> ./<dir2>` per module (run in the module directory); see gotest.go.
@@ -16,33 +17,51 @@
 //   - swift: `swift test` skips unselected test modules in each package; see swift.go.
 //   - ctest, meson: test names in a configured build directory; see cpp.go.
 //   - dart, flutter: test files, one `dart test` / `flutter test` per package (integration tests separately); see dart.go.
+//   - mix: Elixir ExUnit test files, one `mix test <files...>` per Mix project (batched under MaxArgChars); see elixir.go.
 //   - node --test: globs (Node >= 21); a name with glob characters → fall back to a whole-project `node --test`.
 package runner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/qxbao/bgraph/internal/eco/cpp"
 	"github.com/qxbao/bgraph/internal/eco/dart"
+	"github.com/qxbao/bgraph/internal/eco/elixir"
+	"github.com/qxbao/bgraph/internal/eco/jvm"
 	"github.com/qxbao/bgraph/internal/eco/php"
 	"github.com/qxbao/bgraph/internal/eco/ruby"
 	"github.com/qxbao/bgraph/internal/eco/swift"
+	"github.com/qxbao/bgraph/internal/eco/zig"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/rules"
 )
 
 // Options configures the adapter.
 type Options struct {
-	ListDir       string  // where list files are written; "" → no list file, pass arguments directly
-	MaxArgChars   int     // default 8000 (below cmd.exe's 8191 limit)
-	FullThreshold float64 // 0 = off; selected units / total units > threshold → full
-	BuildDir      string  // CTest and Meson build directory, relative to each project or absolute; default "build"
-	BuildConfig   string  // CMake multi-config build configuration, e.g. Release
+	ListDir         string             // where list files are written; "" → no list file, pass arguments directly
+	MaxArgChars     int                // default 8000 (below cmd.exe's 8191 limit)
+	FullThreshold   float64            // 0 = off; selected units / total units > threshold → full
+	BuildDir        string             // CTest and Meson build directory, relative to each project or absolute; default "build"
+	BuildConfig     string             // CMake multi-config build configuration, e.g. Release
+	NoRunnerArgs    bool               // do not apply SelectedTest.RunnerArgs or SelectedTest.RunnerEnv
+	Order           string             // ""/"alpha" (default alphabetical) or "fail-fast" (priority order)
+	ShardIndex      int                // 1..ShardTotal when partitioning across CI shards (0 = unsharded)
+	ShardTotal      int                // total shard count N >= 1 when sharding (0 = unsharded)
+	UnitDurations   map[string]float64 // optional historical median unit durations (seconds) for LPT shard balancing
+	StripCoverage   bool               // inject coverage-disabling flags (--no-cov, --coverage=false) on narrowed non-full plans
+	NoStripCoverage bool               // override Selection.ConfigStripCoverage when --strip-coverage=false is passed explicitly
+	RustRunner      string             // "" (follow SelectedTest.Launcher / default "cargo") | "auto" | "cargo" | "nextest"
+	PythonLauncher  string             // "" (follow SelectedTest.Launcher / default "python") | "python" | "uv" | "poetry"
+	Root            string             // optional repository root on disk (used by RustRunner="auto" to detect .config/nextest.toml)
 }
 
 // Command is one test-run command.
@@ -56,13 +75,16 @@ type Command struct {
 	Batch    int      `json:"batch,omitempty"` // 1..Batches when split into batches
 	Batches  int      `json:"batches,omitempty"`
 	Note     string   `json:"note,omitempty"`
+	Shell    string   `json:"shell,omitempty"` // POSIX shell line to run from the repository root (populated by bgraph.Commands)
 }
 
 // Plan is the run plan.
 type Plan struct {
-	Scope    model.Tier `json:"scope"`
-	Commands []Command  `json:"commands"`
-	Notes    []string   `json:"notes,omitempty"`
+	Scope    model.Tier       `json:"scope"`
+	Commands []Command        `json:"commands"`
+	Shard    *ShardInfo       `json:"shard,omitempty"`
+	Widening []model.Widening `json:"widening,omitempty"`
+	Notes    []string         `json:"notes,omitempty"`
 }
 
 const defaultMaxArgChars = 8000
@@ -73,14 +95,42 @@ var globMeta = regexp.MustCompile(`[*?\[\]{}!()]`)
 
 // Commands builds the command plan from the selection.
 func Commands(sel model.Selection, opt Options) (Plan, error) {
+	if opt.Order == "" && sel.Order == rules.OrderFailFast {
+		opt.Order = rules.OrderFailFast
+	}
+	if _, ok := rules.NormalizeOrder(opt.Order); !ok {
+		return Plan{}, fmt.Errorf("invalid order %q (want %q or %q)", opt.Order, rules.OrderAlpha, rules.OrderFailFast)
+	}
+	if opt.ShardIndex != 0 || opt.ShardTotal != 0 {
+		if opt.ShardTotal < 1 || opt.ShardIndex < 1 || opt.ShardIndex > opt.ShardTotal {
+			return Plan{}, fmt.Errorf("invalid shard %d/%d (want 1 <= index <= total)", opt.ShardIndex, opt.ShardTotal)
+		}
+	}
 	if opt.MaxArgChars <= 0 {
 		opt.MaxArgChars = defaultMaxArgChars
 	}
+	sel = ensureSelectionOrdered(sel, opt)
+	preserve := opt.failFast()
+	if opt.NoRunnerArgs {
+		stripped := make([]model.SelectedTest, len(sel.Tests))
+		copy(stripped, sel.Tests)
+		for i := range stripped {
+			stripped[i].RunnerArgs = nil
+			stripped[i].RunnerEnv = nil
+		}
+		sel.Tests = stripped
+	}
 	plan := Plan{Scope: sel.Scope, Commands: []Command{}}
+	if len(sel.Widening) > 0 {
+		plan.Widening = slices.Clone(sel.Widening)
+	}
+	if opt.ShardTotal > 0 {
+		plan.Shard = &ShardInfo{Index: opt.ShardIndex, Total: opt.ShardTotal}
+	}
 	full := func(note string) (Plan, error) {
 		plan.Scope = model.TierFull
 		plan.Commands = []Command{}
-		plan.Notes = append(plan.Notes, note)
+		plan.Notes = []string{note}
 		return plan, nil
 	}
 	switch sel.Scope {
@@ -98,12 +148,53 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 		float64(len(sel.Tests))/float64(total) > opt.FullThreshold {
 		return full(fmt.Sprintf("selected %d/%d units, exceeding threshold %.2f: run the full suite", len(sel.Tests), total, opt.FullThreshold))
 	}
+	if note := unrepresentableSelectionNote(sel.Tests, opt); note != "" {
+		return full(note)
+	}
+	if opt.ShardTotal > 0 {
+		origCount := len(sel.Tests)
+		parts, loads := PartitionTests(sel.Tests, opt.ShardTotal, opt.UnitDurations)
+		part := parts[opt.ShardIndex-1]
+		plan.Shard = &ShardInfo{
+			Index:      opt.ShardIndex,
+			Total:      opt.ShardTotal,
+			Units:      len(part),
+			EstSeconds: loads[opt.ShardIndex-1],
+		}
+		if len(part) == 0 {
+			plan.Notes = append(plan.Notes, fmt.Sprintf("shard %d/%d is empty (%d selected units across %d shards): nothing to run",
+				opt.ShardIndex, opt.ShardTotal, origCount, opt.ShardTotal))
+			return plan, nil
+		}
+		sel.Tests = part
+	}
+	if (opt.StripCoverage || sel.ConfigStripCoverage) && !opt.NoStripCoverage {
+		var mod bool
+		sel.Tests, mod = stripCoverageTests(sel.Tests)
+		if mod {
+			plan.Notes = append(plan.Notes, "strip-coverage: disabled repo-wide coverage gates for narrowed selection")
+		}
+	}
+	flakyUnits := 0
+	for _, t := range sel.Tests {
+		if t.Flaky {
+			flakyUnits++
+		}
+	}
+	if flakyUnits > 0 {
+		plan.Notes = append(plan.Notes, fmt.Sprintf("flaky history: %d selected test unit(s) previously flaked on an identical git tree (kept in selection)", flakyUnits))
+	}
 
-	type key struct{ project, runner string }
-	groups := map[key][]string{}
+	type key struct{ project, runner, setup string }
+	type nodeGroup struct {
+		files      []string
+		runnerArgs []string
+		runnerEnv  []string
+	}
+	groups := map[key]*nodeGroup{}
 	var keys []key
-	var cargoTests, pyTests, dotnetTests, jvmTests, goTests, rbTests, phpTests, swiftTests, dartTests []model.SelectedTest
-	var cppTests []model.SelectedTest
+	var cargoTests, pyTests, dotnetTests, jvmTests, goTests, rbTests, phpTests, swiftTests, dartTests, zigTests []model.SelectedTest
+	var cppTests, elixirTests []model.SelectedTest
 	for _, t := range sel.Tests {
 		if t.Runner == "cargo" {
 			cargoTests = append(cargoTests, t) // units are virtual targets, not files: dedicated adapter
@@ -113,8 +204,8 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 			dotnetTests = append(dotnetTests, t) // units are MSBuild projects: dedicated adapter
 			continue
 		}
-		if t.Runner == "maven" || t.Runner == "gradle" {
-			jvmTests = append(jvmTests, t) // units are modules/projects: dedicated adapter (maven.go, gradle.go)
+		if t.Runner == jvm.RunnerMaven || t.Runner == jvm.RunnerGradle || t.Runner == jvm.RunnerSbt || t.Runner == jvm.RunnerMill {
+			jvmTests = append(jvmTests, t) // units are modules/projects: dedicated adapter (maven.go, gradle.go, jvm.go)
 			continue
 		}
 		if t.Runner == php.RunnerPHPUnit || t.Runner == php.RunnerPest {
@@ -137,17 +228,28 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 			dartTests = append(dartTests, t) // one command per package, integration tests apart (dart.go)
 			continue
 		}
+		if t.Runner == zig.RunnerZigBuild || t.Runner == zig.RunnerZigTest {
+			zigTests = append(zigTests, t) // Zig test files and build.zig test steps (zig.go)
+			continue
+		}
+		if t.Runner == elixir.RunnerMix {
+			elixirTests = append(elixirTests, t) // one `mix test` per Mix project (elixir.go)
+			continue
+		}
 		if t.Runner == "rspec" || t.Runner == "rails" || t.Runner == "minitest" || t.Runner == "rake" || t.Runner == ruby.RunnerCucumber {
 			rbTests = append(rbTests, t) // dedicated adapter: bundle exec, minitest loader, -I directories (ruby.go)
 			continue
 		}
-		if t.Runner == "pytest" || t.Runner == "django" {
-			pyTests = append(pyTests, t) // dedicated adapter: rootdir/config pinning, dotted labels
+		if t.Runner == "pytest" || t.Runner == "django" || t.Runner == "unittest" {
+			pyTests = append(pyTests, t) // dedicated adapter: rootdir/config pinning, dotted labels/modules, uv/poetry launchers
 			continue
 		}
 		proj := cleanProject(t.Project)
-		k := key{proj, t.Runner}
-		if _, ok := groups[k]; !ok {
+		k := key{proj, t.Runner, setupKey(t)}
+		grp, ok := groups[k]
+		if !ok {
+			grp = &nodeGroup{runnerArgs: t.RunnerArgs, runnerEnv: t.RunnerEnv}
+			groups[k] = grp
 			keys = append(keys, k)
 		}
 		files := t.Files
@@ -160,21 +262,27 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 			rel, ok := relTo(proj, f)
 			if !ok {
 				// Cannot express the file relative to the project: fall back to the whole project (wider, safe).
-				groups[k] = append(groups[k], outsideMark)
+				grp.files = append(grp.files, outsideMark)
 				continue
 			}
-			groups[k] = append(groups[k], rel)
+			grp.files = append(grp.files, rel)
 		}
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].project != keys[j].project {
-			return keys[i].project < keys[j].project
-		}
-		return keys[i].runner < keys[j].runner
-	})
+	if !preserve {
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].project != keys[j].project {
+				return keys[i].project < keys[j].project
+			}
+			if keys[i].runner != keys[j].runner {
+				return keys[i].runner < keys[j].runner
+			}
+			return keys[i].setup < keys[j].setup
+		})
+	}
 
 	for _, k := range keys {
-		paths := dedupe(groups[k])
+		grp := groups[k]
+		paths := dedupeOrder(grp.files, preserve)
 		sp, ok := specs[k.runner]
 		if !ok {
 			return full(fmt.Sprintf("runner %q (project %s) is not supported: run the full suite", k.runner, k.project))
@@ -186,12 +294,13 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 			}
 		}
 		if whole {
-			plan.Commands = append(plan.Commands, Command{Runner: k.runner, Project: k.project, Argv: append([]string(nil), sp.whole...),
+			plan.Commands = append(plan.Commands, Command{Runner: k.runner, Project: k.project,
+				Argv: append(slices.Clone(sp.whole), grp.runnerArgs...), Env: mergeEnv(grp.runnerEnv),
 				Note: "file name has glob characters or is outside the project: running the whole project instead of a list"})
 			plan.Notes = append(plan.Notes, fmt.Sprintf("%s/%s: falling back to a whole-project command", k.project, k.runner))
 			continue
 		}
-		cmds, notes, err := sp.build(k.project, k.runner, paths, opt)
+		cmds, notes, err := sp.build(k.project, k.runner, k.setup, paths, grp.runnerArgs, grp.runnerEnv, opt)
 		if err != nil {
 			return Plan{}, err
 		}
@@ -207,7 +316,7 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 		plan.Notes = append(plan.Notes, notes...)
 	}
 	if len(cargoTests) > 0 {
-		cmds, notes := cargoCommands(cargoTests)
+		cmds, notes := cargoCommands(cargoTests, opt)
 		plan.Commands = append(plan.Commands, cmds...)
 		plan.Notes = append(plan.Notes, notes...)
 	}
@@ -252,18 +361,34 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 	if len(dartTests) > 0 {
 		plan.Commands = append(plan.Commands, dartCommands(dartTests, opt)...)
 	}
+	if len(zigTests) > 0 {
+		plan.Commands = append(plan.Commands, zigCommands(zigTests, opt)...)
+	}
+	if len(elixirTests) > 0 {
+		cmds, notes := elixirCommands(elixirTests, opt)
+		plan.Commands = append(plan.Commands, cmds...)
+		plan.Notes = append(plan.Notes, notes...)
+	}
+	if preserve {
+		plan.Commands = orderCommandsFailFast(plan.Commands, sel.Tests)
+	}
 	return plan, nil
 }
 
 type spec struct {
 	whole  []string // whole-project command
 	globby bool     // positional arguments are globs: names with glob characters cannot be passed safely
-	build  func(project, runner string, paths []string, opt Options) ([]Command, []string, error)
+	build  func(project, runner, setup string, paths, runnerArgs, runnerEnv []string, opt Options) ([]Command, []string, error)
 }
 
-func positional(prefix []string, note string) func(string, string, []string, Options) ([]Command, []string, error) {
-	return func(project, runner string, paths []string, opt Options) ([]Command, []string, error) {
-		cmds, notes := batch(runner, project, prefix, paths, opt.MaxArgChars)
+func positional(prefix []string, extraBeforeFiles bool, note string) func(string, string, string, []string, []string, []string, Options) ([]Command, []string, error) {
+	return func(project, runner, _ string, paths, runnerArgs, runnerEnv []string, opt Options) ([]Command, []string, error) {
+		pre, suf := prefix, runnerArgs
+		if extraBeforeFiles {
+			// `node --test` requires Node's own options (--conditions, --import...) before test file operands (nodedyn.Args).
+			pre, suf = append(slices.Clone(prefix), runnerArgs...), nil
+		}
+		cmds, notes := batchWith(runner, project, pre, paths, suf, runnerEnv, opt.MaxArgChars)
 		if note != "" {
 			notes = append(notes, note)
 		}
@@ -273,26 +398,42 @@ func positional(prefix []string, note string) func(string, string, []string, Opt
 
 var specs = map[string]spec{
 	"vitest": {whole: []string{"npx", "vitest", "run"},
-		build: positional([]string{"npx", "vitest", "run"},
+		build: positional([]string{"npx", "vitest", "run"}, false,
 			"vitest: the argument is a substring of the path, so a.test.ts also matches aa.test.ts (over-selection, safe)")},
 	"jest": {whole: []string{"npx", "jest"},
-		build: positional([]string{"npx", "jest", "--runTestsByPath"}, "")},
+		build: positional([]string{"npx", "jest", "--runTestsByPath"}, false, "")},
 	"mocha": {whole: []string{"npx", "mocha"}, globby: true,
-		build: positional([]string{"npx", "mocha"}, "")},
+		build: positional([]string{"npx", "mocha"}, false, "")},
 	"ava": {whole: []string{"npx", "ava"}, globby: true,
-		build: positional([]string{"npx", "ava"}, "")},
+		build: positional([]string{"npx", "ava"}, false, "")},
 	"node-test": {whole: []string{"node", "--test"}, globby: true,
-		build: positional([]string{"node", "--test"}, "node --test: positional arguments are globs (Node >= 21); the selected paths contain no glob characters")},
+		build: positional([]string{"node", "--test"}, true, "node --test: positional arguments are globs (Node >= 21); the selected paths contain no glob characters")},
 	"playwright": {whole: []string{"npx", "playwright", "test"}, build: buildPlaywright},
+	"bun":        {whole: []string{"bun", "test"}, build: buildBun},
+}
+
+// buildBun escapes regex metacharacters in file paths cleanly because `bun test` treats positional filters as regular
+// expressions matched against test file paths (Windows may use "\", so "/" becomes [\\/]).
+func buildBun(project, runner, _ string, paths, runnerArgs, runnerEnv []string, opt Options) ([]Command, []string, error) {
+	args := make([]string, len(paths))
+	for i, p := range paths {
+		q := strings.ReplaceAll(regexp.QuoteMeta(p), "/", `[\\/]`)
+		if strings.HasPrefix(q, "-") {
+			q = "[-]" + q[1:]
+		}
+		args[i] = q
+	}
+	cmds, notes := batchWith(runner, project, []string{"bun", "test"}, args, runnerArgs, runnerEnv, opt.MaxArgChars)
+	return cmds, append(notes, "bun: the argument is a regex (QuoteMeta'd, unanchored): may over-select"), nil
 }
 
 // buildPlaywright: prefers positional arguments. The argument is a regex matched against the absolute path of the test file (Windows uses "\"),
 // so each "/" becomes [\\/]. --test-list (Playwright ≥ 1.56) does not say what its paths are relative to: a line that does not match makes
 // Playwright run 0 tests (a silent miss), so it is only used when the list is too long, with a note, and each line is a path relative to
 // the project exactly as --list prints it.
-func buildPlaywright(project, runner string, paths []string, opt Options) ([]Command, []string, error) {
+func buildPlaywright(project, runner, setup string, paths, runnerArgs, runnerEnv []string, opt Options) ([]Command, []string, error) {
 	args := make([]string, len(paths))
-	total := 0
+	total := argLen(runnerArgs)
 	for i, p := range paths {
 		args[i] = strings.ReplaceAll(regexp.QuoteMeta(p), "/", `[\\/]`)
 		total += len(args[i]) + 1
@@ -301,14 +442,15 @@ func buildPlaywright(project, runner string, paths []string, opt Options) ([]Com
 		if err := os.MkdirAll(opt.ListDir, 0o755); err != nil {
 			return nil, nil, err
 		}
-		file := filepath.Join(opt.ListDir, "playwright-"+sanitize(project)+".txt")
+		file := filepath.Join(opt.ListDir, "playwright-"+sanitize(project)+setupSlug(setup)+shardSlug(opt)+".txt")
 		if err := os.WriteFile(file, []byte(strings.Join(paths, "\n")+"\n"), 0o644); err != nil {
 			return nil, nil, err
 		}
-		return []Command{{Runner: runner, Project: project, Argv: []string{"npx", "playwright", "test", "--test-list", file}, ListFile: file}},
+		argv := append([]string{"npx", "playwright", "test", "--test-list", file}, runnerArgs...)
+		return []Command{{Runner: runner, Project: project, Argv: argv, Env: mergeEnv(runnerEnv), ListFile: file}},
 			[]string{"playwright: --test-list needs Playwright ≥ 1.56; paths in the file are relative to the project directory — check with --list that the test count is > 0"}, nil
 	}
-	cmds, notes := batch(runner, project, []string{"npx", "playwright", "test"}, args, opt.MaxArgChars)
+	cmds, notes := batchWith(runner, project, []string{"npx", "playwright", "test"}, args, runnerArgs, runnerEnv, opt.MaxArgChars)
 	return cmds, append(notes, "playwright: the argument is a regex (QuoteMeta'd, unanchored): may over-select"), nil
 }
 
@@ -319,12 +461,9 @@ func maxArgs(opt Options) int {
 	return 8000
 }
 
-// batch splits args into batches so that the command-line length is <= max (an over-long argument still gets its own batch and is not dropped).
-func batch(runner, project string, prefix, args []string, max int) ([]Command, []string) {
-	base := 0
-	for _, a := range prefix {
-		base += len(a) + 1
-	}
+// batchWith splits args into batches so that the command-line length is <= max (an over-long argument still gets its own batch and is not dropped).
+func batchWith(runner, project string, prefix, args, suffix, env []string, max int) ([]Command, []string) {
+	base := argLen(prefix) + argLen(suffix)
 	var groups [][]string
 	var cur []string
 	size := base
@@ -340,9 +479,14 @@ func batch(runner, project string, prefix, args []string, max int) ([]Command, [
 	if len(cur) > 0 {
 		groups = append(groups, cur)
 	}
+	mergedEnv := mergeEnv(env)
 	cmds := make([]Command, 0, len(groups))
 	for i, g := range groups {
-		c := Command{Runner: runner, Project: project, Argv: append(append([]string(nil), prefix...), g...)}
+		argv := make([]string, 0, len(prefix)+len(g)+len(suffix))
+		argv = append(argv, prefix...)
+		argv = append(argv, g...)
+		argv = append(argv, suffix...)
+		c := Command{Runner: runner, Project: project, Argv: argv, Env: slices.Clone(mergedEnv)}
 		if len(groups) > 1 {
 			c.Batch, c.Batches = i+1, len(groups)
 			c.Note = "batched: session-scoped fixtures re-run in every batch; exit codes must be merged (take the largest error code)"
@@ -354,6 +498,142 @@ func batch(runner, project string, prefix, args []string, max int) ([]Command, [
 		notes = append(notes, fmt.Sprintf("%s/%s: split into %d batches because the command line exceeds %d characters; batching changes session-scoped fixtures and how exit codes are merged", project, runner, len(groups), max))
 	}
 	return cmds, notes
+}
+
+func argLen(args []string) int {
+	n := 0
+	for _, a := range args {
+		n += len(a) + 1
+	}
+	return n
+}
+
+func setupKey(t model.SelectedTest) string {
+	if len(t.RunnerArgs) == 0 && len(t.RunnerEnv) == 0 && t.Launcher == "" {
+		return ""
+	}
+	return "l\x1f" + t.Launcher + "\x00a\x1f" + strings.Join(t.RunnerArgs, "\x1f") + "\x00e\x1f" + strings.Join(t.RunnerEnv, "\x1f")
+}
+
+func setupSlug(sk string) string {
+	if sk == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte(sk))
+	return "-" + hex.EncodeToString(h[:])[:8]
+}
+
+func shardSlug(opt Options) string {
+	if opt.ShardTotal <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("-shard-%d-of-%d", opt.ShardIndex, opt.ShardTotal)
+}
+
+func isDedicatedRunner(r string) bool {
+	switch r {
+	case "cargo", "dotnet", "go",
+		jvm.RunnerMaven, jvm.RunnerGradle, jvm.RunnerSbt, jvm.RunnerMill,
+		php.RunnerPHPUnit, php.RunnerPest,
+		swift.Runner,
+		cpp.CTestRunner, cpp.MesonRunner,
+		dart.RunnerDart, dart.RunnerFlutter,
+		zig.RunnerZigBuild, zig.RunnerZigTest,
+		elixir.RunnerMix,
+		"rspec", "rails", "minitest", "rake", ruby.RunnerCucumber,
+		"pytest", "django", "unittest":
+		return true
+	}
+	return false
+}
+
+// unrepresentableSelectionNote checks the full unsharded selection for any unsupported runner or unrepresentable PHP
+// unit before sharding or matrix construction, ensuring every shard and --matrix-json agree 100% on TierFull fallbacks.
+func unrepresentableSelectionNote(tests []model.SelectedTest, opt Options) string {
+	type uk struct{ project, runner string }
+	var unknown []uk
+	seenUnknown := map[uk]bool{}
+	var phpTests []model.SelectedTest
+	for _, t := range tests {
+		if t.Runner == php.RunnerPHPUnit || t.Runner == php.RunnerPest {
+			phpTests = append(phpTests, t)
+			continue
+		}
+		if isDedicatedRunner(t.Runner) {
+			continue
+		}
+		if _, ok := specs[t.Runner]; !ok {
+			k := uk{cleanProject(t.Project), t.Runner}
+			if !seenUnknown[k] {
+				seenUnknown[k] = true
+				unknown = append(unknown, k)
+			}
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Slice(unknown, func(i, j int) bool {
+			if unknown[i].project != unknown[j].project {
+				return unknown[i].project < unknown[j].project
+			}
+			return unknown[i].runner < unknown[j].runner
+		})
+		return fmt.Sprintf("runner %q (project %s) is not supported: run the full suite", unknown[0].runner, unknown[0].project)
+	}
+	if len(phpTests) > 0 {
+		checkOpt := opt
+		if checkOpt.MaxArgChars <= 0 {
+			checkOpt.MaxArgChars = defaultMaxArgChars
+		}
+		if checkOpt.NoRunnerArgs {
+			cp := slices.Clone(phpTests)
+			for i := range cp {
+				cp[i].RunnerArgs = nil
+				cp[i].RunnerEnv = nil
+			}
+			phpTests = cp
+		}
+		if _, _, ok := phpCommands(phpTests, checkOpt); !ok {
+			return "PHP project does not have a representable runner command: run the full suite"
+		}
+	}
+	return ""
+}
+
+// mergeEnv combines KEY=VALUE slices, deduplicating by variable name (last occurrence wins) while preserving first-seen order.
+func mergeEnv(base []string, extra ...string) []string {
+	all := make([]string, 0, len(base)+len(extra))
+	all = append(all, base...)
+	all = append(all, extra...)
+	if len(all) == 0 {
+		return nil
+	}
+	pos := map[string]int{}
+	var out []string
+	for _, kv := range all {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if idx, exists := pos[k]; exists {
+			out[idx] = kv
+		} else {
+			pos[k] = len(out)
+			out = append(out, kv)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func splitAtToken(args []string, sep string) (before, after []string) {
+	for i, a := range args {
+		if a == sep {
+			return args[:i], args[i:]
+		}
+	}
+	return args, nil
 }
 
 func cleanProject(p string) string {
