@@ -829,3 +829,24 @@ func TestCargoRunOutput(t *testing.T) {
 		t.Fatalf("why = %q", why)
 	}
 }
+
+func TestRepoSourceFile(t *testing.T) {
+	for _, tc := range []struct {
+		p    string
+		want bool
+	}{
+		{"/home/u/target/repo/src/lib.rs", true}, // repository checked out under a directory named target
+		{"/home/u/target/repo/crates/a/src/x.rs", true},
+		{"/home/u/target/repo/vendor/dep/src/lib.rs", false},
+		{"/home/u/target/repo/target/debug/build/x/out/gen.rs", false},
+		{"/home/u/target/repo/Cargo.toml", false},
+		{"/elsewhere/src/lib.rs", false},
+	} {
+		if got := repoSourceFile(tc.p, "/home/u/target/repo"); got != tc.want {
+			t.Errorf("repoSourceFile(%q) = %v, want %v", tc.p, got, tc.want)
+		}
+	}
+	if !repoSourceFile("/real/vendor/repo/src/lib.rs", "/link/repo", "/real/vendor/repo") {
+		t.Error("real root under vendor/ must keep its sources")
+	}
+}

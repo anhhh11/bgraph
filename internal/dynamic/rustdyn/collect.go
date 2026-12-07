@@ -269,7 +269,7 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 			return
 		}
 		files[p] = true
-		if strings.HasSuffix(p, ".rs") && !strings.Contains("/"+p+"/", "/vendor/") && !strings.Contains("/"+p+"/", "/target/") {
+		if repoSourceFile(p, root, realRoot) {
 			dirs[slash(filepath.Dir(filepath.FromSlash(p)))] = true
 		}
 	}
@@ -709,4 +709,22 @@ func (t *tailBuffer) String() string {
 		b = b[len(b)-8192:]
 	}
 	return string(bytes.ToValidUTF8(b, []byte("?")))
+}
+
+// repoSourceFile reports whether p (a compiled file inside the repository, absolute, forward slashes) is a `.rs` source of
+// the repository's own: not under a vendor/ or target/ directory of the repository. Only the part of p inside the repository
+// (roots: its root and real root) counts, so a repository checked out under a directory named target or vendor keeps its
+// sources.
+func repoSourceFile(p string, roots ...string) bool {
+	if !strings.HasSuffix(p, ".rs") {
+		return false
+	}
+	for _, r := range roots {
+		if r == "" || !within(p, r) {
+			continue
+		}
+		rel := "/" + strings.TrimPrefix(p[len(strings.TrimSuffix(r, "/")):], "/")
+		return !strings.Contains(rel, "/vendor/") && !strings.Contains(rel, "/target/")
+	}
+	return false
 }
