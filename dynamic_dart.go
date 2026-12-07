@@ -201,7 +201,8 @@ func (ix *Index) applyDartTests(ctx context.Context, in selector.Input, res sele
 		}
 	}
 	// Real compiler check: any body-only changed Dart file that does not compile at head breaks every importing test at load time.
-	if cwhy := dartdyn.CompileCheck(ctx, dartPath, ix.repo.Root, in.HeadTree, changed); cwhy != "" {
+	flutterForCheck := func() (string, error) { return ix.flutterExe(in.Rules) }
+	if cwhy := dartdyn.CompileCheck(ctx, dartPath, flutterForCheck, ix.repo.Root, in.HeadTree, changed); cwhy != "" {
 		return dartSkip(sel, res.UnitEco, cwhy)
 	}
 

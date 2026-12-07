@@ -2,6 +2,7 @@ package dartdyn
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,10 +10,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/qxbao/bgraph/internal/tree"
 )
 
 // fakeRunnerSrc is a dart/flutter stand-in: `run test --version` logs "prepare <package dir>" (and fails when
-// FAKE_PREP_FAIL=1); `test ... <file>` logs "start" and "end" around a short sleep, so the test can see overlaps.
+// FAKE_PREP_FAIL=1); `test ... <file>` logs "start" and "end" around a short sleep, so the test can see overlaps;
+// `analyze ... <file>` logs "analyze <own path> <file>" and reports no diagnostic.
 const fakeRunnerSrc = `package main
 
 import (
@@ -41,6 +45,11 @@ func main() {
 			fmt.Println("Resolving dependencies... failed")
 			os.Exit(1)
 		}
+		return
+	}
+	if len(a) > 0 && a[0] == "analyze" {
+		exe, _ := filepath.Abs(os.Args[0])
+		log("analyze " + filepath.ToSlash(exe) + " " + filepath.ToSlash(a[len(a)-1]))
 		return
 	}
 	if len(a) > 0 && a[0] == "test" {
@@ -163,5 +172,84 @@ func TestCollectPreparesDartAndSerializesFlutterPackages(t *testing.T) {
 		if strings.HasPrefix(l, "start_dpkg") {
 			t.Errorf("unit of a package that failed to prepare ran: %s", l)
 		}
+	}
+}
+
+func copyExe(t *testing.T, src, dst string) {
+	t.Helper()
+	b, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A changed file of a Flutter package is analyzed with the Dart SDK bundled with Flutter; other files with the configured dart.
+func TestCompileCheckUsesFlutterDartForFlutterPackages(t *testing.T) {
+	fake := buildFakeRunner(t)
+	exe := ""
+	if runtime.GOOS == "windows" {
+		exe = ".exe"
+	}
+	tools := t.TempDir()
+	plainDart := filepath.Join(tools, "dart-sdk", "bin", "dart"+exe)
+	copyExe(t, fake, plainDart)
+	flutterRoot := filepath.Join(tools, "flutter")
+	flutterExe := filepath.Join(flutterRoot, "bin", "flutter")
+	bundled := filepath.Join(flutterRoot, "bin", "cache", "dart-sdk", "bin", "dart"+exe)
+	copyExe(t, fake, bundled)
+
+	root := t.TempDir()
+	files := map[string]string{
+		"pubspec.yaml":     "name: core\n",
+		"lib/math.dart":    "int add(int a, int b) {\n  return a + b;\n}\n",
+		"app/pubspec.yaml": "name: app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+		"app/lib/w.dart":   "int w() {\n  return 1;\n}\n",
+	}
+	for rel, s := range files {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	head := tree.NewMapTree(files)
+	ch := []Changed{{Path: "lib/math.dart", Kind: KindLines}, {Path: "app/lib/w.dart", Kind: KindLines}}
+	logFile := filepath.Join(t.TempDir(), "calls.log")
+	t.Setenv("FAKE_LOG", logFile)
+	flutterOK := func() (string, error) { return flutterExe, nil }
+
+	if why := CompileCheck(context.Background(), plainDart, flutterOK, root, head, ch); why != "" {
+		t.Fatalf("CompileCheck = %q", why)
+	}
+	log := strings.Join(readLog(t, logFile), "\n")
+	if !strings.Contains(log, "analyze_"+filepath.ToSlash(plainDart)+"_lib/math.dart") {
+		t.Errorf("lib/math.dart not analyzed by the configured dart:\n%s", log)
+	}
+	if !strings.Contains(log, "analyze_"+filepath.ToSlash(bundled)+"_app/lib/w.dart") {
+		t.Errorf("app/lib/w.dart not analyzed by Flutter's dart:\n%s", log)
+	}
+
+	flutterOnly := ch[1:]
+	if why := CompileCheck(context.Background(), plainDart, func() (string, error) { return "", errors.New("flutter not found") },
+		root, head, flutterOnly); !strings.Contains(why, "flutter is not available") {
+		t.Errorf("no flutter: why = %q", why)
+	}
+	if err := os.Remove(bundled); err != nil {
+		t.Fatal(err)
+	}
+	if why := CompileCheck(context.Background(), plainDart, flutterOK, root, head, flutterOnly); !strings.Contains(why, "no Dart SDK bundled") {
+		t.Errorf("no bundled dart: why = %q", why)
+	}
+	orphan := tree.NewMapTree(map[string]string{"lib/math.dart": files["lib/math.dart"]})
+	if why := CompileCheck(context.Background(), plainDart, flutterOK, root, orphan, ch[:1]); !strings.Contains(why, "pubspec.yaml") {
+		t.Errorf("no pubspec: why = %q", why)
 	}
 }

@@ -297,16 +297,16 @@ func TestCompileCheck(t *testing.T) {
 	if err := os.WriteFile(libPath, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ht := tree.NewMapTree(map[string]string{"lib/math.dart": content})
+	ht := tree.NewMapTree(map[string]string{"pubspec.yaml": "name: app\n", "lib/math.dart": content})
 	ch := []Changed{{Path: "lib/math.dart", Kind: KindLines}}
 
 	// Empty dartExe refuses fail-closed.
-	if why := CompileCheck(context.Background(), "", root, ht, ch); !strings.Contains(why, "not available") {
+	if why := CompileCheck(context.Background(), "", nil, root, ht, ch); !strings.Contains(why, "not available") {
 		t.Fatalf("empty dartExe why = %q", why)
 	}
 	// Disk mismatch against headTree refuses fail-closed without running dart.
-	staleHead := tree.NewMapTree(map[string]string{"lib/math.dart": "int add(int a, int b) {\n  return a;\n}\n"})
-	if why := CompileCheck(context.Background(), "unused-dart", root, staleHead, ch); !strings.Contains(why, "differs from head tree") {
+	staleHead := tree.NewMapTree(map[string]string{"pubspec.yaml": "name: app\n", "lib/math.dart": "int add(int a, int b) {\n  return a;\n}\n"})
+	if why := CompileCheck(context.Background(), "unused-dart", nil, root, staleHead, ch); !strings.Contains(why, "differs from head tree") {
 		t.Fatalf("disk mismatch why = %q", why)
 	}
 	// firstAnalyzeError parsing.

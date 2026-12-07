@@ -296,3 +296,33 @@ func TestClassifyUnreadableWorkspaceRoot(t *testing.T) {
 		t.Fatalf("a member whose root is unknown widens the enclosing package's tree: %+v", ws)
 	}
 }
+
+func TestPackageOf(t *testing.T) {
+	tr := tree.NewMapTree(map[string]string{
+		"pubspec.yaml":            "name: root\n",
+		"lib/a.dart":              "",
+		"app/pubspec.yaml":        "name: app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+		"app/lib/src/w.dart":      "",
+		"bad/pubspec.yaml":        "name: [\n",
+		"bad/lib/b.dart":          "",
+		"tool/x/pubspec.yaml":     "name: x\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\n",
+		"tool/x/test/x_test.dart": "",
+	})
+	for _, c := range []struct {
+		f, dir      string
+		flutter, ok bool
+	}{
+		{"lib/a.dart", ".", false, true},
+		{"app/lib/src/w.dart", "app", true, true},
+		{"tool/x/test/x_test.dart", "tool/x", true, true},
+		{"bad/lib/b.dart", "bad", false, false},
+	} {
+		dir, fl, ok := PackageOf(tr, c.f)
+		if dir != c.dir || fl != c.flutter || ok != c.ok {
+			t.Errorf("PackageOf(%s) = %q, %v, %v; want %q, %v, %v", c.f, dir, fl, ok, c.dir, c.flutter, c.ok)
+		}
+	}
+	if _, _, ok := PackageOf(tree.NewMapTree(map[string]string{"lib/a.dart": ""}), "lib/a.dart"); ok {
+		t.Error("file without pubspec.yaml: ok")
+	}
+}

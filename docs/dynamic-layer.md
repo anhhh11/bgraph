@@ -1654,7 +1654,10 @@ Per selection; any refusal keeps the static selection with a `dynamic_skipped` w
      annotated functions, and the opening `{` and closing `}` lines themselves.
 5. **Compile check** (`dart analyze --format=machine --no-fatal-warnings`): every changed library file
    accepted by the body guard is verified byte-for-byte against the working tree and checked with the configured `dart`
-   executable. Dart compiles and type-checks an entire library before executing any importing test, so any `ERROR|`
+   executable — or, for a file of a Flutter package (its nearest `pubspec.yaml` depends on the Flutter SDK), with the Dart
+   SDK bundled with the configured `flutter` (`bin/cache/dart-sdk/bin/dart`, else `bin/dart`), the SDK its tests run on and
+   the only one that knows `dart:ui`; a file without a readable enclosing `pubspec.yaml`, or a Flutter file without that
+   SDK, refuses. Dart compiles and type-checks an entire library before executing any importing test, so any `ERROR|`
    diagnostic (syntax error, undefined identifier, type error — even in an unexecuted function body), disk/head mismatch, or
    analyzer failure refuses narrowing.
 6. **Instrumented check**, per unit: when a unit's record lists a changed library file in `Deps` without a `line_cov` table
