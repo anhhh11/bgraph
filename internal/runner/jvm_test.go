@@ -101,3 +101,32 @@ func TestMillCommands(t *testing.T) {
 		t.Fatalf("windows whole mill = %+v", winWhole.Commands)
 	}
 }
+
+// Mill targets come from the unit's test objects (test, it...), and [runner_args] / [runner_env] apply to sbt and Mill.
+func TestMillTestObjectsAndRunnerArgs(t *testing.T) {
+	withGOOS(t, "linux")
+	cfg := jvm.LaunchConfig("build.mill", "")
+	app := millTest(".", ":app", "app", cfg, false)
+	app.TestModules = []string{"test", "it"}
+	legacy := millTest(".", ":lib", "lib", cfg, false) // no TestModules: falls back to <module>.test
+	p := plan(t, app, legacy)
+	if len(p.Commands) != 1 || !reflect.DeepEqual(p.Commands[0].Argv, []string{"mill", "app.it", "app.test", "lib.test"}) {
+		t.Fatalf("mill = %+v", p.Commands)
+	}
+
+	withArgs := func(s model.SelectedTest) model.SelectedTest {
+		s.RunnerArgs = []string{"--jobs", "2"}
+		s.RunnerEnv = []string{"JAVA_OPTS=-Xmx2g"}
+		return s
+	}
+	m := plan(t, withArgs(app))
+	if len(m.Commands) != 1 || !reflect.DeepEqual(m.Commands[0].Argv, []string{"mill", "--jobs", "2", "app.it", "app.test"}) ||
+		!reflect.DeepEqual(m.Commands[0].Env, []string{"JAVA_OPTS=-Xmx2g"}) {
+		t.Fatalf("mill with runner args = %+v", m.Commands)
+	}
+	s := plan(t, withArgs(sbtTest(".", ":core", "core", jvm.LaunchConfig("build.sbt", ""), false)))
+	if len(s.Commands) != 1 || !reflect.DeepEqual(s.Commands[0].Argv, []string{"sbt", "--jobs", "2", "core/test"}) ||
+		!reflect.DeepEqual(s.Commands[0].Env, []string{"JAVA_OPTS=-Xmx2g"}) {
+		t.Fatalf("sbt with runner args = %+v", s.Commands)
+	}
+}

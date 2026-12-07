@@ -93,7 +93,7 @@ const (
 )
 
 // AnalyzerVersion: bump whenever the analysis rules change to invalidate stored analysis snapshots.
-const AnalyzerVersion = "jvm-9"
+const AnalyzerVersion = "jvm-10"
 
 // Eco is the JVM ecosystem.
 type Eco struct {
@@ -183,6 +183,11 @@ type unit struct {
 	// workDirs are further directories the unit's tests run in (Gradle test { workingDir = rootDir }): test-source path literals
 	// are resolved against them too.
 	workDirs []string
+	// testMods: Mill only, the names of the module's test submodules (run as <module>.<name>).
+	testMods []string
+	// noTests: the unit is part of the graph (it owns files, other units depend on it) but runs no test: a Mill module
+	// with no nested test object.
+	noTests bool
 	// whole marks an opaque fallback unit whose subprojects/tests could not be enumerated statically.
 	whole bool
 }
@@ -273,8 +278,11 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 	}
 	for _, u := range units {
 		a.Projects = append(a.Projects, eco.Project{Eco: Name, Dir: u.dir, Name: u.pkg})
+		if u.noTests {
+			continue
+		}
 		a.Tests = append(a.Tests, model.TestUnit{Eco: Name, ID: u.id, Project: u.dir, Files: []string{u.node}, Runner: u.kind,
-			Whole: u.whole, Package: u.pkg, Config: u.config})
+			Whole: u.whole, Package: u.pkg, Config: u.config, TestModules: u.testMods})
 	}
 	e.prefetchLiterals(t, units)
 	owners, nearOf := b.own(units)
@@ -392,9 +400,6 @@ func (b *builder) own(units []*unit) (map[string][]*unit, map[string]func(string
 			if skipFile(f) {
 				continue
 			}
-			if (kind == RunnerSbt || kind == RunnerMill) && inForeignSubtree(f, foreign) {
-				continue
-			}
 			ud := near(path.Dir(f))
 			if ud == "" {
 				continue
@@ -402,6 +407,12 @@ func (b *builder) own(units []*unit) (map[string][]*unit, map[string]func(string
 			rel := f
 			if ud != "." {
 				rel = strings.TrimPrefix(f, ud+"/")
+			}
+			// An sbt/Mill build root does not claim another ecosystem's subtree (a frontend app next to the modules), but a
+			// foreign manifest inside a module's source tree (src/main/resources/webapp/package.json, src/main/native/CMakeLists.txt)
+			// is part of that module.
+			if (kind == RunnerSbt || kind == RunnerMill) && foreignOutsideSrc(f, ud, foreign) {
+				continue
 			}
 			if outputDir(kind, rel) {
 				continue
@@ -411,14 +422,14 @@ func (b *builder) own(units []*unit) (map[string][]*unit, map[string]func(string
 				continue
 			}
 			base := path.Base(f)
-			role := fileRole(rel)
+			role := fileRole(byDir[ud], rel)
 			for _, u := range byDir[ud] {
 				b.edge(u.node, f, model.EdgeImplicit, "module file")
 				owners[f] = append(owners[f], u)
 			}
 			b.role(f, role)
 			// .scala and .groovy test literals are wired via wireScannedSources (using LexScala/LexGroovy); keep .java/.kt here.
-			if b.lits != nil && testSource(rel) && path.Ext(f) != ".scala" && path.Ext(f) != ".groovy" {
+			if b.lits != nil && unitTestSource(byDir[ud], rel) && path.Ext(f) != ".scala" && path.Ext(f) != ".groovy" {
 				b.testLiterals(f, ud, byDir[ud], near)
 			}
 			// Shared with nested units: not under src/ (unless the unit compiles nothing from there and the file is no code), not a
@@ -479,11 +490,20 @@ func (b *builder) testLiteralsFromList(f, ud string, us []*unit, near func(strin
 
 var sourceExts = map[string]bool{".java": true, ".kt": true, ".kts": true, ".scala": true, ".groovy": true, ".gradle": true, ".clj": true}
 
-// fileRole: java-like files under src/test (or src/*Test*, src/it) are tests, other source files are sources, everything else data.
-func fileRole(rel string) model.Role {
-	ext := path.Ext(rel)
-	if !sourceExts[ext] {
+// fileRole: java-like files of a test source set are tests, other source files are sources, everything else data. rel is
+// relative to the directory of units us (all of one kind). Maven, Gradle and sbt use the src/<set>/ layout: a set named test
+// or it, or one containing "test" (jvmTest, androidTest, integrationTest; not testFixtures) is a test set. Mill puts the
+// sources of a module directly under src/ (src/<package>/...) and its test modules in <module>/<test object>/, so only the
+// module's test object directories make a test.
+func fileRole(us []*unit, rel string) model.Role {
+	if !sourceExts[path.Ext(rel)] {
 		return model.RoleData
+	}
+	if len(us) > 0 && us[0].kind == RunnerMill {
+		if millTestRel(us, rel) {
+			return model.RoleTest
+		}
+		return model.RoleSource
 	}
 	if strings.HasPrefix(rel, "src/") {
 		set, _, _ := strings.Cut(strings.TrimPrefix(rel, "src/"), "/")
@@ -492,11 +512,25 @@ func fileRole(rel string) model.Role {
 			return model.RoleTest
 		}
 	}
-	// Mill layout: <module>/test/src/... or <module>/it/src/...
-	if strings.HasPrefix(rel, "test/") || strings.HasPrefix(rel, "it/") {
-		return model.RoleTest
-	}
 	return model.RoleSource
+}
+
+// millTestRel: rel (relative to the Mill module directory of us) is under one of the module's test object directories.
+func millTestRel(us []*unit, rel string) bool {
+	first, _, ok := strings.Cut(rel, "/")
+	if !ok {
+		return false
+	}
+	return slices.ContainsFunc(us, func(u *unit) bool { return slices.Contains(u.testMods, first) })
+}
+
+// unitTestSource is testSource for files owned by units us (all of one kind): for Mill, a source file under one of the
+// module's test object directories.
+func unitTestSource(us []*unit, rel string) bool {
+	if len(us) > 0 && us[0].kind == RunnerMill {
+		return isLiteralSourceExt(path.Ext(rel)) && millTestRel(us, rel)
+	}
+	return testSource(rel)
 }
 
 // scopeWiden builds the widening of a shared-build-definition change: every JVM unit within root (full when root is the repo root).

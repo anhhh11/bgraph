@@ -77,18 +77,6 @@ func foreignSubtreeDirs(t tree.Tree) map[string]bool {
 	return foreign
 }
 
-func inForeignSubtree(p string, foreign map[string]bool) bool {
-	if len(foreign) == 0 {
-		return false
-	}
-	for d := path.Dir(p); d != "." && d != "/" && d != ""; d = path.Dir(d) {
-		if foreign[d] {
-			return true
-		}
-	}
-	return false
-}
-
 func scanScalaOrGroovy(t tree.Tree, sc eco.Scanner, p string) (model.ScanResult, bool) {
 	ext := path.Ext(p)
 	if ext != ".scala" && ext != ".groovy" {
@@ -143,10 +131,8 @@ func (b *builder) wireScannedSources(ctx context.Context, sc eco.Scanner, units 
 		}
 		canReach[u.node] = vis
 	}
-	allowedEdge := func(fromFile, toFile string) bool {
-		if fromFile == toFile {
-			return false
-		}
+	// ownersReach: a unit owning fromFile reaches a unit owning toFile.
+	ownersReach := func(fromFile, toFile string) bool {
 		for _, uf := range owners[fromFile] {
 			reach := canReach[uf.node]
 			for _, ut := range owners[toFile] {
@@ -157,6 +143,7 @@ func (b *builder) wireScannedSources(ctx context.Context, sc eco.Scanner, units 
 		}
 		return false
 	}
+	allowedEdge := func(fromFile, toFile string) bool { return fromFile != toFile && ownersReach(fromFile, toFile) }
 
 	type scannedFile struct {
 		path string
@@ -209,14 +196,21 @@ func (b *builder) wireScannedSources(ctx context.Context, sc eco.Scanner, units 
 		for _, pk := range res.JVM.Packages {
 			byPkg[pk] = append(byPkg[pk], f)
 		}
-		// If f is a test source (including Spock specs), resolve its scanned string literals against owning units.
-		isTest := b.a.Roles[f] == model.RoleTest
-		if isTest && len(res.JVM.Strings) > 0 {
+		// If f is a test source of an owning unit (a test source set, testFixtures included, as for .java/.kt; or a Spock spec), resolve
+		// its scanned string literals against those units.
+		if len(res.JVM.Strings) > 0 {
 			byKind := map[string][]*unit{}
 			for _, u := range us {
 				byKind[u.kind] = append(byKind[u.kind], u)
 			}
 			for kind, kus := range byKind {
+				rel := f
+				if kus[0].dir != "." {
+					rel = strings.TrimPrefix(f, kus[0].dir+"/")
+				}
+				if b.a.Roles[f] != model.RoleTest && !unitTestSource(kus, rel) {
+					continue
+				}
 				if near := nearOf[kind]; near != nil {
 					b.testLiteralsFromList(f, kus[0].dir, kus, near, res.JVM.Strings)
 				}
@@ -224,18 +218,65 @@ func (b *builder) wireScannedSources(ctx context.Context, sc eco.Scanner, units 
 		}
 	}
 
+	// Same-package wiring goes through one virtual node per (package, owning units) group: a file depends on the group node and
+	// the node on every main file of the group. allowedEdge only looks at the owners of both ends, so a group is allowed or not
+	// as a whole, and the edges stay linear in the package size instead of quadratic. A group of one file keeps a direct edge.
+	type pkgGroup struct {
+		node    string
+		rep     string
+		targets []string
+		wired   bool
+	}
+	pkgGroups := map[string][]*pkgGroup{}
+	groupsOf := func(pk string) []*pkgGroup {
+		if gs, ok := pkgGroups[pk]; ok {
+			return gs
+		}
+		var gs []*pkgGroup
+		byOwners := map[string]*pkgGroup{}
+		for _, target := range byPkg[pk] {
+			if b.a.Roles[target] == model.RoleTest {
+				continue
+			}
+			ids := make([]string, 0, len(owners[target]))
+			for _, u := range owners[target] {
+				ids = append(ids, u.id)
+			}
+			slices.Sort(ids)
+			key := strings.Join(ids, ",")
+			g := byOwners[key]
+			if g == nil {
+				g = &pkgGroup{node: "<jvm-pkg:" + pk + "@" + key + ">", rep: target}
+				byOwners[key] = g
+				gs = append(gs, g)
+			}
+			g.targets = append(g.targets, target)
+		}
+		pkgGroups[pk] = gs
+		return gs
+	}
 	// Wire file-to-file EdgeImport edges across same-package definitions (main sources) and explicit imports.
 	for _, sf := range scanned {
 		from := sf.path
 		if sf.res.JVM != nil {
 			// Same-package files in reachable/same module (e.g. FooSpec.scala using Foo.scala in package com.acme without explicit import).
 			for _, pk := range sf.res.JVM.Packages {
-				for _, target := range byPkg[pk] {
-					if target == from || b.a.Roles[target] == model.RoleTest {
+				for _, g := range groupsOf(pk) {
+					if len(g.targets) == 1 {
+						if allowedEdge(from, g.rep) {
+							b.edge(from, g.rep, model.EdgeImport, "package "+pk)
+						}
 						continue
 					}
-					if allowedEdge(from, target) {
-						b.edge(from, target, model.EdgeImport, "package "+pk)
+					if !ownersReach(from, g.rep) {
+						continue
+					}
+					b.edge(from, g.node, model.EdgeImport, "package "+pk)
+					if !g.wired {
+						g.wired = true
+						for _, target := range g.targets {
+							b.edge(g.node, target, model.EdgeImport, "package "+pk)
+						}
 					}
 				}
 			}
@@ -280,4 +321,26 @@ func (b *builder) wireScannedSources(ctx context.Context, sc eco.Scanner, units 
 		}
 	}
 	return nil
+}
+
+// foreignOutsideSrc: f is in a foreign subtree (foreignSubtreeDirs) that is not inside the source tree of its unit directory
+// ud. A foreign directory whose path below ud has a src segment (core/src/main/resources/webapp, Mill's core/test/src/native)
+// holds resources or native sources of the unit, so the unit keeps them; any other foreign ancestor excludes f.
+func foreignOutsideSrc(f, ud string, foreign map[string]bool) bool {
+	if len(foreign) == 0 {
+		return false
+	}
+	for d := path.Dir(f); d != "." && d != "/" && d != "" && d != ud; d = path.Dir(d) {
+		if !foreign[d] {
+			continue
+		}
+		rel := d
+		if ud != "." {
+			rel = strings.TrimPrefix(d, ud+"/")
+		}
+		if !slices.Contains(strings.Split(rel, "/"), "src") {
+			return true
+		}
+	}
+	return false
 }

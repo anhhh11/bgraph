@@ -43,11 +43,17 @@ and test-fixture path literals without risking silent misses. POMs, Gradle scrip
   without coupling unrelated siblings.
 - **Mill builds.** Each `build.mill`, `build.mill.scala` or Mill `build.sc` defines a Mill build. Nested `object` definitions
   extending `*Module` (`ScalaModule`, `JavaModule`, `KotlinModule`, `SbtModule`, ...) become module units (`mill::core`,
-  `mill::service:api`) with inter-module edges from `def moduleDeps = Seq(...)`. Builds using `Cross[...]`, `$file` imports,
-  `package.mill` subfolder scripts or custom `millSourcePath` fail closed to a whole-build `mill::` unit (`__.test`).
+  `mill::service:api`) with inter-module edges from `def moduleDeps = Seq(...)`. A module is a test unit only when it has
+  nested test objects (`object test extends ScalaTests`, `object it ...`, any object extending a `*Tests` trait), and it runs
+  each of them; a module without one still owns its files and is reached through `moduleDeps`. Builds using `Cross[...]`,
+  `$file` imports, `package.mill` subfolder scripts or custom `millSourcePath` fail closed to a whole-build `mill::` unit
+  (`__.test`).
+- **sbt builds without a root `build.sbt`** (only `project/build.properties` and `project/*.scala`) run from the build root.
 - **Mixed Maven + Gradle + sbt + Mill + other ecosystems** in one repository: each unit kind is handled independently, and
   root-level `sbt`/`Mill` projects skip subdirectories that hold another ecosystem's manifest (`package.json`, `Cargo.toml`,
   `pyproject.toml`, `go.mod`, ...) and no JVM files, so a frontend or polyglot change never selects JVM units and vice versa.
+  Such a directory inside a module's source tree (`core/src/main/resources/webapp/package.json`, a JNI
+  `src/main/native/CMakeLists.txt`) stays part of the module.
 
 **File ownership.** A unit owns every file under its directory except:
 
@@ -72,8 +78,9 @@ documentation and harmless files (`LICENSE`, `.gitignore`, ...) are not shared. 
   `mill:<build dir>:<module path>`, where `<build dir>` is empty for a build at the repo root.
 - Test sources: files under `src/it/`, under `src/<set>/` whose name contains `test` in any case (`test`, `integrationTest`,
   Kotlin Multiplatform `jvmTest`, `commonTest`, Android `androidTest`, Scala `src/test/scala`, `src/test/scala-3`, Groovy
-  `src/test/groovy`), except `src/testFixtures/`, Mill `test/**` / `it/**` directories, and Groovy classes extending Spock's
-  `Specification`; `.java`, `.kt`, `.kts`, `.groovy`, `.scala`, `.gradle`, `.clj`.
+  `src/test/groovy`), except `src/testFixtures/`, and Groovy classes extending Spock's `Specification`. Mill modules keep their
+  sources directly under `src/` (a package directory there is never a source set): their test sources are the module's test
+  object directories (`test/**`, `it/**`, ...). Extensions: `.java`, `.kt`, `.kts`, `.groovy`, `.scala`, `.gradle`, `.clj`.
 
 **Per-class narrowing (dynamic layer).** Optional and off by default (`[dynamic_layer] ecosystems = ["jvm"]` in
 [bgraph.toml](../configuration.md), or `--dynamic`). `bgraph record --eco jvm` runs each Maven/Gradle test class in a fresh JVM
@@ -95,7 +102,7 @@ containing `.scala` or `.groovy` sources stay whole under narrowing so ScalaTest
   `/slashy/` and `$/dollar-slashy/$` literals, and Spock `Specification` suites), connecting files within a module and across
   reachable upstream modules;
 - files and directories named by **string literals of its test sources** (`.java`, `.kt`, `.groovy`, `.scala` under test source
-  sets, `src/testFixtures` and Mill `test/`) that it does not own, resolved against the module directory and against a Gradle
+  sets, `src/testFixtures` and Mill test object directories) that it does not own, resolved against the module directory and against a Gradle
   `test { workingDir = rootDir }` or literal directory. Literals inside nested Scala `/* /* ... */ */` comments, Scala symbol
   literals (`'sym`), interpolated `$` / GString expressions and regex literals are ignored.
 
@@ -175,13 +182,15 @@ build's directory.
 sbt api/test core/test
 ```
 
-**Mill** (one `<module>.test` target per selected module, or `__.test` for a whole build; uses `./mill` or `./millw` when present):
+**Mill** (one `<module>.<test object>` target per test object of each selected module, or `__.test` for a whole build; uses
+`./mill` or `./millw` when present):
 
 ```sh
-./millw app.test core.test
+./millw app.it app.test core.test
 ```
 
-Long task lists in Gradle, sbt and Mill are split into batches below the 8000-character command-line limit. Scope `none` emits no
+`[runner_args]` (`sbt`, `mill`) go before the tasks and `[runner_env]` sets the environment of the command. Long task lists in
+Gradle, sbt and Mill are split into batches below the 8000-character command-line limit. Scope `none` emits no
 command; `full` emits no selective command.
 
 ## Known gaps and over-selection

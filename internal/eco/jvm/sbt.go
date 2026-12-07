@@ -982,7 +982,9 @@ func (m *sbtModel) analyze(b *builder) []*unit {
 	var units []*unit
 	for _, sb := range m.builds {
 		b.sbtRoots[sb.dir] = true
-		cfg := LaunchConfig(sb.rootFile, "")
+		// The launch configuration names the build root: sbt runs there even when the build has no root build.sbt (only
+		// project/build.properties), never in the project/ meta-build.
+		cfg := LaunchConfig(path.Join(sb.dir, "build.sbt"), "")
 		byProj := map[*sbtProj]*unit{}
 		isOpaque := len(sb.dynamic) > 0
 
