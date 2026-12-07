@@ -184,6 +184,31 @@ type DynamicLayer struct {
 	TrustNativeEnv bool
 }
 
+// Precision is the [precision] table: optional static-analysis precision knobs (docs/configuration.md).
+type Precision struct {
+	// SemanticNoop enables the pure-Go fail-closed semantic no-op diff filter, which skips modified
+	// source/test files proven to have only comment or formatting changes. Off by default (opt-in via
+	// bgraph.toml [precision] semantic_noop = true or CLI --skip-noop).
+	SemanticNoop bool
+	// IgnoreLineShifts lets the semantic no-op diff filter skip comment/formatting-only edits even when token
+	// line numbers shift. Off by default to protect tests that assert stack-trace line numbers (runtime.Caller,
+	// Rust line!(), JS Error.stack).
+	IgnoreLineShifts bool
+	// BarrelNarrowing lets JS/TS pure re-export barrels narrow runtime named imports directly to their leaf
+	// modules even when package.json does not declare "sideEffects": false. Pure type-only imports narrow safely
+	// without this setting. Off by default.
+	BarrelNarrowing bool
+}
+
+// SemanticNoop reports whether [precision] semantic_noop is enabled (false when f is nil).
+func (f *File) SemanticNoop() bool { return f != nil && f.Precision.SemanticNoop }
+
+// IgnoreLineShifts reports whether [precision] ignore_line_shifts is enabled (false when f is nil).
+func (f *File) IgnoreLineShifts() bool { return f != nil && f.Precision.IgnoreLineShifts }
+
+// BarrelNarrowing reports whether [precision] barrel_narrowing is enabled (false when f is nil).
+func (f *File) BarrelNarrowing() bool { return f != nil && f.Precision.BarrelNarrowing }
+
 // File is the validated content of bgraph.toml.
 type File struct {
 	Rules        []Rule
@@ -195,6 +220,7 @@ type File struct {
 	Index        Index        // [index]
 	Dynamic      DynamicLayer // [dynamic_layer]
 	Lockfile     Lockfile     // [lockfile]
+	Precision    Precision    // [precision]
 	// RunnerArgs and RunnerEnv: [runner_args] and [runner_env], by "<runner>" or "<runner>@<project directory>" (see
 	// bgraph.Options.RunnerArgs).
 	RunnerArgs map[string][]string
@@ -345,6 +371,11 @@ type rawFile struct {
 	Lockfile struct {
 		Level string `toml:"level"`
 	} `toml:"lockfile"`
+	Precision struct {
+		SemanticNoop     bool `toml:"semantic_noop"`
+		IgnoreLineShifts bool `toml:"ignore_line_shifts"`
+		BarrelNarrowing  bool `toml:"barrel_narrowing"`
+	} `toml:"precision"`
 	RunnerArgs map[string][]string `toml:"runner_args"`
 	RunnerEnv  map[string][]string `toml:"runner_env"`
 }
@@ -659,6 +690,9 @@ func Parse(name string, data []byte) (*File, error) {
 	default:
 		return nil, fmt.Errorf("%s: lockfile.level: %q is not a level (L0, L1 or L2)", name, lv)
 	}
+	f.Precision.SemanticNoop = raw.Precision.SemanticNoop
+	f.Precision.IgnoreLineShifts = raw.Precision.IgnoreLineShifts
+	f.Precision.BarrelNarrowing = raw.Precision.BarrelNarrowing
 	return f, nil
 }
 

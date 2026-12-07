@@ -20,10 +20,12 @@ import (
 // [str pattern][uvarint line][str unknown]; [uvarint string count][str...].
 
 // Optional trailer for JVM (.scala/.sc/.groovy) results: [6][spock byte][strs packages][strs types][strs strings].
+// Optional trailer for JS/TS barrel/binding metadata: [7][flags: bit0 pure_barrel][re_exports][bindings].
 
 const (
 	codecVersion = 1
 	tagJVM       = 6
+	tagJS        = 7
 )
 
 var kinds = []model.ImportKind{
@@ -168,6 +170,40 @@ func encode(r model.ScanResult) []byte {
 		b = appendStrings(b, j.Types)
 		b = appendStrings(b, j.Strings)
 	}
+	if js := r.JS; js != nil {
+		b = append(b, tagJS)
+		var fl byte
+		if js.PureBarrel {
+			fl |= 1
+		}
+		b = append(b, fl)
+		b = binary.AppendUvarint(b, uint64(len(js.ReExports)))
+		for _, re := range js.ReExports {
+			b = appendStr(b, re.Exported)
+			b = appendStr(b, re.Local)
+			b = appendStr(b, re.Spec)
+			var rfl byte
+			if re.TypeOnly {
+				rfl = 1
+			}
+			b = append(b, rfl)
+			b = binary.AppendUvarint(b, uint64(re.Line))
+		}
+		b = binary.AppendUvarint(b, uint64(len(js.Bindings)))
+		for _, bd := range js.Bindings {
+			b = appendStr(b, bd.Spec)
+			var bfl byte
+			if bd.TypeOnly {
+				bfl |= 1
+			}
+			if bd.Opaque {
+				bfl |= 2
+			}
+			b = append(b, bfl)
+			b = binary.AppendUvarint(b, uint64(bd.Line))
+			b = appendStrings(b, bd.Names)
+		}
+	}
 	return b
 }
 
@@ -279,6 +315,8 @@ func decode(b []byte) (model.ScanResult, error) {
 			out.Elixir, err = decodeElixir(r)
 		case tag == tagJVM && out.JVM == nil:
 			out.JVM, err = decodeJVM(r)
+		case tag == tagJS && out.JS == nil:
+			out.JS, err = decodeJS(r)
 		default:
 			err = errCodec
 		}
@@ -332,6 +370,55 @@ func decodeJVM(r *reader) (*model.JVMScan, error) {
 		Strings:   r.strs(),
 	}
 	return j, r.err
+}
+
+func decodeJS(r *reader) (*model.JSScan, error) {
+	fl := r.byte()
+	js := &model.JSScan{PureBarrel: fl&1 != 0}
+	nr := r.uvarint()
+	if r.err != nil || nr > uint64(len(r.b)) {
+		return nil, errCodec
+	}
+	if nr > 0 {
+		js.ReExports = make([]model.JSReExport, 0, nr)
+	}
+	for i := uint64(0); i < nr && r.err == nil; i++ {
+		re := model.JSReExport{
+			Exported: r.str(),
+			Local:    r.str(),
+			Spec:     r.str(),
+			TypeOnly: r.byte()&1 != 0,
+			Line:     int(r.uvarint()),
+		}
+		if r.err != nil {
+			return nil, r.err
+		}
+		js.ReExports = append(js.ReExports, re)
+	}
+	nb := r.uvarint()
+	if r.err != nil || nb > uint64(len(r.b)) {
+		return nil, errCodec
+	}
+	if nb > 0 {
+		js.Bindings = make([]model.JSImportBinding, 0, nb)
+	}
+	for i := uint64(0); i < nb && r.err == nil; i++ {
+		spec := r.str()
+		bfl := r.byte()
+		line := int(r.uvarint())
+		names := r.strs()
+		if r.err != nil {
+			return nil, r.err
+		}
+		js.Bindings = append(js.Bindings, model.JSImportBinding{
+			Spec:     spec,
+			Names:    names,
+			TypeOnly: bfl&1 != 0,
+			Opaque:   bfl&2 != 0,
+			Line:     line,
+		})
+	}
+	return js, r.err
 }
 
 func decodeRust(r *reader) (*model.RustScan, error) {

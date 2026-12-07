@@ -65,6 +65,7 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	summary := fs.Bool("summary", false, "print aggregates over the --log file instead of auditing (no --results)")
 	var dyn dynamicFlag
 	dyn.register(fs)
+	skipNoop := fs.Bool("skip-noop", false, "skip provably comment/formatting-only edits (as bgraph.toml [precision] semantic_noop = true)")
 	python := fs.String("python", "", "interpreter of the dynamic layer (overrides bgraph.toml [dynamic_layer] python)")
 	nodeExe := fs.String("node", "", "node executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] node)")
 	rubyExe := fs.String("ruby", "", "ruby executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] ruby)")
@@ -125,7 +126,7 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 		}
 		b = d // empty → full (no_base): every failure is covered
 	}
-	ch := bgraph.Change{Base: b, Head: *head, Worktree: *head == "", Dynamic: dyn.mode}
+	ch := bgraph.Change{Base: b, Head: *head, Worktree: *head == "", Dynamic: dyn.mode, SkipNoop: *skipNoop}
 	if *failed != "" {
 		ch.PreviouslyFailed = strings.Split(*failed, ",")
 	}

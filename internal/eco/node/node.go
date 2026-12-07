@@ -20,7 +20,7 @@ import (
 const Name = "node"
 
 // AnalyzerVersion: bump whenever the analysis/resolution rules change to invalidate stored analysis snapshots.
-const AnalyzerVersion = "node-25"
+const AnalyzerVersion = "node-26"
 
 // Eco is the Node ecosystem.
 type Eco struct {
@@ -39,6 +39,7 @@ type pkgInfo struct {
 	Dependencies    map[string]string `json:"dependencies"`
 	DevDependencies map[string]string `json:"devDependencies"`
 	Jest            json.RawMessage   `json:"jest"`
+	SideEffects     json.RawMessage   `json:"sideEffects"`
 }
 
 func readPkg(t tree.Tree, p string) (*pkgInfo, error) {
@@ -195,6 +196,8 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 
 	// 3. Scan and resolve every JS/TS file belonging to a project.
 	var tests []string
+	jsScans := map[string]*model.JSScan{}
+	uncertainFiles := map[string]bool{}
 	for _, p := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -244,8 +247,11 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 			return nil, fmt.Errorf("scan %s: %w", p, err)
 		}
 		if res.Uncertain {
+			uncertainFiles[p] = true
 			a.Unresolved = append(a.Unresolved, model.Unresolved{File: p, Spec: "*", Class: model.UnresolvedUncertainScan,
 				ScopeTier: model.TierModule, ScopeDir: "", Detail: res.UncertainReason})
+		} else if isJS(p) && res.JS != nil {
+			jsScans[p] = res.JS
 		}
 		for _, imp := range res.Imports {
 			e.addImport(a, r, t, p, proj, imp, jestMocks[proj])
@@ -348,6 +354,11 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 		// still reaches every test through the config.
 		a.Unresolved = slices.DeleteFunc(a.Unresolved, func(u model.Unresolved) bool { return declSources[u.File] })
 	}
+	var brokenDirs []string
+	for _, bc := range brokenConfigs {
+		brokenDirs = append(brokenDirs, bc.dir)
+	}
+	e.narrowBarrels(a, r, pkgs, projectOf, isTest, jestMocks, brokenDirs, jsScans, uncertainFiles)
 	return a, nil
 }
 

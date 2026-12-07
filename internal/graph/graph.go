@@ -187,6 +187,42 @@ func (g *Graph) Referenced(p string) bool {
 	return found
 }
 
+// ReadAsData reports whether any incoming edge (direct or pattern) treats p as raw text, fixture data,
+// embedded content, or a raw/loader query import (EdgeFixtureData, EdgeInclude, EdgePattern such as Go
+// //go:embed or fixture directories, or Vite/webpack ?raw / loader! imports). Such files must never be
+// skipped by the semantic no-op filter because callers may inspect their exact bytes or comments.
+func (g *Graph) ReadAsData(p string) bool {
+	for _, e := range g.rev[p] {
+		switch e.Kind {
+		case model.EdgeFixtureData, model.EdgeInclude:
+			return true
+		case model.EdgeImport, model.EdgeReExport, model.EdgeTypeOnly:
+			if strings.ContainsAny(e.Spec, "?!") {
+				return true
+			}
+		}
+	}
+	found := false
+	g.candidates(p, func(pe patternEdge) bool {
+		if pe.edge.From != p && pe.pat.Match(p) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// IsBuildScript reports whether p is a Cargo build script or a module belonging to one.
+func (g *Graph) IsBuildScript(p string) bool {
+	for _, e := range g.rev[p] {
+		if e.Kind == model.EdgeImplicit && (e.Spec == "build script" || e.Spec == "build script module") {
+			return true
+		}
+	}
+	return false
+}
+
 // Aliases returns the paths that read p through a symbolic link (the sources of the symlink edges to p), sorted.
 func (g *Graph) Aliases(p string) []string {
 	var out []string
