@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/qxbao/bgraph/internal/audit"
+	"github.com/qxbao/bgraph/internal/contract"
 	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/elixirdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
@@ -245,8 +247,13 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 		return noBase(in, msg), nil
 	}
 	in.Base = base
+	var bt *gitx.CommitTree
 	if ch.Worktree || ch.Head == "" {
-		change, wt, err := ix.memo.snapshotWithExcludes(ctx, ix.repo, base, ix.diskIndexExcludes())
+		bt, err = ix.memo.commitTree(ctx, ix.repo, base)
+		if err != nil {
+			return Selection{}, err
+		}
+		change, wt, err := ix.snapshotWorkingTree(ctx, base, bt)
 		if err != nil {
 			return Selection{}, err
 		}
@@ -268,10 +275,10 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 			return Selection{}, err
 		}
 		in.HeadTree = ht
-	}
-	bt, err := ix.memo.commitTree(ctx, ix.repo, base)
-	if err != nil {
-		return Selection{}, err
+		bt, err = ix.memo.commitTree(ctx, ix.repo, base)
+		if err != nil {
+			return Selection{}, err
+		}
 	}
 	in.BaseTree = bt
 	if in.Changed == nil && !ch.Worktree && ch.Head != "" {
@@ -455,6 +462,219 @@ func (ix *Index) diskIndexExcludes() []string {
 		}
 	}
 	return out
+}
+
+// snapshotWorkingTree captures a working-tree snapshot against base, accelerating `git status --untracked-files=all`
+// with explicit [index] exclude pathspecs ONLY for patterns proven disjoint from every analyzed graph edge
+// (direct or EdgePattern), unresolved import scope/trigger/spec, contract bridge edge, and symlink across wt (and bt
+// when non-nil). Any overlapping exclude pattern is dropped fail-closed and re-snapshotted so untracked files under
+// excluded directories remain visible as plain leaf files and still fire dependents / unresolved import scopes.
+func (ix *Index) snapshotWorkingTree(ctx context.Context, base string, bt *gitx.CommitTree) (gitx.Change, *gitx.WorkTree, error) {
+	rawExcludes := ix.diskIndexExcludes()
+	change, wt, err := ix.memo.snapshotWithExcludes(ctx, ix.repo, base, rawExcludes)
+	if err != nil || len(rawExcludes) == 0 {
+		return change, wt, err
+	}
+	rf, rulesKey, rerr := ix.loadRules(wt)
+	if rerr != nil || rf == nil || !rf.HasExclude() {
+		return ix.memo.snapshotWithExcludes(ctx, ix.repo, base, nil)
+	}
+	safeExcludes, err := ix.filterSafeSnapshotExcludes(ctx, rawExcludes, wt, bt, rf, rulesKey)
+	if err != nil {
+		return gitx.Change{}, nil, err
+	}
+	if len(safeExcludes) == len(rawExcludes) {
+		return change, wt, nil
+	}
+	return ix.memo.snapshotWithExcludes(ctx, ix.repo, base, safeExcludes)
+}
+
+func (ix *Index) filterSafeSnapshotExcludes(ctx context.Context, rawExcludes []string, wt *gitx.WorkTree, bt *gitx.CommitTree, rf *rules.File, rulesKey string) ([]string, error) {
+	pats := make([]*glob.Pattern, len(rawExcludes))
+	overlapped := make([]bool, len(rawExcludes))
+	for i, raw := range rawExcludes {
+		p, err := glob.Compile(raw)
+		if err != nil {
+			overlapped[i] = true
+			continue
+		}
+		pats[i] = p
+	}
+	markAll := func() {
+		for i := range overlapped {
+			overlapped[i] = true
+		}
+	}
+	allOverlapped := func() bool {
+		for _, ov := range overlapped {
+			if !ov {
+				return false
+			}
+		}
+		return true
+	}
+	markPath := func(p string) {
+		p = cleanSlashPath(p)
+		if p == "" {
+			return
+		}
+		for i, ep := range pats {
+			if overlapped[i] || ep == nil {
+				continue
+			}
+			if ep.Match(p) || prefixesOverlap(ep.StaticPrefix(), p) {
+				overlapped[i] = true
+			}
+		}
+	}
+	markPrefix := func(pref string) {
+		pref = cleanSlashPath(pref)
+		for i, ep := range pats {
+			if overlapped[i] || ep == nil {
+				continue
+			}
+			if prefixesOverlap(ep.StaticPrefix(), pref) {
+				overlapped[i] = true
+			}
+		}
+	}
+	markGlob := func(raw string) {
+		gp, err := glob.Compile(raw)
+		if err != nil {
+			markAll()
+			return
+		}
+		markPrefix(gp.StaticPrefix())
+	}
+
+	ecos := Ecosystems(rf)
+	trees := []tree.Tree{wt}
+	if bt != nil {
+		trees = append(trees, bt)
+	}
+	for _, t := range trees {
+		if allOverlapped() {
+			break
+		}
+		if err := ix.prefetchTree(ctx, t, rf, ecos, rulesKey); err != nil {
+			return nil, err
+		}
+		analyses, err := ix.analyzeEcos(ctx, t, ecos, rulesKey)
+		ix.cache.Flush()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			// Fail closed on any analysis error: drop all snapshot excludes so full tree is visible.
+			return nil, nil
+		}
+		if ca := contract.BuildAnalysis(t, rf); ca != nil {
+			analyses = append(analyses, ca)
+		}
+		for _, a := range analyses {
+			if a == nil || allOverlapped() {
+				continue
+			}
+			for _, ed := range a.Edges {
+				if allOverlapped() {
+					break
+				}
+				if ed.Kind == model.EdgePattern {
+					markGlob(ed.To)
+					continue
+				}
+				if strings.HasPrefix(ed.To, "<") {
+					continue
+				}
+				markPath(ed.To)
+			}
+			for _, u := range a.Unresolved {
+				if allOverlapped() {
+					break
+				}
+				if u.ScopeTier != model.TierNone {
+					if u.ScopeTier == model.TierFull || u.ScopeDir == "" || u.ScopeDir == "." {
+						markAll()
+						break
+					}
+					markPrefix(u.ScopeDir)
+				}
+				for _, tg := range u.TriggerGlobs {
+					markGlob(tg)
+				}
+				if u.Spec != "" {
+					spec := strings.ReplaceAll(strings.TrimSpace(u.Spec), "\\", "/")
+					if u.File != "" && (strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "../")) {
+						rel := path.Clean(path.Join(path.Dir(u.File), spec))
+						if rel != "." && rel != ".." && !strings.HasPrefix(rel, "../") {
+							markPath(rel)
+						}
+					}
+					if cleaned := cleanSlashPath(spec); cleaned != "" && cleaned != ".." && !strings.HasPrefix(cleaned, "../") {
+						markPath(cleaned)
+					}
+					if !strings.Contains(spec, "/") && strings.Contains(spec, ".") && !strings.HasPrefix(spec, ".") {
+						if dotted := cleanSlashPath(strings.ReplaceAll(spec, ".", "/")); dotted != "" {
+							markPath(dotted)
+						}
+					}
+				}
+				if u.Detail != "" {
+					for i, ep := range pats {
+						if overlapped[i] || ep == nil {
+							continue
+						}
+						epPrefix := ep.StaticPrefix()
+						if epPrefix == "" || strings.Contains(u.Detail, epPrefix+"/") || strings.Contains(u.Detail, epPrefix) {
+							overlapped[i] = true
+						}
+					}
+				}
+			}
+		}
+		for _, l := range tree.LinksOf(t) {
+			if allOverlapped() {
+				break
+			}
+			if l.Problem != "" {
+				markAll()
+				break
+			}
+			markPath(l.Path)
+			if l.Real != "" {
+				markPath(l.Real)
+			}
+		}
+	}
+
+	var safe []string
+	for i, raw := range rawExcludes {
+		if !overlapped[i] {
+			safe = append(safe, raw)
+		}
+	}
+	return safe, nil
+}
+
+func cleanSlashPath(p string) string {
+	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	if p == "" {
+		return ""
+	}
+	p = strings.Trim(path.Clean(p), "/")
+	if p == "." {
+		return ""
+	}
+	return p
+}
+
+func prefixesOverlap(a, b string) bool {
+	a = cleanSlashPath(a)
+	b = cleanSlashPath(b)
+	if a == "" || b == "" {
+		return true
+	}
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
 // localRules: f is a bgraph.toml at the repository root that git does not track (untracked, not ignored). It is a local

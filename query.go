@@ -30,7 +30,7 @@ func (ix *Index) analyzeRev(ctx context.Context, rev string) (*analyzed, error) 
 		if err != nil {
 			return nil, err
 		}
-		_, wt, err := ix.memo.snapshotWithExcludes(ctx, ix.repo, head, ix.diskIndexExcludes())
+		_, wt, err := ix.snapshotWorkingTree(ctx, head, nil)
 		if err != nil {
 			return nil, err
 		}

@@ -72,7 +72,7 @@ type wtEcoEntry struct {
 
 const (
 	memoMaxTrees   = 8
-	memoMaxWTSnaps = 2
+	memoMaxWTSnaps = 4
 	memoMaxWTPtrs  = 64
 	snapshotExt    = ".bgs"
 	legacyExt      = ".gob"

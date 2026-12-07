@@ -169,7 +169,7 @@ func (ix *Index) Doctor(ctx context.Context) (DoctorReport, error) {
 	var wt tree.Tree
 	var wtChanges []gitx.ChangedFile
 	if !rep.Git.Unborn {
-		ch, snapWT, err := ix.memo.snapshotWithExcludes(ctx, ix.repo, head, ix.diskIndexExcludes())
+		ch, snapWT, err := ix.snapshotWorkingTree(ctx, head, nil)
 		if err != nil {
 			return rep, err
 		}

@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/qxbao/bgraph/internal/classify"
+	"github.com/qxbao/bgraph/internal/contract"
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/graph"
 	"github.com/qxbao/bgraph/internal/model"
@@ -127,7 +128,11 @@ func (ix *Index) Init(ctx context.Context, opt InitOptions) (InitReport, error) 
 	dedupUnits := selector.DedupUnits(allUnits)
 	var g *graph.Graph
 	if wt != nil {
-		g = graph.Build(append(slices.Clip(analyses), eco.LinkAnalysis(wt))...)
+		gAnalyses := append(slices.Clip(analyses), eco.LinkAnalysis(wt))
+		if ca := contract.BuildAnalysis(wt, nil); ca != nil {
+			gAnalyses = append(gAnalyses, ca)
+		}
+		g = graph.Build(gAnalyses...)
 	}
 
 	excludes := detectArtifactExcludes(ix.repo.Root, wt, g, analyses, allProjects, dedupUnits)
