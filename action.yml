@@ -31,8 +31,10 @@ inputs:
     default: .
   args:
     description: >-
-      Extra flags for the bgraph command, split with shell-style single/double quotes and newlines
-      (e.g. '--list-dir .bgraph-lists' or '--build-args "-c Release -p:Foo=Bar"').
+      Extra flags for the bgraph command. Spaces, tabs and newlines separate them; '...' or "..." groups text with
+      spaces (no escapes inside: put ' within "..." and " within '...'). Backslashes are literal, so Windows paths such
+      as D:\a\_temp\ pass unchanged; a lone \ ending a line continues it. A line starting with # is a comment.
+      E.g. '--list-dir .bgraph-lists' or '--build-args "-c Release -p:Foo=Bar"'.
     required: false
     default: ""
   cache:

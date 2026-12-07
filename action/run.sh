@@ -14,95 +14,66 @@ posix() {
   if [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then cygpath -u "$1"; else printf '%s' "$1"; fi
 }
 
-# split_args splits $1 into `extra` with single/double quotes and newlines, without eval, globbing, or expansion.
-# Backslashes before ordinary characters (such as Windows paths D:\a\_temp\out.trx) stay literal.
+# split_args splits $1 into `extra`, without eval, globbing, or expansion:
+#   - spaces, tabs and newlines separate arguments;
+#   - '...' and "..." group text containing spaces; neither has escapes (put a ' inside "..." and a " inside '...');
+#   - a backslash is always literal, so Windows paths pass unchanged: D:\a\_temp\ and "C:\out dir\" included. The one
+#     exception: a backslash standing alone at the end of a line (after a space) is a line continuation and is dropped;
+#   - a line whose first non-blank character is # is a comment; a # anywhere else is literal (--failed go:pkg#T, #42).
 extra=()
 split_args() {
-  local s="$1" len=${#1} i=0 ch next tok="" in_tok=0 quote=""
+  local s="$1" len=${#1} i=0 ch tok="" in_tok=0 quoted=0 quote="" line_start=1
   while [ "$i" -lt "$len" ]; do
     ch="${s:i:1}"
-    if [ -z "$quote" ]; then
-      case "$ch" in
-        ' ' | $'\t' | $'\n' | $'\r')
-          if [ "$in_tok" -eq 1 ]; then
-            extra[${#extra[@]}]="$tok"
-            tok=""
-            in_tok=0
-          fi
-          ;;
-        "#")
-          if [ "$in_tok" -eq 0 ]; then
-            while [ "$i" -lt "$len" ] && [ "${s:i:1}" != $'\n' ]; do
-              i=$((i + 1))
-            done
-          else
-            tok="${tok}#"
-          fi
-          ;;
-        "'" | '"')
-          quote="$ch"
-          in_tok=1
-          ;;
-        "\\")
-          if [ $((i + 1)) -lt "$len" ]; then
-            next="${s:i+1:1}"
-            case "$next" in
-              $'\n')
-                i=$((i + 1))
-                ;;
-              $'\r')
-                i=$((i + 1))
-                if [ $((i + 1)) -lt "$len" ] && [ "${s:i+1:1}" = $'\n' ]; then
-                  i=$((i + 1))
-                fi
-                ;;
-              ' ' | $'\t' | "'" | '"')
-                tok="${tok}${next}"
-                in_tok=1
-                i=$((i + 1))
-                ;;
-              *)
-                tok="${tok}\\"
-                in_tok=1
-                ;;
-            esac
-          else
-            tok="${tok}\\"
-            in_tok=1
-          fi
-          ;;
-        *)
-          tok="${tok}${ch}"
-          in_tok=1
-          ;;
-      esac
-    elif [ "$quote" = "'" ]; then
-      if [ "$ch" = "'" ]; then
+    if [ -n "$quote" ]; then
+      if [ "$ch" = "$quote" ]; then
         quote=""
       else
         tok="${tok}${ch}"
       fi
     else
-      if [ "$ch" = '"' ]; then
-        quote=""
-      elif [ "$ch" = "\\" ] && [ $((i + 1)) -lt "$len" ]; then
-        next="${s:i+1:1}"
-        if [ "$next" = '"' ] || [ "$next" = "\\" ]; then
-          tok="${tok}${next}"
-          i=$((i + 1))
-        else
-          tok="${tok}\\"
-        fi
-      else
-        tok="${tok}${ch}"
-      fi
+      case "$ch" in
+        ' ' | $'\t' | $'\n' | $'\r')
+          if [ "$in_tok" -eq 1 ]; then
+            # A lone unquoted backslash ending a line continues it: drop it.
+            if ! { [ "$quoted" -eq 0 ] && [ "$tok" = "\\" ] && { [ "$ch" = $'\n' ] || [ "$ch" = $'\r' ]; }; }; then
+              extra[${#extra[@]}]="$tok"
+            fi
+            tok=""
+            in_tok=0
+            quoted=0
+          fi
+          [ "$ch" = $'\n' ] && line_start=1
+          ;;
+        "#")
+          if [ "$line_start" -eq 1 ]; then
+            while [ $((i + 1)) -lt "$len" ] && [ "${s:i+1:1}" != $'\n' ]; do
+              i=$((i + 1))
+            done
+          else
+            tok="${tok}#"
+            in_tok=1
+          fi
+          ;;
+        "'" | '"')
+          quote="$ch"
+          in_tok=1
+          quoted=1
+          line_start=0
+          ;;
+        *)
+          tok="${tok}${ch}"
+          in_tok=1
+          line_start=0
+          ;;
+      esac
     fi
     i=$((i + 1))
   done
   if [ -n "$quote" ]; then
     err "unterminated quote ($quote) in args"
   fi
-  if [ "$in_tok" -eq 1 ]; then
+  if [ "$in_tok" -eq 1 ] && ! { [ "$quoted" -eq 0 ] && [ "$tok" = "\\" ]; }; then
     extra[${#extra[@]}]="$tok"
   fi
 }
@@ -234,27 +205,62 @@ while [ "$idx" -lt "${#extra[@]}" ]; do
   idx=$((idx + 1))
 done
 
+# abs_posix PATH: PATH in POSIX form, made absolute against the current directory (where bgraph resolves it too).
+abs_posix() {
+  local p
+  p=$(posix "$1")
+  case "$p" in
+    /*) printf '%s' "$p" ;;
+    *) printf '%s/%s' "$(pwd)" "$p" ;;
+  esac
+}
+# under PATH DIR: PATH is DIR or lies inside it (both absolute POSIX paths, compared as text).
+under() {
+  case "${1%/}/" in
+    "${2%/}/"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# supports_state_dir: the binary knows --state-dir and BGRAPH_CACHE_DIR (added together; a pinned older release has
+# neither and would reject the flag).
+supports_state_dir() {
+  { "$bin" command -h 2>&1 || true; } | grep -q -- '-state-dir'
+}
+
 import_state_flags=()
 cmd_state_flags=()
+cache_root="$tmp/bgraph-cache"
 if [ -n "$user_state_dir" ]; then
   import_state_flags=(--state-dir "$(native "$user_state_dir")")
-elif [ "${CACHE:-false}" = "true" ]; then
-  cache_root="$tmp/bgraph-cache"
-  mkdir -p "$cache_root"
-  if [ -z "${BGRAPH_CACHE_DIR:-}" ]; then
-    export BGRAPH_CACHE_DIR="$(native "$cache_root")"
+  if [ "${CACHE:-false}" = "true" ] && ! under "$(abs_posix "$user_state_dir")" "$cache_root"; then
+    echo "::warning title=bgraph::cache is on, but --state-dir in args keeps bgraph's state in $user_state_dir, outside $(native "$cache_root") which is what gets cached: nothing will be restored next run"
   fi
-  if [ -n "${GITHUB_WORKSPACE:-}" ]; then
-    ws_dir=$(cd "$(posix "$GITHUB_WORKSPACE")" 2>/dev/null && pwd || true)
-    repo_top=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)
-    if [ -n "$ws_dir" ] && [ -n "$repo_top" ]; then
-      repo_top=$(cd "$repo_top" 2>/dev/null && pwd || printf '%s' "$repo_top")
-      if [ "$repo_top" = "$ws_dir" ]; then
-        mkdir -p "$cache_root/workspace"
-        ws_state="$(native "$cache_root/workspace")"
-        import_state_flags=(--state-dir "$ws_state")
-        cmd_state_flags=(--state-dir "$ws_state")
+elif [ "${CACHE:-false}" = "true" ]; then
+  if ! supports_state_dir; then
+    echo "::warning title=bgraph::cache is on, but this bgraph release has no --state-dir or BGRAPH_CACHE_DIR: nothing is cached (use a newer version)"
+  else
+    mkdir -p "$cache_root"
+    preset_cache=""
+    if [ -z "${BGRAPH_CACHE_DIR:-}" ]; then
+      export BGRAPH_CACHE_DIR="$(native "$cache_root")"
+    elif ! under "$(abs_posix "$BGRAPH_CACHE_DIR")" "$cache_root"; then
+      preset_cache=$BGRAPH_CACHE_DIR
+    fi
+    if [ -n "${GITHUB_WORKSPACE:-}" ]; then
+      ws_dir=$(cd "$(posix "$GITHUB_WORKSPACE")" 2>/dev/null && pwd || true)
+      repo_top=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)
+      if [ -n "$ws_dir" ] && [ -n "$repo_top" ]; then
+        repo_top=$(cd "$repo_top" 2>/dev/null && pwd || printf '%s' "$repo_top")
+        if [ "$repo_top" = "$ws_dir" ]; then
+          mkdir -p "$cache_root/workspace"
+          ws_state="$(native "$cache_root/workspace")"
+          import_state_flags=(--state-dir "$ws_state")
+          cmd_state_flags=(--state-dir "$ws_state")
+        fi
       fi
+    fi
+    if [ "${#cmd_state_flags[@]}" -eq 0 ] && [ -n "$preset_cache" ]; then
+      echo "::warning title=bgraph::cache is on, but BGRAPH_CACHE_DIR=$preset_cache keeps bgraph's state outside $(native "$cache_root") which is what gets cached: nothing will be restored next run"
     fi
   fi
 fi

@@ -221,7 +221,13 @@ func TestActionRunSinglePassAndArgsParsing(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read calls: %v", err)
 			}
-			callLines := strings.Split(strings.TrimSpace(string(callsBytes)), "\n")
+			// The --state-dir support probe (`command -h`, cache: true) runs no analysis; it is not counted.
+			var callLines []string
+			for _, l := range strings.Split(strings.TrimSpace(string(callsBytes)), "\n") {
+				if l != "command -h" {
+					callLines = append(callLines, l)
+				}
+			}
 			if len(callLines) != 1 {
 				t.Fatalf("expected 1 bgraph invocation in mode=command, got %d:\n%s", len(callLines), callsBytes)
 			}
@@ -277,8 +283,11 @@ printf '{\n  "scope": "none",\n  "commands": []\n}\n'
 			`--units 'tests/**/*.py'`,
 			`--results "D:\a\_temp\test results\out.trx"`,
 			`D:\a\_temp\raw.trx`,
-			`--define "-p:Name=\"A B\""`,
-			`--failed go:pkg#TestFoo`,
+			`--define '-p:Name="A B"'`,
+			`--failed go:pkg#TestFoo #42 --list-dir D:\a\_temp\ --jobs 2`,
+			`  # indented comment line`,
+			`--build-dir "C:\out dir\" \`,
+			`--timeout 5m`,
 			`'$(touch ` + pwnFile + `)'`,
 			`"$(touch ` + pwnFile + `)"`,
 		}, "\n")
@@ -327,12 +336,27 @@ printf '{\n  "scope": "none",\n  "commands": []\n}\n'
 			`ARG:-p:Name="A B"`,
 			`ARG:--failed`,
 			`ARG:go:pkg#TestFoo`,
+			`ARG:#42`,
+			`ARG:--list-dir`,
+			`ARG:D:\a\_temp\`,
+			`ARG:--jobs`,
+			`ARG:2`,
+			`ARG:--build-dir`,
+			`ARG:C:\out dir\`,
+			`ARG:--timeout`,
+			`ARG:5m`,
 			"ARG:$(touch " + pwnFile + ")",
 		}
 		gotLines := strings.Split(strings.TrimSpace(calls[2]), "\n")
 		for _, w := range wantArgs {
 			if !slices.Contains(gotLines, w) {
 				t.Errorf("missing parsed arg %q in:\n%s", w, calls[2])
+			}
+		}
+		// Comment lines and the line-continuation backslash are not arguments.
+		for _, l := range gotLines {
+			if strings.Contains(l, "comment") || l == `ARG:\` {
+				t.Errorf("unexpected arg %q in:\n%s", l, calls[2])
 			}
 		}
 
@@ -468,6 +492,82 @@ fi
 		})
 	}
 
+	// cache: true with a release that predates --state-dir must not pass the flag (it would fail with "flag provided but
+	// not defined"); cache: true whose state lands outside the cached directory warns instead of caching nothing silently.
+	t.Run("cache_probe_and_warnings", func(t *testing.T) {
+		work := t.TempDir()
+		argvLog := filepath.Join(work, "argv.log")
+		stubFor := func(name string, knowsStateDir bool) string {
+			help := `echo "  -root string" >&2`
+			if knowsStateDir {
+				help += `; echo "  -state-dir string" >&2`
+			}
+			src := fmt.Sprintf(`#!/usr/bin/env bash
+if [ "${2:-}" = "-h" ]; then %s; exit 0; fi
+for a in "$@"; do
+  case "$a" in -state-dir|--state-dir) echo "flag provided but not defined: -state-dir" >&2; [ %q = yes ] || exit 2 ;; esac
+done
+printf 'CALL %%s\n' "$*" >> %q
+printf '{\n  "scope": "none",\n  "commands": []\n}\n'
+`, help, map[bool]string{true: "yes", false: "no"}[knowsStateDir], argvLog)
+			p := filepath.Join(work, name)
+			if err := os.WriteFile(p, []byte(src), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		runWith := func(bin string, extraEnv ...string) string {
+			t.Helper()
+			_ = os.Remove(argvLog)
+			var env []string
+			for _, kv := range os.Environ() {
+				if !strings.HasPrefix(kv, "BGRAPH_CACHE_DIR=") {
+					env = append(env, kv)
+				}
+			}
+			cmd := exec.Command(bash, runSh)
+			cmd.Env = append(env, append([]string{
+				"BGRAPH=" + bin,
+				"MODE=command",
+				"ROOT=" + repo,
+				"BASE=HEAD~1",
+				"CACHE=true",
+				"GITHUB_WORKSPACE=" + repo,
+				"RUNNER_TEMP=" + work,
+				"GITHUB_OUTPUT=" + filepath.Join(work, "gh_output.txt"),
+			}, extraEnv...)...)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("run.sh failed: %v\n%s", err, out)
+			}
+			return string(out)
+		}
+
+		old := stubFor("old-bgraph.sh", false)
+		out := runWith(old)
+		if calls := string(mustRead(t, argvLog)); strings.Contains(calls, "state-dir") {
+			t.Errorf("an old release must not get --state-dir:\n%s", calls)
+		}
+		if !strings.Contains(out, "::warning title=bgraph::cache is on, but this bgraph release has no --state-dir") {
+			t.Errorf("expected a warning that nothing is cached, got:\n%s", out)
+		}
+
+		cur := stubFor("new-bgraph.sh", true)
+		out = runWith(cur, "ARGS=--state-dir "+filepath.Join(work, "elsewhere"))
+		if !strings.Contains(out, "--state-dir in args keeps bgraph's state in") {
+			t.Errorf("expected a warning for a --state-dir outside the cache, got:\n%s", out)
+		}
+		out = runWith(cur, "ARGS=--state-dir "+filepath.Join(work, "bgraph-cache", "mine"))
+		if strings.Contains(out, "::warning") {
+			t.Errorf("a --state-dir inside the cached directory needs no warning, got:\n%s", out)
+		}
+		// BGRAPH_CACHE_DIR set elsewhere and no workspace state dir (the repository is not the workspace).
+		out = runWith(cur, "BGRAPH_CACHE_DIR="+filepath.Join(work, "preset"), "GITHUB_WORKSPACE="+work)
+		if !strings.Contains(out, "BGRAPH_CACHE_DIR="+filepath.Join(work, "preset")+" keeps bgraph's state outside") {
+			t.Errorf("expected a warning for a preset BGRAPH_CACHE_DIR, got:\n%s", out)
+		}
+	})
+
 	// Verify RUNNER_OS=Windows + cygpath converts BGRAPH_CACHE_DIR and workspace --state-dir to native Windows paths.
 	t.Run("windows_native_cache_paths", func(t *testing.T) {
 		work := t.TempDir()
@@ -495,6 +595,7 @@ fi
 		envLog := filepath.Join(work, "win-env.log")
 		stub := filepath.Join(work, "stub-win.sh")
 		stubSrc := fmt.Sprintf(`#!/usr/bin/env bash
+if [ "${2:-}" = "-h" ]; then echo "  -state-dir string" >&2; exit 0; fi
 {
   printf 'CACHE_ENV=%%s\n' "${BGRAPH_CACHE_DIR:-}"
   for a in "$@"; do
