@@ -1,0 +1,26 @@
+Computed build.zig target falls back to opaque project unit zig:.::all without affecting a sibling Zig package.
+-- base/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const targets = [_][]const u8{"src/a_test.zig"};
+    for (targets) |path| {
+        _ = b.addTest(.{ .root_source_file = b.path(path) });
+    }
+}
+-- base/src/a_test.zig --
+test "a" {}
+-- base/tools/build.zig --
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    _ = b.addTest(.{ .root_source_file = b.path("src/tool_test.zig") });
+}
+-- base/tools/src/tool_test.zig --
+test "tool" {}
+-- head/src/a_test.zig --
+test "a updated" {}
+-- want --
+select zig:.::all
+noselect zig:tools::test:src/tool_test.zig
+widen dynamic_import
+warn config_is_code
+notfull

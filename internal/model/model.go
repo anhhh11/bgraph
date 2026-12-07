@@ -161,6 +161,10 @@ const (
 	ImportElixirRef      ImportKind = "ex_ref"      // qualified module call/struct/@behaviour/@impl/defdelegate
 	ImportElixirResource ImportKind = "ex_resource" // @external_resource / Code.require_file / Code.eval_file
 	ImportElixirDynamic  ImportKind = "ex_dynamic"  // dynamic Module.concat / apply(var, ...) / Code.eval_string
+	// Zig (internal/scan/zig documents Spec, Suffix and Dynamic for each kind).
+	ImportZigImport   ImportKind = "zig_import"   // @import("..."): Suffix "std", "file", or "module" (Dynamic=true for non-literal)
+	ImportZigEmbed    ImportKind = "zig_embed"    // @embedFile("...")
+	ImportZigCInclude ImportKind = "zig_cinclude" // @cInclude("...") inside @cImport({...})
 )
 
 // ImportRef is a reference found in the source text.
@@ -190,6 +194,8 @@ type ScanResult struct {
 	JVM *JVMScan `json:"jvm,omitempty"`
 	// Elixir is set by the Elixir scanner (.ex/.exs files).
 	Elixir *ElixirScan `json:"elixir,omitempty"`
+	// Zig is set by the Zig scanner (.zig files).
+	Zig *ZigScan `json:"zig,omitempty"`
 }
 
 // JVMScan holds the package declarations, declared type names, path-like string literals and Spock test flag
@@ -211,6 +217,13 @@ type ElixirScan struct {
 type ElixirImpl struct {
 	Protocol string `json:"protocol"`
 	For      string `json:"for,omitempty"`
+}
+
+// ZigScan holds Zig-specific lexical facts besides imports/embeds/cIncludes.
+type ZigScan struct {
+	HasTests   bool     `json:"has_tests,omitempty"`
+	HasCImport bool     `json:"has_cimport,omitempty"`
+	TestNames  []string `json:"test_names,omitempty"`
 }
 
 // DartScan describes the syntactic subset used for narrowing through re-exports.

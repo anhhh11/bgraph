@@ -92,6 +92,8 @@ For Dart, use a test file, a glob over test files, a package directory, or a who
 
 For Elixir, use a test file, a glob over test files, a Mix project directory, or a whole-project ID such as
 `<elixir-all-tests:apps/core>`. See [Elixir](ecosystems/elixir.md#addressing-units-in-bgraphtoml).
+For Zig, use a project directory, a test root's directory, or an exact ID such as `zig:packages/core::test:src/math_test.zig`
+(`zig:packages/core::all` for an opaque project). See [Zig](ecosystems/zig.md#addressing-units-in-bgraphtoml).
 
 A target that matches no test unit of the current tree (a mistyped or stale directory, a package without tests, a glob
 that matches no unit's file) is a configuration error: when the rule matches a changed file, the selection is `full`
@@ -368,3 +370,4 @@ Placement details:
   `--test-args`.
 - `dart`, `flutter`: all arguments go before the test paths (these runners have no pass-through).
 - `mix`: all arguments go before the test paths (`mix test` has no pass-through), on whole-project commands too.
+- `zig-build`, `zig-test`: arguments go after the build step or the test file (`zig build test <args>`, `zig test <file> <args>`).

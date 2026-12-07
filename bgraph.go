@@ -32,6 +32,7 @@ import (
 	"github.com/qxbao/bgraph/internal/eco/ruby"
 	"github.com/qxbao/bgraph/internal/eco/rust"
 	"github.com/qxbao/bgraph/internal/eco/swift"
+	"github.com/qxbao/bgraph/internal/eco/zig"
 	"github.com/qxbao/bgraph/internal/gitx"
 	"github.com/qxbao/bgraph/internal/glob"
 	"github.com/qxbao/bgraph/internal/model"
@@ -299,7 +300,7 @@ func (ix *Index) prefetchTree(ctx context.Context, t tree.Tree, rf *rules.File, 
 
 // Ecosystems are the supported ecosystems; with bgraph.toml [index] exclude they analyze the trees without the excluded files.
 func Ecosystems(rf *rules.File) []eco.Ecosystem {
-	return withExclude([]eco.Ecosystem{node.New(rf), rust.New(rf), python.New(rf), dotnet.New(rf), jvm.New(rf), golang.New(rf), php.New(rf), ruby.New(rf), swift.New(), cpp.New(), dart.New(rf), elixir.New()}, rf)
+	return withExclude([]eco.Ecosystem{node.New(rf), rust.New(rf), python.New(rf), dotnet.New(rf), jvm.New(rf), golang.New(rf), php.New(rf), ruby.New(rf), swift.New(), cpp.New(), dart.New(rf), elixir.New(), zig.New()}, rf)
 }
 
 // loadRules reads bgraph.toml of tree t, or, when t has none, the one on disk at the repository root: a bgraph.toml that git

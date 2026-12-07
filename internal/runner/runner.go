@@ -39,6 +39,7 @@ import (
 	"github.com/qxbao/bgraph/internal/eco/php"
 	"github.com/qxbao/bgraph/internal/eco/ruby"
 	"github.com/qxbao/bgraph/internal/eco/swift"
+	"github.com/qxbao/bgraph/internal/eco/zig"
 	"github.com/qxbao/bgraph/internal/model"
 )
 
@@ -125,7 +126,7 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 	groups := map[key]*nodeGroup{}
 	var keys []key
 	var cargoTests, pyTests, dotnetTests, jvmTests, goTests, rbTests, phpTests, swiftTests, dartTests []model.SelectedTest
-	var cppTests, elixirTests []model.SelectedTest
+	var cppTests, elixirTests, zigTests []model.SelectedTest
 	for _, t := range sel.Tests {
 		if t.Runner == "cargo" {
 			cargoTests = append(cargoTests, t) // units are virtual targets, not files: dedicated adapter
@@ -161,6 +162,10 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 		}
 		if t.Runner == elixir.RunnerMix {
 			elixirTests = append(elixirTests, t) // one `mix test` per Mix project (elixir.go)
+			continue
+		}
+		if t.Runner == zig.RunnerZigBuild || t.Runner == zig.RunnerZigTest {
+			zigTests = append(zigTests, t) // Zig test files and build.zig test steps (zig.go)
 			continue
 		}
 		if t.Runner == "rspec" || t.Runner == "rails" || t.Runner == "minitest" || t.Runner == "rake" || t.Runner == ruby.RunnerCucumber {
@@ -290,6 +295,9 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 		cmds, notes := elixirCommands(elixirTests, opt)
 		plan.Commands = append(plan.Commands, cmds...)
 		plan.Notes = append(plan.Notes, notes...)
+	}
+	if len(zigTests) > 0 {
+		plan.Commands = append(plan.Commands, zigCommands(zigTests, opt)...)
 	}
 	return plan, nil
 }

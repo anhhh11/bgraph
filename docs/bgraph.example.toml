@@ -38,6 +38,7 @@
 #             Swift uses a package or test target directory, or an ID such as "swift:packages/kit::test:KitTests".
 #             C and C++ use a build project directory or an ID such as "cpp:cmake:library::test:parse".
 #             Elixir uses a test file path, glob, Mix project directory, or "<elixir-all-tests:apps/core>".
+#             Zig uses a project directory, test root directory, or an ID such as "zig:packages/core::test:src/math_test.zig".
 #             A target that matches no test unit is a configuration error: the selection becomes full (user_rule).
 #   reason  : free text, shown in explanations. Strongly recommended; nothing checks it.
 # ---------------------------------------------------------------------------------------------------------------------
