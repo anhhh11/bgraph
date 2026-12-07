@@ -90,9 +90,55 @@ func (c *Cache) PutLinkTarget(oid, target string) {
 	c.newLinks[oid] = struct{}{}
 }
 
+// ErrStateInRepo: the state directory lies inside the repository. Its files (scan.sqlite, analysis/, dynamic/) would be
+// untracked changes of the working tree bgraph diffs, and `bgraph record` would refuse the dirty tree.
+var ErrStateInRepo = errors.New("the state directory is inside the repository")
+
+// CheckOutsideRepo returns an error wrapping ErrStateInRepo when dir is repoRoot or lies under it (symbolic links
+// resolved where the paths exist; case-insensitive where the OS is).
+func CheckOutsideRepo(dir, repoRoot string) error {
+	d, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	r, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return err
+	}
+	for _, dd := range realForms(d) {
+		for _, rr := range realForms(r) {
+			if rel, err := filepath.Rel(rr, dd); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("%w: %s is in %s; use a directory outside it", ErrStateInRepo, d, r)
+			}
+		}
+	}
+	return nil
+}
+
+// realForms returns p and, when it differs, p with symbolic links resolved in its longest existing prefix.
+func realForms(p string) []string {
+	out := []string{p}
+	rest := ""
+	for cur := p; ; {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			if r := filepath.Join(real, rest); r != p {
+				out = append(out, r)
+			}
+			return out
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return out
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
+}
+
 // DefaultDir returns the repo's cache directory: $BGRAPH_CACHE_DIR/<first 16 hex of sha256(absolute path)> when
 // BGRAPH_CACHE_DIR is set, else os.UserCacheDir()/bgraph/<first 16 hex of sha256(absolute path)>.
-// Never inside the repo unless BGRAPH_CACHE_DIR points there.
+// A BGRAPH_CACHE_DIR inside the repo is an error (ErrStateInRepo). The user cache directory is not checked: a repository
+// may hold the home directory (dotfiles), and the cache there is expected to be ignored.
 func DefaultDir(repoRoot string) (string, error) {
 	abs, err := filepath.Abs(repoRoot)
 	if err != nil {
@@ -103,6 +149,9 @@ func DefaultDir(repoRoot string) (string, error) {
 		base, err = filepath.Abs(env)
 		if err != nil {
 			return "", err
+		}
+		if err := CheckOutsideRepo(base, abs); err != nil {
+			return "", fmt.Errorf("BGRAPH_CACHE_DIR: %w", err)
 		}
 	} else {
 		u, err := os.UserCacheDir()

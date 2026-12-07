@@ -53,21 +53,22 @@ type (
 // Options configures Index.
 type Options struct {
 	// StateDir: durable index directory (an embedding program may pass its own state directory). Empty → the user's cache directory
-	// (scancache.DefaultDir), never inside the repo.
+	// (scancache.DefaultDir). Open fails when it (or $BGRAPH_CACHE_DIR) lies inside the repository: its files would be changes
+	// of the working tree.
 	StateDir string
 	// MemoryOnly: do not write the durable cache (tests, one-shot runs). The dynamic layer still reads and writes its records
 	// under StateDir when one is given.
 	MemoryOnly bool
-	// Python: interpreter of the dynamic layer (docs/dynamic-layer.md §5), overriding bgraph.toml [dynamic_layer] python. A path with
+	// Python: interpreter of the dynamic layer (docs/dynamic-layer.md Â§5), overriding bgraph.toml [dynamic_layer] python. A path with
 	// a separator is relative to the repo root; a bare name is looked up on PATH.
 	Python string
 	// TrustNativeEnv forces [dynamic_layer] trust_native_env = true (records and fingerprints use the trusting collector ID).
 	TrustNativeEnv bool
-	// Node: node executable of the dynamic layer (docs/dynamic-layer.md §8), overriding bgraph.toml [dynamic_layer] node.
+	// Node: node executable of the dynamic layer (docs/dynamic-layer.md Â§8), overriding bgraph.toml [dynamic_layer] node.
 	Node string
-	// Ruby: Ruby executable of the dynamic layer (docs/dynamic-layer.md §10), overriding bgraph.toml [dynamic_layer] ruby.
+	// Ruby: Ruby executable of the dynamic layer (docs/dynamic-layer.md Â§10), overriding bgraph.toml [dynamic_layer] ruby.
 	Ruby string
-	// PHP: PHP executable of the dynamic layer (docs/dynamic-layer.md §11), overriding bgraph.toml [dynamic_layer] php.
+	// PHP: PHP executable of the dynamic layer (docs/dynamic-layer.md Â§11), overriding bgraph.toml [dynamic_layer] php.
 	PHP string
 	// Go: go command of the dynamic layer, overriding bgraph.toml [dynamic_layer] go.
 	Go string
@@ -90,11 +91,11 @@ type Index struct {
 	// stateDir: where the dynamic layer keeps its records (empty: none, the layer cannot narrow).
 	stateDir string
 	probes   pydyn.ProbeCache
-	// nodeProbes caches the node executable's description (docs/dynamic-layer.md §8.4).
+	// nodeProbes caches the node executable's description (docs/dynamic-layer.md Â§8.4).
 	nodeProbes nodedyn.ProbeCache
-	// rubyProbes caches the Ruby executable's description (docs/dynamic-layer.md §10.5).
+	// rubyProbes caches the Ruby executable's description (docs/dynamic-layer.md Â§10.5).
 	rubyProbes rbdyn.ProbeCache
-	// phpProbes caches the PHP executable's probe (docs/dynamic-layer.md §11.5).
+	// phpProbes caches the PHP executable's probe (docs/dynamic-layer.md Â§11.5).
 	phpProbes phpdyn.ProbeCache
 	// goProbes caches the go command's probe (go env).
 	goProbes godyn.ProbeCache
@@ -127,12 +128,18 @@ func Open(ctx context.Context, root string, opt Options) (*Index, error) {
 			return nil, fmt.Errorf("state dir: %w", err)
 		}
 		stateDir = absState
+		if err := scancache.CheckOutsideRepo(stateDir, r.Root); err != nil {
+			return nil, fmt.Errorf("state dir: %w", err)
+		}
 	}
 	ix := &Index{repo: r, cache: scancache.New(), opt: opt, stateDir: stateDir}
 	if !opt.MemoryOnly {
 		dir := stateDir
 		if dir == "" {
 			dir, err = scancache.DefaultDir(r.Root)
+			if errors.Is(err, scancache.ErrStateInRepo) {
+				return nil, err
+			}
 		}
 		if err == nil && dir != "" {
 			if c, err := scancache.Open(dir); err == nil {
@@ -160,8 +167,8 @@ func (ix *Index) Close() error {
 
 // Change describes the change to select tests for.
 type Change struct {
-	Base string // base ref or OID; empty → full (no_base)
-	// Head: target commit; empty or Worktree=true → the working tree (including staged, unstaged and untracked parts).
+	Base string // base ref or OID; empty â full (no_base)
+	// Head: target commit; empty or Worktree=true â the working tree (including staged, unstaged and untracked parts).
 	Head             string
 	Worktree         bool
 	PreviouslyFailed []string

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -628,5 +629,39 @@ func TestPruneIdleRows(t *testing.T) {
 	}
 	if _, err := c4.Scan(ct, drop[0]); err != nil || ct.reads.Load() != 1 {
 		t.Fatalf("a pruned row is a miss and is re-scanned: reads=%d err=%v", ct.reads.Load(), err)
+	}
+}
+
+func TestCheckOutsideRepo(t *testing.T) {
+	repo := t.TempDir()
+	other := t.TempDir()
+	for _, tc := range []struct {
+		dir    string
+		inside bool
+	}{
+		{repo, true},
+		{filepath.Join(repo, ".bgraph-state"), true},
+		{filepath.Join(repo, "a", "b"), true},
+		{filepath.Join(repo, "..", filepath.Base(repo)+"-state"), false},
+		{other, false},
+	} {
+		err := CheckOutsideRepo(tc.dir, repo)
+		if got := errors.Is(err, ErrStateInRepo); got != tc.inside {
+			t.Errorf("%s: inside=%v, want %v (err %v)", tc.dir, got, tc.inside, err)
+		}
+	}
+	link := filepath.Join(other, "link")
+	if err := os.Symlink(repo, link); err == nil {
+		if err := CheckOutsideRepo(filepath.Join(link, "state"), repo); !errors.Is(err, ErrStateInRepo) {
+			t.Errorf("a symbolic link into the repo must count as inside: %v", err)
+		}
+	}
+
+	t.Setenv("BGRAPH_CACHE_DIR", filepath.Join(repo, "cache"))
+	if _, err := DefaultDir(repo); !errors.Is(err, ErrStateInRepo) {
+		t.Fatalf("BGRAPH_CACHE_DIR inside the repo must be refused: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "cache")); err == nil {
+		t.Fatal("nothing must be created in the repo")
 	}
 }

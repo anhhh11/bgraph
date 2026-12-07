@@ -2,7 +2,8 @@
 
 `bgraph <command> [flags]`. Every command that reads a repository takes `--root DIR` (any directory inside the
 repository; default `.`) and `--state-dir DIR` (override the durable cache and dynamic-record directory; default
-`$BGRAPH_CACHE_DIR/<repo-hash>` when `BGRAPH_CACHE_DIR` is set, else `<user cache dir>/bgraph/<repo-hash>`).
+`$BGRAPH_CACHE_DIR/<repo-hash>` when `BGRAPH_CACHE_DIR` is set, else `<user cache dir>/bgraph/<repo-hash>`). Both must
+lie outside the repository: a state directory inside it is an error, as its files would be changes of the working tree.
 
 | Command | Purpose |
 |---|---|

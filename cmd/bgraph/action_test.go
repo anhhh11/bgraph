@@ -102,6 +102,29 @@ func TestCLICommandJSONShellAndStateDir(t *testing.T) {
 	if err != nil || len(ents) != 1 || len(ents[0].Name()) != 16 {
 		t.Fatalf("expected 16-hex repo dir inside BGRAPH_CACHE_DIR, got %v (err=%v)", ents, err)
 	}
+
+	// A state directory inside the repository is refused, from --state-dir or BGRAPH_CACHE_DIR: its files would be
+	// untracked changes of the working tree being diffed. Nothing is created there.
+	inRepo := filepath.Join(root, ".bgraph-state")
+	for _, tc := range []struct {
+		name string
+		argv []string
+		env  string
+	}{
+		{"flag", []string{"index", "--root", root, "--state-dir", inRepo}, envCache},
+		{"flag_root", []string{"dynamic", "import", "--root", root, "--state-dir", root, junitPath}, envCache},
+		{"env", []string{"index", "--root", root}, inRepo},
+	} {
+		t.Setenv("BGRAPH_CACHE_DIR", tc.env)
+		out.Reset()
+		errb.Reset()
+		if code := run(tc.argv, &out, &errb); code == 0 || !strings.Contains(errb.String(), "inside the repository") {
+			t.Errorf("%s: state dir in the repo must fail: exit %d stderr=%s", tc.name, code, errb.String())
+		}
+		if _, err := os.Stat(inRepo); err == nil {
+			t.Fatalf("%s: %s must not be created", tc.name, inRepo)
+		}
+	}
 }
 
 func TestActionRunSinglePassAndArgsParsing(t *testing.T) {
