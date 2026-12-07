@@ -178,6 +178,17 @@ type ScanResult struct {
 	Go *GoScan `json:"go,omitempty"`
 	// Dart is the optional namespace information extracted from a Dart file.
 	Dart *DartScan `json:"dart,omitempty"`
+	// JVM is set by the JVM source scanner (.scala, .sc, .groovy files).
+	JVM *JVMScan `json:"jvm,omitempty"`
+}
+
+// JVMScan holds the package declarations, declared type names, path-like string literals and Spock test flag
+// extracted from a .scala, .sc or .groovy source file.
+type JVMScan struct {
+	Packages  []string `json:"packages,omitempty"`
+	Types     []string `json:"types,omitempty"`
+	Strings   []string `json:"strings,omitempty"`
+	SpockSpec bool     `json:"spock_spec,omitempty"`
 }
 
 // DartScan describes the syntactic subset used for narrowing through re-exports.

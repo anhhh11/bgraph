@@ -19,7 +19,12 @@ import (
 // Optional trailer for Go results (after the Rust one if both were ever present): [2][str package][uvarint embed count] per embed:
 // [str pattern][uvarint line][str unknown]; [uvarint string count][str...].
 
-const codecVersion = 1
+// Optional trailer for JVM (.scala/.sc/.groovy) results: [6][spock byte][strs packages][strs types][strs strings].
+
+const (
+	codecVersion = 1
+	tagJVM       = 6
+)
 
 var kinds = []model.ImportKind{
 	model.ImportStatic, model.ImportTypeOnly, model.ImportDynamic, model.ImportRequire, model.ImportResolve,
@@ -122,6 +127,17 @@ func encode(r model.ScanResult) []byte {
 			b = append(b, hide)
 			b = appendStrings(b, ex.Names)
 		}
+	}
+	if j := r.JVM; j != nil {
+		b = append(b, tagJVM)
+		var spock byte
+		if j.SpockSpec {
+			spock = 1
+		}
+		b = append(b, spock)
+		b = appendStrings(b, j.Packages)
+		b = appendStrings(b, j.Types)
+		b = appendStrings(b, j.Strings)
 	}
 	return b
 }
@@ -228,6 +244,8 @@ func decode(b []byte) (model.ScanResult, error) {
 			out.Go, err = decodeGo(r)
 		case tag == 3 && out.Dart == nil:
 			out.Dart, err = decodeDart(r)
+		case tag == tagJVM && out.JVM == nil:
+			out.JVM, err = decodeJVM(r)
 		default:
 			err = errCodec
 		}
@@ -248,6 +266,17 @@ func decodeDart(r *reader) (*model.DartScan, error) {
 		d.Exports = append(d.Exports, model.DartExport{URI: r.str(), Hide: r.byte() != 0, Names: r.strs()})
 	}
 	return d, r.err
+}
+
+func decodeJVM(r *reader) (*model.JVMScan, error) {
+	spock := r.byte() != 0
+	j := &model.JVMScan{
+		SpockSpec: spock,
+		Packages:  r.strs(),
+		Types:     r.strs(),
+		Strings:   r.strs(),
+	}
+	return j, r.err
 }
 
 func decodeRust(r *reader) (*model.RustScan, error) {

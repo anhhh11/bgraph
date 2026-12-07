@@ -14,13 +14,14 @@ import (
 // resolve to an existing file or directory the module does not own are dependencies of the module. Paths assembled at run time
 // (concatenation, System.getProperty, Paths.get with variables) are not seen.
 
-// testSourceExts are the source files scanned for path literals.
-var testSourceExts = map[string]bool{".java": true, ".kt": true, ".groovy": true, ".scala": true}
+// testSourceExts are the Java/Kotlin source files prefetched directly for path literals (.scala and .groovy go through scancache).
+var testSourceExts = map[string]bool{".java": true, ".kt": true}
 
-// testSource: rel (relative to the unit directory) is a source file of a test source set: src/test*/**, src/*Test/** (Kotlin
-// Multiplatform jvmTest, commonTest, Android androidTest), src/it/**, src/testFixtures/**.
+// testSource: rel (relative to the directory of a Maven, Gradle or sbt unit) is a source file of a test source set:
+// src/test*/**, src/*Test/** (Kotlin Multiplatform jvmTest, commonTest, Android androidTest), src/it/**, src/testFixtures/**.
+// Mill units go through unitTestSource: their test sources are in the module's test object directories.
 func testSource(rel string) bool {
-	if !testSourceExts[path.Ext(rel)] {
+	if !isLiteralSourceExt(path.Ext(rel)) {
 		return false
 	}
 	r, ok := strings.CutPrefix(rel, "src/")
@@ -81,7 +82,7 @@ func (e *Eco) prefetchLiterals(t tree.Tree, units []*unit) {
 			}
 			d, rel = f[:i], f[i+1:]
 		}
-		if dirs[d] && testSource(rel) && !skipFile(f) {
+		if dirs[d] && testSourceExts[path.Ext(f)] && testSource(rel) && !skipFile(f) {
 			files = append(files, f)
 		}
 	}
@@ -169,4 +170,10 @@ func literalTarget(s, base string) (string, bool) {
 		return "", false
 	}
 	return tg, true
+}
+
+// isLiteralSourceExt: the path literals of test sources with this extension are dependencies (.java/.kt read directly,
+// .scala/.groovy through the scan cache).
+func isLiteralSourceExt(ext string) bool {
+	return testSourceExts[ext] || ext == ".scala" || ext == ".groovy"
 }

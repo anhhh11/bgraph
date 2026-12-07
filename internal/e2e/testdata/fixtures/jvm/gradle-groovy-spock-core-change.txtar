@@ -1,0 +1,32 @@
+A Groovy source change in a Gradle project selects that project and downstream Spock projects, sparing unrelated modules.
+-- base/settings.gradle --
+include ':core', ':checkout', ':admin'
+-- base/core/build.gradle --
+plugins { id 'groovy' }
+-- base/core/src/main/groovy/com/acme/Cart.groovy --
+package com.acme
+class Cart { int total = 0 }
+-- base/checkout/build.gradle --
+plugins { id 'groovy' }
+dependencies {
+  implementation project(':core')
+}
+-- base/checkout/src/test/groovy/com/acme/CheckoutSpec.groovy --
+package com.acme
+import spock.lang.Specification
+class CheckoutSpec extends Specification {}
+-- base/admin/build.gradle --
+plugins { id 'groovy' }
+-- base/admin/src/test/groovy/com/acme/AdminSpec.groovy --
+package com.acme
+import spock.lang.Specification
+class AdminSpec extends Specification {}
+-- head/core/src/main/groovy/com/acme/Cart.groovy --
+package com.acme
+class Cart { int total = 1 }
+-- want --
+scope graph
+notfull
+select gradle::core
+select gradle::checkout
+noselect gradle::admin

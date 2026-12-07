@@ -256,4 +256,40 @@ func TestNarrow(t *testing.T) {
 	if got := run(q, "core/src/main/java/a/Foo.java"); got.ClassFilter || !strings.Contains(got.Dynamic, "no class-list record") {
 		t.Errorf("env mismatch: %+v", got)
 	}
+	// Modules containing Scala or Groovy sources stay whole (never narrowed to Java/Kotlin Surefire class lists).
+	withScala := with(baseFiles, map[string]string{"core/src/test/scala/a/ExtraSpec.scala": "package a\nclass ExtraSpec\n"})
+	q = p
+	q.Base, q.Head = withScala, withScala
+	if got := run(q, "core/src/main/java/a/Foo.java"); got.ClassFilter || !strings.Contains(got.Dynamic, "Scala or Groovy") {
+		t.Errorf("Scala module narrowed instead of staying whole: %+v", got)
+	}
+	withGroovy := with(baseFiles, map[string]string{"core/src/test/groovy/a/ExtraSpec.groovy": "package a\nclass ExtraSpec {}\n"})
+	q = p
+	q.Base, q.Head = withGroovy, withGroovy
+	if got := run(q, "core/src/main/java/a/Foo.java"); got.ClassFilter || !strings.Contains(got.Dynamic, "Scala or Groovy") {
+		t.Errorf("Groovy module narrowed instead of staying whole: %+v", got)
+	}
+}
+
+// nonNarrowableDirs finds, in one pass, every module directory with a Scala or Groovy source under its src/.
+func TestNonNarrowableDirs(t *testing.T) {
+	got := nonNarrowableDirs(tree.NewMapTree(map[string]string{
+		"src/main/scala/A.scala":             "",
+		"core/src/test/groovy/BSpec.groovy":  "",
+		"api/src/main/java/C.java":           "",
+		"lib/src/main/resources/src/x.scala": "",
+		"docs/notes.scala":                   "",
+	}))
+	want := map[string]bool{".": true, "core": true, "lib": true, "lib/src/main/resources": true}
+	if len(got) != len(want) {
+		t.Fatalf("dirs = %v, want %v", got, want)
+	}
+	for d := range want {
+		if !got[d] {
+			t.Errorf("missing %q in %v", d, got)
+		}
+	}
+	if len(nonNarrowableDirs(nil)) != 0 {
+		t.Error("nil tree")
+	}
 }

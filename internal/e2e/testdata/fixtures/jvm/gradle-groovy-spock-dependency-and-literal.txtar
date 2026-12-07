@@ -1,0 +1,48 @@
+A Groovy Spock Specification test source resolves static fixture path literals in sibling modules while ignoring comments and multiline triple-quoted strings.
+-- base/settings.gradle --
+include ':core', ':checkout', ':admin', ':data'
+-- base/core/build.gradle --
+plugins { id 'groovy' }
+-- base/core/src/main/groovy/com/acme/Cart.groovy --
+package com.acme
+class Cart {}
+-- base/checkout/build.gradle --
+plugins { id 'groovy' }
+dependencies {
+  implementation project(':core')
+}
+-- base/checkout/src/test/groovy/com/acme/CheckoutSpec.groovy --
+package com.acme
+
+import spock.lang.Specification
+
+class CheckoutSpec extends Specification {
+  def "loads sibling module fixture"() {
+    given:
+    // '../admin/src/test/resources/ignored.json'
+    def doc = '''multiline
+      ../admin/src/test/resources/ignored.json
+    '''
+    def fixture = '../data/src/test/resources/cart.json'
+
+    expect:
+    fixture != null && doc != null
+  }
+}
+-- base/admin/build.gradle --
+plugins { id 'groovy' }
+-- base/admin/src/test/resources/ignored.json --
+{"a": 1}
+-- base/data/build.gradle --
+plugins { id 'groovy' }
+-- base/data/src/test/resources/cart.json --
+{"items": []}
+-- head/data/src/test/resources/cart.json --
+{"items": [1]}
+-- want --
+scope graph
+notfull
+select gradle::data
+select gradle::checkout
+noselect gradle::core
+noselect gradle::admin
