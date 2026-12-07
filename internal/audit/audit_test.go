@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -279,5 +280,74 @@ func TestJUnitPHPClassAndSuiteFailure(t *testing.T) {
 	}
 	if r.Failures[1].Classname != "com.example.BrokenBeforeAllTest" || r.Failures[1].Message != "static init boom" {
 		t.Errorf("suite error: %+v", r.Failures[1])
+	}
+}
+
+func TestTRXAbortAfterFailuresAndCodeBase(t *testing.T) {
+	// A test failed, then the host crashed: the crash must still surface (the tests that never ran may have been narrowed
+	// out). codeBase keeps the real case while VSTest lowercases storage, so codeBase wins.
+	crashed := `<?xml version="1.0"?><TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">` +
+		`<TestDefinitions>` +
+		`<UnitTest id="1" storage="/home/ci/myrepo/tests/a.tests/bin/debug/a.tests.dll"><TestMethod codeBase="/home/ci/MyRepo/tests/A.Tests/bin/Debug/A.Tests.dll" className="A.Tests.Y" name="Fails"/></UnitTest>` +
+		`<UnitTest id="2" storage="/home/ci/myrepo/tests/a.tests/bin/debug/a.tests.dll"><TestMethod codeBase="/home/ci/MyRepo/tests/A.Tests/bin/Debug/A.Tests.dll" className="A.Tests.X" name="Overflows"/></UnitTest>` +
+		`</TestDefinitions>` +
+		`<Results><UnitTestResult testId="1" testName="Fails" outcome="Failed"/></Results>` +
+		`<ResultSummary outcome="Failed"><Counters total="2" executed="1" failed="1"/><RunInfos><RunInfo outcome="Error"><Text>The active test run was aborted. Reason: Test host process crashed : Stack overflow.</Text></RunInfo></RunInfos></ResultSummary>` +
+		`</TestRun>`
+	r, err := ParseBytes([]byte(crashed), "trx")
+	if err != nil || len(r.Failures) != 2 || r.Failures[0].Case != "Fails" || r.Failures[1].Test != "(test run aborted)" {
+		t.Fatalf("crash after a failure: %+v, %v", r, err)
+	}
+	const want = "/home/ci/MyRepo/tests/A.Tests/bin/Debug/A.Tests.dll"
+	if r.Failures[0].Storage != want || r.Failures[1].Storage != want {
+		t.Errorf("storage should come from codeBase: %+v", r.Failures)
+	}
+
+	// An ordinary failing run (outcome Failed, error counter for an Error-outcome test) gets no fabricated abort.
+	failing := `<?xml version="1.0"?><TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">` +
+		`<TestDefinitions><UnitTest id="1"><TestMethod className="A.Tests.Y" name="Fails"/></UnitTest></TestDefinitions>` +
+		`<Results><UnitTestResult testId="1" testName="Fails" outcome="Error"/></Results>` +
+		`<ResultSummary outcome="Failed"><Counters total="1" executed="1" error="1"/></ResultSummary>` +
+		`</TestRun>`
+	r, err = ParseBytes([]byte(failing), "trx")
+	if err != nil || len(r.Failures) != 1 || r.Failures[0].Case != "Fails" {
+		t.Fatalf("failing run: %+v, %v", r, err)
+	}
+}
+
+func TestJUnitSuiteFailureWithNestedSuitesAndCases(t *testing.T) {
+	xml := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="com.x.OuterTest">
+    <error message="@BeforeAll boom"/>
+    <testsuite name="com.x.OuterTest$Inner">
+      <testcase classname="com.x.OuterTest$Inner" name="ok"/>
+    </testsuite>
+  </testsuite>
+  <testsuite name="com.x.AfterAllTest">
+    <testcase classname="com.x.AfterAllTest" name="a"><failure message="assert a"/></testcase>
+    <error message="@AfterAll cleanup failed"/>
+  </testsuite>
+  <testsuite name="com.x.CopiedTest">
+    <testcase classname="com.x.CopiedTest" name="b"><failure message="assert b"/></testcase>
+    <failure message="assert b"/>
+  </testsuite>
+</testsuites>`
+	r, err := ParseBytes([]byte(xml), "junit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, f := range r.Failures {
+		got = append(got, f.Test+"|"+f.Message)
+	}
+	want := []string{
+		"com.x.OuterTest|@BeforeAll boom",
+		"com.x.AfterAllTest > a|assert a",
+		"com.x.AfterAllTest|@AfterAll cleanup failed",
+		"com.x.CopiedTest > b|assert b",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("failures:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }

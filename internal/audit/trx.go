@@ -72,7 +72,9 @@ func parseTRX(data []byte) (Result, error) {
 	storages := map[string]bool{}
 	for _, d := range run.Definitions {
 		cls := cleanTRXClass(d.Method.ClassName)
-		st := firstNonEmpty(d.Storage, d.Method.CodeBase)
+		// VSTest writes UnitTest.storage lowercased; TestMethod.codeBase keeps the real case, which matters for
+		// repo-relative attribution on case-sensitive file systems.
+		st := firstNonEmpty(d.Method.CodeBase, d.Storage)
 		if st != "" {
 			storages[st] = true
 			soleStorage = st
@@ -133,17 +135,45 @@ func parseTRX(data []byte) (Result, error) {
 		visit(ur)
 	}
 
-	// A crashed or aborted test host can leave 0 failed UnitTestResults while ResultSummary records the abort.
+	// A crashed or aborted test host leaves the tests after the crash without a UnitTestResult; ResultSummary records the
+	// abort. Report it whether or not other tests failed first: the tests that never ran may include narrowed-out ones.
+	// With no per-test failure, any error signal in the summary (error/timeout counters, a failed outcome) is unexplained
+	// and must surface. With per-test failures those signals are already accounted for: only a real abort adds one.
+	var why string
 	if len(r.Failures) == 0 {
-		if why := trxRunFailure(&run); why != "" {
-			r.Failures = append(r.Failures, Failure{
-				Test:    "(test run aborted)",
-				Message: clip(why),
-				Storage: soleStorage,
-			})
-		}
+		why = trxRunFailure(&run)
+	} else {
+		why = trxRunAbort(&run)
+	}
+	if why != "" {
+		r.Failures = append(r.Failures, Failure{
+			Test:    "(test run aborted)",
+			Message: clip(why),
+			Storage: soleStorage,
+		})
 	}
 	return r, nil
+}
+
+// trxRunAbort describes a test host crash or run abort recorded in ResultSummary, or returns "". Unlike trxRunFailure it
+// ignores signals that per-test failures already explain (outcome "Failed", error/timeout counters).
+func trxRunAbort(run *trxRun) string {
+	c := run.Summary.Counters
+	aborted := c.Aborted+c.Disconnected+c.PassedButRunAborted > 0
+	for _, ri := range run.Summary.RunInfos {
+		t := strings.ToLower(ri.Text)
+		if strings.EqualFold(ri.Outcome, "Error") && (strings.Contains(t, "aborted") || strings.Contains(t, "crashed")) {
+			return ri.Text
+		}
+	}
+	if aborted {
+		return fmt.Sprintf("test host reported %d aborted, %d disconnected", c.Aborted+c.PassedButRunAborted, c.Disconnected)
+	}
+	switch strings.TrimSpace(run.Summary.Outcome) {
+	case "Aborted", "Disconnected":
+		return "test run outcome: " + strings.TrimSpace(run.Summary.Outcome)
+	}
+	return ""
 }
 
 // cleanTRXClass strips optional assembly qualification ("Ns.Type, Assembly, Version=...") from TestMethod.className.
