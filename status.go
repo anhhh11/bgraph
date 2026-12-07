@@ -141,7 +141,7 @@ func (ix *Index) RepoStatusFor(ctx context.Context, ecoFilter string) (RepoStatu
 	}
 
 	start := time.Now()
-	change, wt, err := ix.repo.Snapshot(ctx, head)
+	change, wt, err := ix.repo.SnapshotWithExcludes(ctx, head, ix.diskIndexExcludes())
 	if err != nil {
 		return st, err
 	}

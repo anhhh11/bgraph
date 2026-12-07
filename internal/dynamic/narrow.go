@@ -8,6 +8,7 @@ import (
 
 	"github.com/qxbao/bgraph/internal/classify"
 	"github.com/qxbao/bgraph/internal/eco/dart"
+	"github.com/qxbao/bgraph/internal/eco/elixir"
 	"github.com/qxbao/bgraph/internal/eco/jvm"
 	"github.com/qxbao/bgraph/internal/eco/node"
 	"github.com/qxbao/bgraph/internal/eco/php"
@@ -65,6 +66,8 @@ var sourceFile = map[string]func(p string) bool{
 	"rust": rust.DynamicSource,
 	// dart: the Dart/Flutter per-test-file layer (docs/dynamic-layer.md §14, package dartdyn) has its own guards and narrowing.
 	"dart": dart.DynamicSource,
+	// elixir: the Elixir BEAM :cover per-test-file layer (package elixirdyn) has its own guards and narrowing.
+	"elixir": elixir.DynamicSource,
 }
 
 // Supported reports whether eco has a dynamic layer.

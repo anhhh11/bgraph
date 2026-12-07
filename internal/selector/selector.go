@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/qxbao/bgraph/internal/classify"
+	"github.com/qxbao/bgraph/internal/contract"
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/glob"
 	"github.com/qxbao/bgraph/internal/graph"
@@ -251,7 +252,12 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		projects = append(projects, ba.Projects...)
 		units = append(units, ha.Tests...)
 	}
-	g := graph.Build(append(all, eco.LinkAnalysis(in.BaseTree), eco.LinkAnalysis(in.HeadTree))...)
+	cp := contract.Analyze(in.BaseTree, in.HeadTree, in.Rules)
+	extra := []*eco.Analysis{eco.LinkAnalysis(in.BaseTree), eco.LinkAnalysis(in.HeadTree)}
+	if cp != nil && cp.Analysis != nil {
+		extra = append(extra, cp.Analysis)
+	}
+	g := graph.Build(append(all, extra...)...)
 	res.Graph = g
 	links := linkSides(in.BaseTree, in.HeadTree)
 	// A file read through symbolic links changes every path that reads it (its aliases): they are classified as changed files
@@ -422,6 +428,29 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 						seeds = append(seeds, graph.Seed{Path: sd, Reason: w.Reason + " " + p})
 					}
 				}
+			}
+		}
+		// 3b. MICROSCOPE polyglot contract specs (.proto, OpenAPI, .graphql, SQL migrations).
+		if cp != nil {
+			if dec := cp.Classify(p, c.Status, g); dec.Claimed {
+				claimed = true
+				info[p].Claimed = append(info[p].Claimed, "contract")
+				for _, w := range dec.Widenings {
+					s.widen(w)
+				}
+				if dec.EarlyCutoff {
+					if g.HasNonContractDependents(p) {
+						seeds = append(seeds, graph.Seed{Path: p, Reason: seedReason})
+					}
+					continue
+				}
+				for _, sd := range dec.Seeds {
+					seeds = append(seeds, graph.Seed{Path: sd, Reason: "changed contract " + p})
+				}
+				if g.HasNonContractDependents(p) {
+					seeds = append(seeds, graph.Seed{Path: p, Reason: seedReason})
+				}
+				continue
 			}
 		}
 		// 4. Graph node: walk backwards (even if already widened because of config: the union does no harm).

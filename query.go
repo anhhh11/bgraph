@@ -25,7 +25,7 @@ func (ix *Index) analyzeRev(ctx context.Context, rev string) (*analyzed, error) 
 		if err != nil {
 			return nil, err
 		}
-		_, wt, err := ix.repo.Snapshot(ctx, head)
+		_, wt, err := ix.repo.SnapshotWithExcludes(ctx, head, ix.diskIndexExcludes())
 		if err != nil {
 			return nil, err
 		}

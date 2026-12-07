@@ -14,6 +14,7 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic"
 	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/dotnetdyn"
+	"github.com/qxbao/bgraph/internal/dynamic/elixirdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
 	"github.com/qxbao/bgraph/internal/dynamic/nodedyn"
 	"github.com/qxbao/bgraph/internal/dynamic/phpdyn"
@@ -36,7 +37,7 @@ type DynamicRecord = dynamic.Record
 
 // RecordOptions configures Index.Record.
 type RecordOptions struct {
-	// Eco: the ecosystem to record ("python", "node", "jvm", "dotnet", "ruby", "php", "go", "rust" or "dart"). Empty: the ecosystems of bgraph.toml [dynamic_layer] ecosystems when
+	// Eco: the ecosystem to record ("python", "node", "jvm", "dotnet", "ruby", "php", "go", "rust", "dart" or "elixir"). Empty: the ecosystems of bgraph.toml [dynamic_layer] ecosystems when
 	// set, otherwise every ecosystem with a dynamic layer that has test units.
 	Eco        string
 	Units      string        // glob on unit IDs (test files); empty: every unit
@@ -53,7 +54,7 @@ type RecordOptions struct {
 	BuildArgs []string
 	// KeepLogs keeps the JVM collector logs (for debugging; they are removed by default).
 	KeepLogs bool
-	// Resume (Python, Node, Ruby, PHP, Go, Rust, Dart): do not run again the units or test functions whose stored record (in the state
+	// Resume (Python, Node, Ruby, PHP, Go, Rust, Dart, Elixir): do not run again the units or test functions whose stored record (in the state
 	// directory, or Out) is still current at the recorded tree: same environment and collector, passed, dependencies unchanged.
 	// Their records stay as they are. With a recording cancelled midway (whose finished records are stored), the next Resume run
 	// only runs what is left.
@@ -520,7 +521,10 @@ func reasonKey(why string) string {
 		"spawns isolate or loads dynamic URI (unobserved by Dart VM coverage): ", "uses dart:mirrors (reflection is unobserved by Dart VM coverage): ",
 		"reads Flutter assets or goldens (unobserved by Dart VM coverage): ", "executed untracked repository file ",
 		"missing coverage canary for ", "missing test suite canary for ", "empty LCOV coverage report for ",
-		"non-VM test platform ", "uncertain scan of ", "escaped import URI (unobserved by Dart VM coverage): "} {
+		"non-VM test platform ", "uncertain scan of ", "escaped import URI (unobserved by Dart VM coverage): ",
+		"uses unobserved I/O (", "uses unobserved native/port I/O (", "uses dynamic code loading (", "uses dynamic code/priv loading (",
+		"opened external port or OS command: ", "unmapped BEAM module ", "loaded untracked repository file ",
+		"malformed coverage entry for ", "mix compile failed: "} {
 		if strings.HasPrefix(why, pre) {
 			return strings.TrimSpace(pre)
 		}
@@ -639,6 +643,11 @@ func (ix *Index) DynamicStatusOf(ctx context.Context, eco string) (DynamicStatus
 		envs, envErr := ix.dartStatusEnvs(ctx, an, ht)
 		st.EnvError = envErr
 		envOf = func(unit string) string { return envs[unit] }
+	} else if eco == elixirdyn.Eco {
+		collector = elixirdyn.CollectorID
+		envs, envErr := ix.elixirStatusEnvs(ctx, an, ht)
+		st.EnvError = envErr
+		envOf = func(unit string) string { return envs[unit] }
 	} else {
 		env, c, err := ix.ecoEnv(ctx, eco, an.Rules, ht)
 		if err != nil {
@@ -737,6 +746,8 @@ func (ix *Index) recordEco(ctx context.Context, e string, opt RecordOptions, rf 
 		return ix.recordRust(ctx, opt, rf, an, wt, head, now, keep, sum)
 	case dartdyn.Eco:
 		return ix.recordDart(ctx, opt, rf, an, wt, head, now, keep, sum)
+	case elixirdyn.Eco:
+		return ix.recordElixir(ctx, opt, rf, an, wt, head, now, keep, sum)
 	}
 	return nil, nil, nil
 }
@@ -745,10 +756,10 @@ func (ix *Index) recordEco(ctx context.Context, e string, opt RecordOptions, rf 
 // unit's runner command (runnerArgs: Python, Node, Ruby, PHP). Go splits them itself (splitGoArgs). An ecosystem missing here
 // records the runner environment only and skips units whose runner arguments are not neutral; every recorder applies them today.
 var argsRecorders = map[string]bool{godyn.Eco: true, rustdyn.Eco: true, jvm.Name: true, dotnetdyn.Eco: true, python.Name: true, node.Name: true,
-	rbdyn.Eco: true, phpdyn.Eco: true, dartdyn.Eco: true}
+	rbdyn.Eco: true, phpdyn.Eco: true, dartdyn.Eco: true, elixirdyn.Eco: true}
 
 // commandArgsRecorders are the ecosystems of argsRecorders that apply them to each unit's runner command rather than to a build.
-var commandArgsRecorders = map[string]bool{python.Name: true, node.Name: true, rbdyn.Eco: true, phpdyn.Eco: true, dartdyn.Eco: true}
+var commandArgsRecorders = map[string]bool{python.Name: true, node.Name: true, rbdyn.Eco: true, phpdyn.Eco: true, dartdyn.Eco: true, elixirdyn.Eco: true}
 
 // recordWithRunners records ecosystem e one group of units at a time, a group sharing the same runner arguments and environment
 // (runnerargs.go): each group runs with them and its records carry them in their environment.

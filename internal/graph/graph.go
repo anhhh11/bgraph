@@ -143,6 +143,38 @@ func (g *Graph) IsNode(p string) bool {
 // link) is itself a test or has dependents: an alias nobody uses does not make p used.
 func (g *Graph) HasDependents(p string) bool { return g.hasDependents(p, map[string]bool{p: true}) }
 
+// HasNonContractDependents reports whether p has an incoming edge (direct or glob) other than EdgeContract.
+func (g *Graph) HasNonContractDependents(p string) bool {
+	return g.hasNonContractDependents(p, map[string]bool{p: true})
+}
+
+func (g *Graph) hasNonContractDependents(p string, seen map[string]bool) bool {
+	for _, e := range g.rev[p] {
+		if e.Kind == model.EdgeContract {
+			continue
+		}
+		if e.Kind != model.EdgeSymlink {
+			return true
+		}
+		if seen[e.From] {
+			continue
+		}
+		seen[e.From] = true
+		if g.roles[e.From] == model.RoleTest || g.hasNonContractDependents(e.From, seen) {
+			return true
+		}
+	}
+	found := false
+	g.candidates(p, func(pe patternEdge) bool {
+		if pe.edge.Kind != model.EdgeContract && pe.edge.From != p && pe.pat.Match(p) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 func (g *Graph) hasDependents(p string, seen map[string]bool) bool {
 	for _, e := range g.rev[p] {
 		if e.Kind != model.EdgeSymlink {
