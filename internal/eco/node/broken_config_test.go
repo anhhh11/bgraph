@@ -178,3 +178,96 @@ func TestBrokenPackageJSONSelectsProjectTests(t *testing.T) {
 		t.Fatalf("expected reason mentioning app/package.json, got %v", res.Selection.Tests[0].Reasons)
 	}
 }
+
+// Nuxt/SvelteKit extend a generated, gitignored config (./.nuxt/tsconfig.json): not a broken config, so a change selects only
+// the tests that reach it.
+func TestGeneratedExtendsIsNotBroken(t *testing.T) {
+	for _, ext := range []string{"./.nuxt/tsconfig.json", "./.svelte-kit/tsconfig.json", "../node_modules/@tsconfig/node18/tsconfig.json"} {
+		t.Run(ext, func(t *testing.T) {
+			base := map[string]string{
+				"app/package.json":       `{"name":"app","dependencies":{"vue":"1"},"devDependencies":{"vitest":"1"}}`,
+				"app/tsconfig.json":      `{"extends":"` + ext + `"}`,
+				"app/src/util.ts":        `export const x = 1`,
+				"app/src/consumer.ts":    `import { x } from "./util"; import Vue from "vue"; export const y = x`,
+				"app/src/util.test.ts":   `import { y } from "./consumer"`,
+				"app/src/other.test.ts":  `import Vue from "vue"`,
+				"app/src/other2.test.ts": `export {}`,
+			}
+			res := selectChanged(t, base, "app/src/util.ts", `export const x = 2`)
+			if got := selectedUnits(res); !slices.Equal(got, []string{"app/src/util.test.ts"}) {
+				t.Fatalf("selected = %v (widening=%+v), want [app/src/util.test.ts]", got, res.Selection.Widening)
+			}
+		})
+	}
+}
+
+// A broken tsconfig scopes its own directory, not the whole enclosing project: an intentionally malformed fixture config does
+// not tie every test of the repo to it.
+func TestBrokenNestedTSConfigScopesItsDirectory(t *testing.T) {
+	base := map[string]string{
+		"package.json": `{"name":"root","dependencies":{"react":"1"},"devDependencies":{"vitest":"1"}}`,
+		"playground/tsconfig-load-error/has-error/tsconfig.json": `{"compilerOptions": {`,
+		"playground/tsconfig-load-error/has-error/x.ts":          `import React from "react"`,
+		"src/util.ts":       `export const x = 1`,
+		"src/consumer.ts":   `import { x } from "./util"; export const y = x`,
+		"src/util.test.ts":  `import { y } from "./consumer"`,
+		"src/other.test.ts": `export {}`,
+	}
+	res := selectChanged(t, base, "src/util.ts", `export const x = 2`)
+	if got := selectedUnits(res); !slices.Equal(got, []string{"src/util.test.ts"}) {
+		t.Fatalf("selected = %v (widening=%+v), want [src/util.test.ts]", got, res.Selection.Widening)
+	}
+}
+
+// A package.json with a UTF-8 BOM is valid (npm accepts it): not a broken manifest.
+func TestPackageJSONWithBOM(t *testing.T) {
+	base := map[string]string{
+		"app/package.json":      "\xef\xbb\xbf" + `{"name":"app","devDependencies":{"vitest":"1"}}`,
+		"app/src/util.ts":       `export const x = 1`,
+		"app/src/consumer.ts":   `import { x } from "./util"; export const y = x`,
+		"app/src/util.test.ts":  `import { y } from "./consumer"`,
+		"app/src/other.test.ts": `export {}`,
+	}
+	a, err := node.New(nil).Analyze(context.Background(), tree.NewMapTree(base), scancache.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range a.Unresolved {
+		if u.File == "app/package.json" {
+			t.Fatalf("BOM package.json reported unreadable: %+v", u)
+		}
+	}
+	if len(a.Projects) != 1 || a.Projects[0].Name != "app" {
+		t.Fatalf("projects = %+v, want app", a.Projects)
+	}
+	res := selectChanged(t, base, "app/src/util.ts", `export const x = 2`)
+	if got := selectedUnits(res); !slices.Equal(got, []string{"app/src/util.test.ts"}) {
+		t.Fatalf("selected = %v, want [app/src/util.test.ts]", got)
+	}
+}
+
+// A shared base config with any file name, in another project, extended by pkg2/tsconfig.json: breaking or editing it selects
+// pkg2's tests.
+func TestSharedBaseConfigChangeSelectsExtenders(t *testing.T) {
+	base := map[string]string{
+		"configs/package.json": `{"name":"configs"}`,
+		"configs/base.json":    `{"compilerOptions":{"strict":true}}`,
+		"pkg2/package.json":    `{"name":"pkg2","dependencies":{"react":"1"},"devDependencies":{"vitest":"1"}}`,
+		"pkg2/tsconfig.json":   `{"extends":"../configs/base.json"}`,
+		"pkg2/src/a.ts":        `import React from "react"`,
+		"pkg2/src/a.test.ts":   `export {}`,
+		"other/package.json":   `{"name":"other","devDependencies":{"vitest":"1"}}`,
+		"other/src/o.test.ts":  `export {}`,
+	}
+	for name, content := range map[string]string{
+		"broken": `{"compilerOptions": {`,
+		"edited": `{"compilerOptions":{"strict":false,"paths":{"~/*":["./*"]}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			res := selectChanged(t, base, "configs/base.json", content)
+			if got := selectedUnits(res); !slices.Equal(got, []string{"pkg2/src/a.test.ts"}) {
+				t.Fatalf("selected = %v (widening=%+v), want [pkg2/src/a.test.ts]", got, res.Selection.Widening)
+			}
+		})
+	}
+}
