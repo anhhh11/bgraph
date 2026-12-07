@@ -528,6 +528,15 @@ func (ix *Index) DynamicStatus(ctx context.Context) (DynamicStatus, error) {
 
 // DynamicStatusOf reports the record store of ecosystem eco: records, how many are usable at HEAD, incomplete reasons.
 func (ix *Index) DynamicStatusOf(ctx context.Context, eco string) (DynamicStatus, error) {
+	return ix.dynamicStatusOf(ctx, eco, statusHint{})
+}
+
+// statusHint carries probe results the caller already has, so dynamicStatusOf does not run the toolchain again.
+type statusHint struct {
+	dotnetSDK []string // dotnetdyn.SDK output (no environment overrides)
+}
+
+func (ix *Index) dynamicStatusOf(ctx context.Context, eco string, hint statusHint) (DynamicStatus, error) {
 	st := DynamicStatus{Eco: eco, Unusable: map[string]int{}, Reasons: map[string]int{}}
 	if !dynamic.Supported(eco) {
 		return st, fmt.Errorf("ecosystem %q has no dynamic layer", eco)
@@ -559,6 +568,11 @@ func (ix *Index) DynamicStatusOf(ctx context.Context, eco string) (DynamicStatus
 			}
 		}
 	}
+	if len(recs) == 0 && st.TestUnits == 0 && !st.Enabled {
+		// Nothing recorded, nothing to record, not enabled: the environment would not be reported, so do not probe for it
+		// (`dynamic status` without --eco asks every ecosystem; a slow or hung toolchain must not cost it anything).
+		return st, nil
+	}
 	// envOf returns the current environment of a record's unit: one per ecosystem, except PHP (one per project's vendor directory).
 	var envOf func(unit string) string
 	var collector string
@@ -580,7 +594,13 @@ func (ix *Index) DynamicStatusOf(ctx context.Context, eco string) (DynamicStatus
 		}
 		envOf = func(unit string) string { u, _, _ := strings.Cut(unit, "#"); return envs[u] }
 	} else {
-		env, c, err := ix.ecoEnv(ctx, eco, an.Rules, ht)
+		var env, c string
+		var err error
+		if eco == dotnetdyn.Eco && hint.dotnetSDK != nil {
+			env, c = dotnetdyn.Fingerprint(hint.dotnetSDK, nil, ht), dotnetdyn.CollectorID // as dotnetEnv, without rerunning dotnet
+		} else {
+			env, c, err = ix.ecoEnv(ctx, eco, an.Rules, ht)
+		}
 		if err != nil {
 			st.EnvError = err.Error()
 		}

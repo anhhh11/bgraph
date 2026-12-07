@@ -105,25 +105,30 @@ type DoctorEcosystem struct {
 
 // DoctorDynamic summarizes probe readiness and record status for one dynamic-layer ecosystem.
 type DoctorDynamic struct {
-	Eco         string         `json:"eco"`
-	Enabled     bool           `json:"enabled"`
-	ProbeOK     bool           `json:"probe_ok"`
-	RecordReady bool           `json:"record_ready"`
-	Executable  string         `json:"executable,omitempty"`
-	ProbeDetail string         `json:"probe_detail,omitempty"`
-	ProbeError  string         `json:"probe_error,omitempty"`
-	EnvError    string         `json:"env_error,omitempty"`
-	RecordIssue string         `json:"record_issue,omitempty"`
-	Store       string         `json:"store,omitempty"`
-	TestUnits   int            `json:"test_units"`
-	Records     int            `json:"records"`
-	Units       int            `json:"units"`
-	CurrentEnv  int            `json:"current_env"`
-	Usable      int            `json:"usable"`
-	Unusable    map[string]int `json:"unusable,omitempty"`
-	Reasons     map[string]int `json:"reasons,omitempty"`
-	Warnings    []string       `json:"warnings,omitempty"`
+	Eco         string `json:"eco"`
+	Enabled     bool   `json:"enabled"`
+	ProbeOK     bool   `json:"probe_ok"`
+	RecordReady bool   `json:"record_ready"`
+	Executable  string `json:"executable,omitempty"`
+	ProbeDetail string `json:"probe_detail,omitempty"`
+	ProbeError  string `json:"probe_error,omitempty"`
+	EnvError    string `json:"env_error,omitempty"`
+	RecordIssue string `json:"record_issue,omitempty"`
+	Store       string `json:"store,omitempty"`
+	TestUnits   int    `json:"test_units"` // units of the ecosystem in the working tree
+	// HeadTestUnits: units of the ecosystem at HEAD, the tree the record status is computed against (when it ran).
+	HeadTestUnits int            `json:"head_test_units,omitempty"`
+	Records       int            `json:"records"`
+	Units         int            `json:"units"`
+	CurrentEnv    int            `json:"current_env"`
+	Usable        int            `json:"usable"`
+	Unusable      map[string]int `json:"unusable,omitempty"`
+	Reasons       map[string]int `json:"reasons,omitempty"`
+	Warnings      []string       `json:"warnings,omitempty"`
 }
+
+// doctorProbeTimeout bounds each dynamic-layer toolchain probe of Doctor.
+const doctorProbeTimeout = 30 * time.Second
 
 // Doctor inspects the repository, bgraph.toml rules, durable scan cache, ecosystem analyses, and all dynamic-layer probes.
 func (ix *Index) Doctor(ctx context.Context) (DoctorReport, error) {
@@ -288,7 +293,11 @@ func (ix *Index) Doctor(ctx context.Context) (DoctorReport, error) {
 			}
 		}
 		if needHead {
-			_, _ = ix.analyzeRev(ctx, head)
+			if _, err := ix.analyzeRev(ctx, head); err != nil {
+				// Every status query would redo (and fail) the same analysis: report it once and read the stores directly.
+				canQueryHeadStatus = false
+				rep.Warnings = append(rep.Warnings, "dynamic: HEAD analysis failed, record status read from the stores only: "+err.Error())
+			}
 		}
 	}
 
@@ -303,9 +312,14 @@ func (ix *Index) Doctor(ctx context.Context) (DoctorReport, error) {
 	wg.Wait()
 
 	for _, d := range rep.Dynamic {
-		if d.Enabled && !d.ProbeOK && d.ProbeError != "" {
+		probeFailed := d.Enabled && !d.ProbeOK && d.ProbeError != ""
+		if probeFailed {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("dynamic_layer: %s is enabled in bgraph.toml, but probe failed: %s", d.Eco, d.ProbeError))
-		} else if (d.Enabled || d.Records > 0) && d.EnvError != "" {
+		}
+		if d.Enabled && d.ProbeOK && !d.RecordReady {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("dynamic_layer: %s is enabled in bgraph.toml, but `bgraph record` cannot run: %s", d.Eco, d.RecordIssue))
+		}
+		if !probeFailed && (d.Enabled || d.Records > 0) && d.EnvError != "" {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("dynamic (%s): environment not usable at HEAD: %s", d.Eco, d.EnvError))
 		}
 		for _, w := range d.Warnings {
@@ -457,7 +471,9 @@ func doctorRubyFile(t tree.Tree, p string) bool {
 }
 
 func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File, wtUnits int, canQueryHeadStatus bool) DoctorDynamic {
-	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	// The probes get a deadline of their own (a hung interpreter must not stall doctor); the HEAD status query below does not
+	// share it, since it may analyze HEAD and its environment probes carry their own timeouts.
+	pctx, cancel := context.WithTimeout(ctx, doctorProbeTimeout)
 	defer cancel()
 
 	d := DoctorDynamic{
@@ -465,6 +481,7 @@ func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File,
 		Enabled:   rf != nil && slices.Contains(rf.Dynamic.Ecosystems, e),
 		TestUnits: wtUnits,
 	}
+	var hint statusHint
 	if ix.stateDir != "" {
 		d.Store = dynamic.StorePath(ix.stateDir, e)
 	}
@@ -517,6 +534,11 @@ func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File,
 		if err != nil {
 			d.ProbeError = err.Error()
 		} else {
+			// Say where the home came from: JavaHome falls back to the home of `java` on PATH when JAVA_HOME is unset.
+			src := "java on PATH → " + home
+			if os.Getenv("JAVA_HOME") != "" {
+				src = "JAVA_HOME=" + home
+			}
 			ext := ""
 			if runtime.GOOS == "windows" {
 				ext = ".exe"
@@ -524,20 +546,20 @@ func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File,
 			javaBin := filepath.Join(home, "bin", "java"+ext)
 			if st, err := os.Stat(javaBin); err != nil || st.IsDir() {
 				if err != nil {
-					d.ProbeError = fmt.Sprintf("JAVA_HOME=%s: %v", home, err)
+					d.ProbeError = fmt.Sprintf("%s: %v", src, err)
 				} else {
-					d.ProbeError = fmt.Sprintf("JAVA_HOME=%s: %s is a directory", home, javaBin)
+					d.ProbeError = fmt.Sprintf("%s: %s is a directory", src, javaBin)
 				}
 			} else {
-				d.Executable = home
+				d.Executable = javaBin
 				d.ProbeOK = true
-				d.ProbeDetail = "JAVA_HOME=" + home
+				d.ProbeDetail = src
 				stJavac, errJavac := os.Stat(filepath.Join(home, "bin", "javac"+ext))
 				stJar, errJar := os.Stat(filepath.Join(home, "bin", "jar"+ext))
 				if errJavac == nil && !stJavac.IsDir() && errJar == nil && !stJar.IsDir() {
 					d.RecordReady = true
 				} else {
-					d.RecordIssue = "javac/jar missing under JAVA_HOME/bin (JDK required to compile the JVM recording agent)"
+					d.RecordIssue = "javac/jar missing under " + filepath.Join(home, "bin") + " (JDK required to compile the JVM recording agent)"
 				}
 			}
 		}
@@ -551,6 +573,7 @@ func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File,
 			} else {
 				d.ProbeOK = true
 				d.RecordReady = true
+				hint.dotnetSDK = sdk // the status query reuses it instead of running dotnet again
 				if len(sdk) > 0 {
 					d.ProbeDetail = "dotnet " + strings.TrimPrefix(sdk[0], "--version ")
 				}
@@ -613,8 +636,8 @@ func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File,
 	if d.Store != "" {
 		_, storeErr := os.Stat(d.Store)
 		if canQueryHeadStatus && (storeErr == nil || wtUnits > 0 || d.Enabled) {
-			if st, err := ix.DynamicStatusOf(pctx, e); err == nil {
-				d.TestUnits = st.TestUnits
+			if st, err := ix.dynamicStatusOf(ctx, e, hint); err == nil {
+				d.HeadTestUnits = st.TestUnits
 				d.Records = st.Records
 				d.Units = st.Units
 				d.CurrentEnv = st.CurrentEnv
