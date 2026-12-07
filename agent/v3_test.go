@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -140,5 +142,101 @@ func TestBudgetTokensWaterFillNeverCutsFailClosedSections(t *testing.T) {
 		if !strings.Contains(imp.Text(), line) {
 			t.Errorf("ImpactPreview.Text() missing %q:\n%s", line, imp.Text())
 		}
+	}
+}
+
+func TestWaterFillFairnessWhenBucketExceedsLimitWithBudgetTokens(t *testing.T) {
+	files := map[string]string{
+		"pkgs/a/package.json": `{"name":"pkg-a","devDependencies":{"vitest":"^1.0.0"}}`,
+		"pkgs/a/src/hot.ts":   "export const hot = 1\n",
+		"pkgs/z/package.json": `{"name":"pkg-z","devDependencies":{"vitest":"^1.0.0"}}`,
+		"pkgs/z/src/rare.ts":  "export const rare = 1\n",
+	}
+	for i := 0; i < 25; i++ {
+		files[fmt.Sprintf("pkgs/a/src/hot_%02d.test.ts", i)] = "import { hot } from './hot'\nconsole.log(hot)\n"
+	}
+	files["pkgs/z/src/z_01.test.ts"] = "import { rare } from './rare'\nconsole.log(rare)\n"
+	files["pkgs/z/src/z_02.test.ts"] = "import { rare } from './rare'\nconsole.log(rare)\n"
+
+	root := initTestRepo(t, files)
+	if err := os.WriteFile(filepath.Join(root, "pkgs/a/src/hot.ts"), []byte("export const hot = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "pkgs/z/src/rare.ts"), []byte("export const rare = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	ix, err := bgraph.Open(ctx, root, bgraph.Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	tools := NewTools(ix)
+
+	// Bucket 0 (`pkgs/a`, `pkgs/a/src/hot.ts`) has 25 items > Limit=12, while bucket 1 (`pkgs/z`, `pkgs/z/src/rare.ts`) has 2 items.
+	// With BOTH Limit=12 and BudgetTokens=180 set, waterFill must preserve `pkgs/z` items in Dependents, Affected, and ImpactPreview!
+	deps, err := tools.Dependents(ctx, DependentsInput{
+		Files:        []string{"pkgs/a/src/hot.ts", "pkgs/z/src/rare.ts"},
+		Limit:        12,
+		BudgetTokens: 180,
+		Compact:      true,
+		TextOnly:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(deps.Dependents, func(d Dependent) bool { return strings.HasPrefix(d.File, "pkgs/z/") }) {
+		t.Fatalf("Dependents starved small bucket when bucket 0 > limit: %+v", deps.Dependents)
+	}
+	if !slices.ContainsFunc(deps.Tests, func(st SelectedTest) bool { return st.Project == "pkgs/z" }) {
+		t.Fatalf("Dependents.Tests starved small project bucket when bucket 0 > limit: %+v", deps.Tests)
+	}
+
+	aff, err := tools.Affected(ctx, AffectedInput{
+		Base:         "HEAD",
+		Limit:        12,
+		BudgetTokens: 180,
+		Compact:      true,
+		TextOnly:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(aff.Tests, func(st SelectedTest) bool { return st.Project == "pkgs/z" }) {
+		t.Fatalf("Affected starved small project bucket when bucket 0 > limit: %+v", aff.Tests)
+	}
+
+	impUnbudgeted, err := tools.ImpactPreview(ctx, ImpactPreviewInput{
+		Rev:     "HEAD",
+		Files:   []string{"pkgs/a/src/hot.ts", "pkgs/z/src/rare.ts"},
+		Limit:   12,
+		Compact: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(impUnbudgeted.Tests, func(st SelectedTest) bool { return st.Project == "pkgs/z" }) {
+		t.Fatalf("ImpactPreview(limit=12) starved small project bucket when bucket 0 > limit: %+v", impUnbudgeted.Tests)
+	}
+	impZero := impUnbudgeted
+	impZero.Tests = []SelectedTest{}
+	midBudget := (estimateResultTokens(impZero, false) + estimateResultTokens(impUnbudgeted, false)) / 2
+
+	imp, err := tools.ImpactPreview(ctx, ImpactPreviewInput{
+		Rev:          "HEAD",
+		Files:        []string{"pkgs/a/src/hot.ts", "pkgs/z/src/rare.ts"},
+		Limit:        12,
+		BudgetTokens: midBudget,
+		Compact:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(imp.Tests) == 0 || len(imp.Tests) >= 12 {
+		t.Fatalf("expected budget_tokens=%d to trim ImpactPreview.Tests below limit=12 while keeping >0 items, got %d", midBudget, len(imp.Tests))
+	}
+	if !slices.ContainsFunc(imp.Tests, func(st SelectedTest) bool { return st.Project == "pkgs/z" }) {
+		t.Fatalf("ImpactPreview(limit=12, budget_tokens=%d) starved small project bucket: %+v", midBudget, imp.Tests)
 	}
 }

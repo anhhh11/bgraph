@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"math"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -128,7 +129,8 @@ func (ix *Index) ImpactPreview(ctx context.Context, opt ImpactOptions) (ImpactRe
 			return fmt.Errorf("file path must not be empty")
 		}
 		p := ix.normalizePath(trimmed)
-		if p == "." || p == ".." || strings.HasPrefix(p, "../") {
+		hasWinDrive := len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))
+		if p == "." || p == ".." || strings.HasPrefix(p, "../") || strings.HasPrefix(p, "/") || filepath.IsAbs(p) || hasWinDrive {
 			return fmt.Errorf("invalid repo-relative file path %q", rawPath)
 		}
 		if idx, exists := seenPath[p]; exists {
@@ -332,6 +334,20 @@ func (ix *Index) ImpactPreview(ctx context.Context, opt ImpactOptions) (ImpactRe
 		}
 	}
 
+	cmdOpt := opt.CommandOptions
+	if cmdOpt.Order == "" && effOrder == rules.OrderFailFast {
+		cmdOpt.Order = rules.OrderFailFast
+	}
+	plan, err := Commands(sel, cmdOpt)
+	if err != nil {
+		return ImpactResult{}, err
+	}
+
+	effScope := sel.Scope
+	if plan.Scope == model.TierFull && effScope != model.TierFull {
+		effScope = model.TierFull
+	}
+
 	selectedTotal := len(sel.Tests)
 	preciseTotal := 0
 	widenedTotal := 0
@@ -342,20 +358,20 @@ func (ix *Index) ImpactPreview(ctx context.Context, opt ImpactOptions) (ImpactRe
 			preciseTotal++
 		}
 	}
-	if sel.Scope == model.TierFull {
+	if effScope == model.TierFull {
 		selectedTotal = totalUnits
 		widenedTotal = totalUnits
 		preciseTotal = 0
 	}
 
 	blastShare := 0.0
-	if sel.Scope == model.TierFull {
+	if effScope == model.TierFull {
 		blastShare = 1.0
 	} else if totalUnits > 0 {
 		blastShare = math.Round((float64(selectedTotal)/float64(totalUnits))*10000) / 10000
 	}
 
-	risk, riskReason := ComputeImpactRisk(sel.Scope, selectedTotal, totalUnits, blastShare, sel.Widening, len(inScopeUnres))
+	risk, riskReason := ComputeImpactRisk(effScope, selectedTotal, totalUnits, blastShare, sel.Widening, len(inScopeUnres))
 
 	maxHubs := opt.MaxHubs
 	if maxHubs <= 0 {
@@ -366,15 +382,6 @@ func (ix *Index) ImpactPreview(ctx context.Context, opt ImpactOptions) (ImpactRe
 		queriedSet[e.path] = true
 	}
 	hubs := computeImpactHubs(g, res.Reach, sel.Tests, queriedSet, maxHubs)
-
-	cmdOpt := opt.CommandOptions
-	if cmdOpt.Order == "" && effOrder == rules.OrderFailFast {
-		cmdOpt.Order = rules.OrderFailFast
-	}
-	plan, err := Commands(sel, cmdOpt)
-	if err != nil {
-		return ImpactResult{}, err
-	}
 
 	notes := slices.Clone(ix.Warnings())
 	notes = append(notes, plan.Notes...)
@@ -405,7 +412,7 @@ func (ix *Index) ImpactPreview(ctx context.Context, opt ImpactOptions) (ImpactRe
 		Rev:           resolvedRev,
 		Order:         sel.Order,
 		Changes:       outChanges,
-		Scope:         sel.Scope,
+		Scope:         effScope,
 		Risk:          risk,
 		RiskReason:    riskReason,
 		SelectedTotal: selectedTotal,

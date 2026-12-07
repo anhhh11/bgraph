@@ -94,7 +94,8 @@ func TestMCPv3ImpactPreviewTextOnlyBudgetAndOpsLog(t *testing.T) {
 	resFull, _, _ := call(t, cs, "affected_tests", map[string]any{"base": "HEAD"})
 	resCompact, _, _ := call(t, cs, "affected_tests", map[string]any{"base": "HEAD", "compact": true})
 	resTextOnly, _, _ := call(t, cs, "affected_tests", map[string]any{"base": "HEAD", "compact": true, "text_only": true})
-	resBudget, _, textBudget := call(t, cs, "affected_tests", map[string]any{"base": "HEAD", "compact": true, "text_only": true, "budget_tokens": 180})
+	// Pass stringified "budget_tokens": "180" to verify both forgiving input coercion AND OpsLog BudgetTokens parsing.
+	resBudget, _, textBudget := call(t, cs, "affected_tests", map[string]any{"base": "HEAD", "compact": "true", "text_only": "true", "budget_tokens": "180"})
 
 	if resTextOnly.StructuredContent != nil {
 		t.Fatalf("expected StructuredContent=nil when text_only=true, got %T", resTextOnly.StructuredContent)
@@ -139,6 +140,7 @@ func TestMCPv3ImpactPreviewTextOnlyBudgetAndOpsLog(t *testing.T) {
 	if len(lines) != 5 {
 		t.Fatalf("expected 5 JSONL ops records, got %d:\n%s", len(lines), opsBuf.String())
 	}
+	var lastRec OpsRecord
 	for i, ln := range lines {
 		var rec OpsRecord
 		if err := json.Unmarshal([]byte(ln), &rec); err != nil {
@@ -147,6 +149,10 @@ func TestMCPv3ImpactPreviewTextOnlyBudgetAndOpsLog(t *testing.T) {
 		if rec.Tool == "" || rec.WireBytes <= 0 || rec.EstTokens <= 0 {
 			t.Errorf("ops record %d incomplete: %+v", i, rec)
 		}
+		lastRec = rec
+	}
+	if !lastRec.Compact || !lastRec.TextOnly || lastRec.BudgetTokens != 180 {
+		t.Fatalf("expected coerced string flags logged in OpsRecord (compact=true text_only=true budget_tokens=180), got %+v", lastRec)
 	}
 }
 

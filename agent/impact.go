@@ -137,8 +137,7 @@ func (t *Tools) ImpactPreview(ctx context.Context, in ImpactPreviewInput) (Impac
 	}
 
 	var t1, t2, t3, t4 bool
-	var cappedTests []bgraph.SelectedTest
-	cappedTests, _, t1 = capList(res.Tests, limit)
+	cappedTests, t1 := waterFillSlice(res.Tests, selectedTestProjectBucket, limit)
 	out.Tests = toSelectedTests(cappedTests, in.Compact)
 	out.Widening, out.WideningTotal, t2 = capList(res.Widening, failClosedLimit(limit))
 	out.Warnings, out.WarningsTotal, t3 = capList(res.Warnings, failClosedLimit(limit))

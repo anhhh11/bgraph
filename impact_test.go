@@ -368,4 +368,73 @@ func TestFailFastOrderingTiersRTPAddAndExactSetEquality(t *testing.T) {
 	if strings.Index(sh, "src/z_failed.test.ts") > strings.Index(sh, "src/0_hop3.test.ts") {
 		t.Errorf("command operand order did not preserve fail-fast priority: %s", sh)
 	}
+
+	// Deserialized alpha Selection passed directly to Commands(..., Order: OrderFailFast) must still place previously_failed
+	// (`src/z_failed.test.ts`) strictly BEFORE an alphabetically-earlier edited test!
+	if err := os.WriteFile(filepath.Join(root, "src", "00_edited.test.ts"), []byte("console.log('edited early test')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	alphaWithEarlyEdit, err := ix.Select(ctx, bgraph.Change{
+		Base:             "HEAD",
+		Worktree:         true,
+		PreviouslyFailed: []string{"src/z_failed.test.ts"},
+		Order:            bgraph.OrderAlpha,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alphaWithEarlyEdit.Order = ""
+	planFromAlpha, err := bgraph.Commands(alphaWithEarlyEdit, bgraph.CommandOptions{Order: bgraph.OrderFailFast})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shAlpha := planFromAlpha.Commands[0].Shell
+	if strings.Index(shAlpha, "src/z_failed.test.ts") > strings.Index(shAlpha, "src/00_edited.test.ts") {
+		t.Fatalf("OrderSelectedFailFast did not rank previously_failed ahead of edited test: %s", shAlpha)
+	}
+}
+
+func TestImpactPreviewFullThresholdAndOutsideRepoPaths(t *testing.T) {
+	root := initPolyglotRepo(t, map[string]string{
+		"package.json":  `{"name":"thresh","devDependencies":{"vitest":"^1.0.0"}}`,
+		"src/a.ts":      "export const a = 1\n",
+		"src/a.test.ts": "import { a } from './a'\nconsole.log(a)\n",
+		"src/b.test.ts": "import { a } from './a'\nconsole.log(a)\n",
+		"src/c.test.ts": "console.log('c')\n",
+	})
+
+	ctx := context.Background()
+	ix, err := bgraph.Open(ctx, root, bgraph.Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+
+	// 1. Inside-repo absolute path succeeds.
+	inRepoAbs := filepath.Join(root, "src", "a.ts")
+	resIn, err := ix.ImpactPreview(ctx, bgraph.ImpactOptions{Files: []string{inRepoAbs}})
+	if err != nil || resIn.Scope != bgraph.TierGraph || resIn.SelectedTotal != 2 {
+		t.Fatalf("inside-repo absolute path failed: res=%+v err=%v", resIn, err)
+	}
+
+	// 2. Outside-repo absolute paths (Unix and Windows drive paths) and parent traversal must error out.
+	outsideUnix := filepath.Join(t.TempDir(), "outside.ts")
+	for _, bad := range []string{outsideUnix, "/etc/passwd", `C:\outside\foo.go`, "../outside.ts"} {
+		if _, err := ix.ImpactPreview(ctx, bgraph.ImpactOptions{Files: []string{bad}}); err == nil {
+			t.Errorf("expected error for outside-repo path %q, got nil", bad)
+		}
+	}
+
+	// 3. FullThreshold fallback in Commands promotes ImpactPreview to fail-closed TierFull / RiskUnknown / BlastShare=1.0!
+	resFull, err := ix.ImpactPreview(ctx, bgraph.ImpactOptions{
+		Files:          []string{"src/a.ts"},
+		CommandOptions: bgraph.CommandOptions{FullThreshold: 0.5}, // 2/3 = 66.7% > 50%
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resFull.Scope != bgraph.TierFull || resFull.Risk != bgraph.RiskUnknown ||
+		resFull.BlastShare != 1.0 || resFull.SelectedTotal != 3 || resFull.PreciseTotal != 0 || len(resFull.Commands) != 0 {
+		t.Fatalf("FullThreshold fallback did not promote ImpactPreview to fail-closed TierFull: %+v", resFull)
+	}
 }

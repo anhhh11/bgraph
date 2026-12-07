@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -204,6 +206,10 @@ func peekCallFlags(raw json.RawMessage) (compact bool, budget int) {
 	switch v := probe.BudgetTokens.(type) {
 	case float64:
 		budget = int(v)
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			budget = n
+		}
 	}
 	return compact, budget
 }

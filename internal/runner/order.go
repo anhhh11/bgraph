@@ -128,7 +128,7 @@ func ensureSelectionOrdered(sel model.Selection, opt Options) model.Selection {
 		return sel
 	}
 	if sel.Order != rules.OrderFailFast && len(sel.Tests) > 1 {
-		sel.Tests = selector.OrderSelectedFailFast(sel.Tests, sel.AlwaysRun)
+		sel.Tests = selector.OrderSelectedFailFast(sel.Tests, nil)
 		sel.Order = rules.OrderFailFast
 	}
 	return sel

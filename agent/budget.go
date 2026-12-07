@@ -170,18 +170,9 @@ func fitAffectedBudget(out *AffectedOutput, allChanged []string, allTests []bgra
 	if maxN == 0 {
 		return
 	}
-	cappedChanged := allChanged
-	if len(cappedChanged) > len(out.Changed) {
-		cappedChanged = cappedChanged[:len(out.Changed)]
-	}
-	cappedTests := allTests
-	if len(cappedTests) > len(out.Tests) {
-		cappedTests = cappedTests[:len(out.Tests)]
-	}
-	cappedNarrowed := allNarrowed
-	if len(cappedNarrowed) > len(out.Narrowed) {
-		cappedNarrowed = cappedNarrowed[:len(out.Narrowed)]
-	}
+	cappedChanged, _, _ := capList(allChanged, out.Limit)
+	cappedTests, _ := waterFillSlice(allTests, selectedTestProjectBucket, out.Limit)
+	cappedNarrowed, _, _ := capList(allNarrowed, out.Limit)
 
 	buildAt := func(k int) AffectedOutput {
 		cand := *out
@@ -219,14 +210,8 @@ func fitDependentsBudget(out *DependentsOutput, rawDeps []bgraph.Dependent, rawT
 	if estimateResultTokens(*out, textOnly) <= budgetTokens {
 		return
 	}
-	cappedDeps := rawDeps
-	if len(cappedDeps) > len(out.Dependents) {
-		cappedDeps = cappedDeps[:len(out.Dependents)]
-	}
-	cappedTests := rawTests
-	if len(cappedTests) > len(out.Tests) {
-		cappedTests = cappedTests[:len(out.Tests)]
-	}
+	cappedDeps, _ := waterFillSlice(rawDeps, dependentSeedBucket, out.Limit)
+	cappedTests, _ := waterFillSlice(rawTests, selectedTestProjectBucket, out.Limit)
 	maxN := max(len(cappedDeps), len(cappedTests))
 	if maxN == 0 {
 		return
@@ -267,10 +252,7 @@ func fitImpactBudget(out *ImpactPreviewOutput, rawTests []bgraph.SelectedTest, c
 	if estimateResultTokens(*out, textOnly) <= budgetTokens {
 		return
 	}
-	cappedTests := rawTests
-	if len(cappedTests) > len(out.Tests) {
-		cappedTests = cappedTests[:len(out.Tests)]
-	}
+	cappedTests, _ := waterFillSlice(rawTests, selectedTestProjectBucket, out.Limit)
 	if len(cappedTests) == 0 {
 		return
 	}
