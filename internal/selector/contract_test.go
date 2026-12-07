@@ -8,6 +8,7 @@ import (
 
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/eco/golang"
+	"github.com/qxbao/bgraph/internal/eco/jvm"
 	"github.com/qxbao/bgraph/internal/eco/node"
 	"github.com/qxbao/bgraph/internal/eco/python"
 	"github.com/qxbao/bgraph/internal/model"
@@ -23,7 +24,7 @@ func selectPolyglot(base, head map[string]string, changed ...selector.Changed) m
 		BaseTree: tree.NewMapTree(base),
 		HeadTree: tree.NewMapTree(head),
 		Changed:  changed,
-		Ecos:     []eco.Ecosystem{golang.New(nil), node.New(nil), python.New(nil)},
+		Ecos:     []eco.Ecosystem{golang.New(nil), jvm.New(nil), node.New(nil), python.New(nil)},
 		Scanner:  scancache.New(),
 	})
 }
@@ -114,14 +115,32 @@ message Health {
 		t.Fatalf("unmatched proto symbol must widen fail-closed, got scope=%s widening=%+v", selUnm.Scope, selUnm.Widening)
 	}
 
-	// 5. Fail-closed fixture reader: even on a comment-only .proto edit, a Go test reading proto/order.proto directly STILL runs!
+	// 5. Fail-closed fixture reader isolation (Hole 2b) + unmatched symbol fail-closed (Hole 2a):
+	// With billing_test.go reading proto/order.proto via EdgeFixtureData:
+	//   - Comment-only edit selects ONLY go:services/billing (must NOT leak into go:services/order or web!).
+	//   - Semantic edit to Order selects go:services/billing + go:services/order + web/src/order_client.test.ts (NOT health!).
+	//   - Unmatched symbol GhostUnmatched STILL widens TierFull (schema_contract_widened) — RoleTest fixture reader must NOT suppress TierFull!
 	baseFix := copyMap(base)
 	baseFix["services/billing/billing_test.go"] = "package billing\nimport \"testing\"\nfunc TestBilling(t *testing.T) { _ = \"../../proto/order.proto\" }\n"
-	headFix := copyMap(baseFix)
-	headFix["proto/order.proto"] = strings.Replace(protoBase, "// Order message", "// Doc tweak", 1)
-	selFix := selectPolyglot(baseFix, headFix, selector.Changed{Path: "proto/order.proto", Status: 'M', OldMode: "100644", NewMode: "100644"})
-	if !slices.Contains(unitList(selFix), "go:services/billing") {
-		t.Fatalf("fixture reader must still run on comment-only proto edit: got %v", unitList(selFix))
+	headFixDoc := copyMap(baseFix)
+	headFixDoc["proto/order.proto"] = strings.Replace(protoBase, "// Order message", "// Doc tweak", 1)
+	selFixDoc := selectPolyglot(baseFix, headFixDoc, selector.Changed{Path: "proto/order.proto", Status: 'M', OldMode: "100644", NewMode: "100644"})
+	if want := []string{"go:services/billing"}; !slices.Equal(unitList(selFixDoc), want) {
+		t.Fatalf("comment-only proto edit with fixture reader leaked beyond billing: got %v, want %v", unitList(selFixDoc), want)
+	}
+	headFixOrder := copyMap(baseFix)
+	headFixOrder["proto/order.proto"] = strings.Replace(protoBase, "string id = 1;", "string id = 1;\n  int64 total = 2;", 1)
+	selFixOrder := selectPolyglot(baseFix, headFixOrder, selector.Changed{Path: "proto/order.proto", Status: 'M', OldMode: "100644", NewMode: "100644"})
+	if want := []string{"go:services/billing", "go:services/order", "web/src/order_client.test.ts"}; !slices.Equal(unitList(selFixOrder), want) {
+		t.Fatalf("Order edit with fixture reader: got %v, want %v", unitList(selFixOrder), want)
+	}
+	headFixUnmatched := copyMap(baseFix)
+	headFixUnmatched["proto/order.proto"] = protoBase + "\nmessage GhostUnmatched { string x = 1; }\n"
+	selFixUnm := selectPolyglot(baseFix, headFixUnmatched, selector.Changed{Path: "proto/order.proto", Status: 'M', OldMode: "100644", NewMode: "100644"})
+	if selFixUnm.Scope != model.TierFull || !slices.ContainsFunc(selFixUnm.Widening, func(w model.Widening) bool {
+		return w.Reason == model.ReasonSchemaContractWidened && strings.Contains(w.Detail, "GhostUnmatched")
+	}) {
+		t.Fatalf("fixture reader must NOT suppress TierFull on GhostUnmatched: got scope=%s widening=%+v", selFixUnm.Scope, selFixUnm.Widening)
 	}
 }
 
@@ -242,5 +261,82 @@ CREATE TABLE order_ledger (
 		return w.Reason == model.ReasonSchemaContractWidened
 	}) {
 		t.Fatalf("spec-only dependent chain with zero real consumers must widen, got scope=%s widening=%+v", selOrphan.Scope, selOrphan.Widening)
+	}
+
+	// 6. OpenAPI Path-Item-level parameters edited alongside another operation MUST select consumers of BOTH routes!
+	piSpec := `openapi: "3.0.3"
+info:
+  title: API
+  version: "1.0.0"
+paths:
+  /orders/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: createOrder
+      responses:
+        "200":
+          description: ok
+  /health:
+    get:
+      operationId: pingHealth
+      responses:
+        "200":
+          description: ok
+`
+	piBase := copyMap(base)
+	piBase["api/openapi.yaml"] = piSpec
+	piBase["backend/other/other.go"] = "package other\nfunc PingHealth() {}\n"
+	piHead := copyMap(piBase)
+	// Edit Path-Item parameter under /orders/{id} AND response code under /health:
+	piHead["api/openapi.yaml"] = `openapi: "3.0.3"
+info:
+  title: API
+  version: "1.0.0"
+paths:
+  /orders/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+    get:
+      operationId: createOrder
+      responses:
+        "200":
+          description: ok
+  /health:
+    get:
+      operationId: pingHealth
+      responses:
+        "204":
+          description: ok
+`
+	selPI := selectPolyglot(piBase, piHead, selector.Changed{Path: "api/openapi.yaml", Status: 'M', OldMode: "100644", NewMode: "100644"})
+	if want := []string{"go:backend/api", "go:backend/other", "web/src/api.test.ts"}; !slices.Equal(unitList(selPI), want) {
+		t.Fatalf("Path-Item parameters + /health edit = %v, want %v (scope=%s widening=%+v)", unitList(selPI), want, selPI.Scope, selPI.Widening)
+	}
+
+	// 7. Polyglot Maven + TS monorepo: Maven implicit ownership of api/openapi.yaml MUST NOT suppress TierFull on unmatched route!
+	polyMaven := map[string]string{
+		"pom.xml":              "<project><modelVersion>4.0.0</modelVersion><groupId>org.ex</groupId><artifactId>root</artifactId><version>1</version><packaging>pom</packaging><modules><module>api</module></modules></project>\n",
+		"api/pom.xml":          "<project><modelVersion>4.0.0</modelVersion><parent><groupId>org.ex</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>api</artifactId></project>\n",
+		"api/openapi.yaml":     openapiBase,
+		"web/package.json":     `{"name":"web","devDependencies":{"vitest":"^1.0.0"}}`,
+		"web/src/unmatched.ts": "export const x = 1\n",
+		"web/src/app.test.ts":  "import { x } from './unmatched'\nconsole.log(x)\n",
+	}
+	polyMavenHead := copyMap(polyMaven)
+	polyMavenHead["api/openapi.yaml"] = strings.Replace(openapiBase, `"200":`, `"201":`, 1)
+	selPM := selectPolyglot(polyMaven, polyMavenHead, selector.Changed{Path: "api/openapi.yaml", Status: 'M', OldMode: "100644", NewMode: "100644"})
+	if selPM.Scope != model.TierFull || !slices.ContainsFunc(selPM.Widening, func(w model.Widening) bool {
+		return w.Reason == model.ReasonSchemaContractWidened
+	}) {
+		t.Fatalf("polyglot Maven+TS unmatched OpenAPI op must widen fail-closed, got scope=%s widening=%+v", selPM.Scope, selPM.Widening)
 	}
 }

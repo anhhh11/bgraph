@@ -182,7 +182,7 @@ func TestRecordOfAndAuditElixirSource(t *testing.T) {
 		})
 	}
 
-	// Unobserved I/O audit checks.
+	// Unobserved I/O & aliasing/importing/applying checks (including Elixir.* prefix and multi-alias).
 	for _, f := range []string{"lib/io_reader.ex", "lib/sys_runner.ex", "lib/port_runner.ex", "lib/os_runner.ex", "lib/erl_file.ex", "lib/code_eval.ex"} {
 		src, _ := wt.Read(f)
 		if reasons := auditElixirSource(f, src); len(reasons) == 0 {
@@ -194,11 +194,87 @@ func TestRecordOfAndAuditElixirSource(t *testing.T) {
 		t.Errorf("MyApp.File falsely flagged as File I/O")
 	}
 
-	// Runner arg conflict checks.
-	if err := validateArgs([]string{"--cover"}); err == nil {
-		t.Error("--cover should be rejected")
+	aliasBypassCases := map[string]string{
+		"alias Elixir.File":       "defmodule A do\n  alias Elixir.File, as: F\n  def r(p), do: F.read!(p)\nend\n",
+		"multi-alias Elixir.File": "defmodule A do\n  alias Elixir.{File, System}\n  def r(p), do: File.read!(p)\nend\n",
+		"alias Code":              "defmodule A do\n  alias Code, as: C\n  def r(s), do: C.eval_string(s)\nend\n",
+		"import Path":             "defmodule A do\n  import Path\n  def r(g), do: wildcard(g)\nend\n",
+		"alias Application":       "defmodule A do\n  alias Application, as: App\n  def r(a), do: App.app_dir(a)\nend\n",
+		"multi-alias Path/Code":   "defmodule A do\n  alias Elixir.{Path, Code}\n  def r(a), do: Path.join(a, \"b\")\nend\n",
+		"apply Code":              "defmodule A do\n  def r(s), do: apply(Code, :eval_string, [s])\nend\n",
+		"apply Elixir.File":       "defmodule A do\n  def r(p), do: apply(Elixir.File, :read!, [p])\nend\n",
+		"apply :os":               "defmodule A do\n  def r(c), do: apply(:os, :cmd, [c])\nend\n",
 	}
-	if err := validateArgs([]string{"--only", "fast"}); err != nil {
-		t.Errorf("--only fast unexpectedly rejected: %v", err)
+	for name, code := range aliasBypassCases {
+		if reasons := auditElixirSource("lib/a.ex", []byte(code)); len(reasons) == 0 {
+			t.Errorf("auditElixirSource missed %s bypass", name)
+		}
+	}
+
+	// Safe Path.join, Application.get_env, Code.ensure_loaded?, literal @attr, @spec, defstruct literals must remain clean.
+	safeCode := `defmodule App.Safe do
+  @moduledoc "pure module"
+  @limit 10
+  @spec ok?(integer(), String.t()) :: boolean()
+  defstruct [:id, limit: 10]
+  def ok?(x, a) do
+    _ = Path.join(a, "b")
+    _ = Application.get_env(:app, :k)
+    _ = Code.ensure_loaded?(App.Other)
+    x <= @limit
+  end
+end
+`
+	if reasons := auditElixirSource("lib/safe.ex", []byte(safeCode)); len(reasons) != 0 {
+		t.Errorf("safe Elixir module falsely flagged: %v", reasons)
+	}
+
+	// Compile-time cross-module calls outside def/defp (@limit Helper.default_limit(), :atom.fn(), defstruct computed) MUST be flagged!
+	compileTimeCases := map[string]string{
+		"@attr remote call":       "defmodule Consumer do\n  @limit Helper.default_limit()\n  def ok?(x), do: x <= @limit\nend\n",
+		"@attr erlang call":       "defmodule Consumer do\n  @v :application.get_env(:app, :k)\n  def ok?, do: @v\nend\n",
+		"defstruct computed call": "defmodule Consumer do\n  defstruct [limit: Helper.default_limit()]\n  def ok?, do: %__MODULE__{}\nend\n",
+		"test module @attr call":  "defmodule ConsumerTest do\n  use ExUnit.Case\n  @limit Helper.default_limit()\n  test \"t\", do: assert @limit == 10\nend\n",
+	}
+	for name, code := range compileTimeCases {
+		fn := "lib/consumer.ex"
+		if strings.Contains(name, "test") {
+			fn = "test/consumer_test.exs"
+		}
+		if reasons := auditElixirSource(fn, []byte(code)); len(reasons) == 0 {
+			t.Errorf("auditElixirSource missed compile-time call in %s", name)
+		}
+	}
+	// test/test_helper.exs top-level ExUnit.start() must remain clean.
+	if reasons := auditElixirSource("test/test_helper.exs", []byte("ExUnit.start(exclude: [:integration])\n")); len(reasons) != 0 {
+		t.Errorf("test_helper.exs falsely flagged: %v", reasons)
+	}
+
+	// Runner arg validation: allow modeled ExUnit tag filters + neutral flags, reject unmodeled/conflicting flags fail-closed.
+	for _, okArgs := range [][]string{
+		{"--include", "integration"},
+		{"--exclude", "slow"},
+		{"--only", "fast"},
+		{"--include=integration:true", "--seed", "42", "--trace", "--no-color"},
+	} {
+		if err := validateArgs(okArgs); err != nil {
+			t.Errorf("validateArgs(%v) unexpectedly failed: %v", okArgs, err)
+		}
+	}
+	for _, badArgs := range [][]string{
+		{"--cover"},
+		{"--stale"},
+		{"--failed"},
+		{"--partitions", "2"},
+		{"--include"},
+		{"--trace=true"},
+		{"--unknown-flag"},
+	} {
+		if err := validateArgs(badArgs); err == nil {
+			t.Errorf("validateArgs(%v) should fail closed", badArgs)
+		}
+	}
+	if !strings.Contains(string(collectScript), "OptionParser.parse") || !strings.Contains(string(collectScript), "ExUnit.configure") {
+		t.Error("bgraph_ex_collect.exs must parse CLI tag filter args and call ExUnit.configure")
 	}
 }

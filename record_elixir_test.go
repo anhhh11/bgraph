@@ -161,6 +161,14 @@ func main() {
 			lineCov[mathAbs] = [][]int{{3, 1}, {7, 0}}
 		case strings.Contains(testRel, "io_test.exs"):
 			// Pure File.read! test; audited by auditElixirSource -> incomplete.
+		case strings.Contains(testRel, "compile_attr_test.exs"):
+			// Compile-time @limit App.Helper.default_limit() baked into Consumer.beam:
+			// runtime :cover records 0 hits on helper.ex, so auditElixirSource must mark incomplete!
+			helperAbs := filepath.Join(root, "lib", "helper.ex")
+			consumerAbs := filepath.Join(root, "lib", "consumer.ex")
+			loaded = append(loaded, consumerAbs, helperAbs)
+			lineCov[consumerAbs] = [][]int{{4, 1}}
+			lineCov[helperAbs] = [][]int{{3, 0}}
 		}
 
 		rep := map[string]any{
@@ -385,5 +393,68 @@ end
 	recs, _ := dynamic.Load(dynamic.StorePath(slowState, "elixir"))
 	if len(recs) != 1 || recs[0].Unit != "test/add_test.exs" {
 		t.Fatalf("expected 1 persisted record for add_test.exs, got %+v", recs)
+	}
+}
+
+func TestRecordElixirCompileTimeAttrAndRunnerArgsFailClosed(t *testing.T) {
+	elixirBin, _ := buildFakeElixirToolchain(t)
+	helperSrc := "defmodule App.Helper do\n  def default_limit do\n    10\n  end\nend\n"
+	consumerSrc := "defmodule App.Consumer do\n  @limit App.Helper.default_limit()\n  def ok?(x) do\n    x <= @limit\n  end\nend\n"
+	root := testRepo(t, map[string]string{
+		"mix.exs":                    "defmodule App.MixProject do\n  use Mix.Project\n  def project, do: [app: :app, version: \"0.1.0\", deps: []]\nend\n",
+		"lib/helper.ex":              helperSrc,
+		"lib/consumer.ex":            consumerSrc,
+		"test/test_helper.exs":       "ExUnit.start()\n",
+		"test/compile_attr_test.exs": "defmodule App.CompileAttrTest do\n  use ExUnit.Case\n  test \"limit\" do\n    assert not App.Consumer.ok?(15)\n  end\nend\n",
+	})
+	ctx := context.Background()
+
+	// 1. Compile-time `@limit App.Helper.default_limit()` makes the record incomplete even when runtime :cover
+	// reports 0 hits on helper.ex, so editing helper.ex 10 -> 20 MUST NOT narrow out compile_attr_test.exs!
+	state := t.TempDir()
+	ix, err := Open(ctx, root, Options{MemoryOnly: true, StateDir: state, Elixir: elixirBin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	sum, err := ix.Record(ctx, RecordOptions{Eco: "elixir", Jobs: 1, Timeout: time.Minute})
+	if err != nil {
+		t.Fatalf("Record failed: %v", err)
+	}
+	if sum.Complete != 0 || sum.Incomplete != 1 {
+		t.Fatalf("compile-time @attr call must yield Incomplete=1, got %+v", sum)
+	}
+	if err := os.WriteFile(filepath.Join(root, "lib", "helper.ex"), []byte(strings.Replace(helperSrc, "10", "20", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sel, err := ix.Select(ctx, Change{Base: "HEAD", Worktree: true, Dynamic: DynamicOn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(selectedUnits(sel), []string{"test/compile_attr_test.exs"}) || len(sel.Narrowed) != 0 {
+		t.Fatalf("compile-time @attr test must NOT be narrowed fail-open: kept=%v narrowed=%v", selectedUnits(sel), narrowedUnits(sel))
+	}
+
+	// 2. Unmodeled mix runner arg (`--stale`) must fail closed during Record, while `--include integration` is accepted.
+	if err := os.WriteFile(filepath.Join(root, "lib", "helper.ex"), []byte(helperSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ixBad, err := Open(ctx, root, Options{MemoryOnly: true, StateDir: t.TempDir(), Elixir: elixirBin, RunnerArgs: map[string][]string{"mix": {"--stale"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ixBad.Close()
+	badSum, err := ixBad.Record(ctx, RecordOptions{Eco: "elixir", Jobs: 1, Timeout: time.Minute})
+	if err == nil && badSum.Failed == 0 && badSum.Complete > 0 {
+		t.Fatalf("unmodeled --stale flag should fail closed, got err=%v sum=%+v", err, badSum)
+	}
+	ixOK, err := Open(ctx, root, Options{MemoryOnly: true, StateDir: t.TempDir(), Elixir: elixirBin, RunnerArgs: map[string][]string{"mix": {"--include", "integration"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ixOK.Close()
+	okSum, err := ixOK.Record(ctx, RecordOptions{Eco: "elixir", Jobs: 1, Timeout: time.Minute})
+	if err != nil || okSum.Failed != 0 || okSum.Recorded != 1 {
+		t.Fatalf("--include integration should be accepted cleanly: err=%v sum=%+v", err, okSum)
 	}
 }

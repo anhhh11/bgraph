@@ -95,13 +95,33 @@ func Argv(u Unit, opt RunOptions, scriptPath string) (exe string, args []string,
 	return opt.Mix, args, relFile, nil
 }
 
-// validateArgs rejects runner arguments that conflict with the BEAM :cover collector.
+// validateArgs accepts only the mix test flags modeled by bgraph_ex_collect.exs (--include/--exclude/--only
+// plus safe neutral formatting/execution flags) and rejects all other flags fail-closed so Record.Env never
+// claims coverage for runner flags the collector did not apply.
 func validateArgs(args []string) error {
-	for _, a := range args {
-		name, _, _ := strings.Cut(a, "=")
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name, val, hasEq := strings.Cut(a, "=")
 		switch name {
+		case "--include", "--exclude", "--only", "--slowest", "--max-failures", "--max-cases", "--seed", "--formatter", "--timeout":
+			if hasEq {
+				if val == "" {
+					return fmt.Errorf("mix runner argument %q requires a non-empty value", a)
+				}
+				continue
+			}
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return fmt.Errorf("mix runner argument %q requires a value", a)
+			}
+			i++
+		case "--trace", "--color", "--no-color", "--warnings-as-errors":
+			if hasEq {
+				return fmt.Errorf("mix runner boolean flag %q does not accept a value", a)
+			}
 		case "--cover", "--export-coverage", "--no-compile", "--no-start", "--no-deps-check", "--no-elixir-version-check":
 			return fmt.Errorf("runner argument %q conflicts with the Elixir :cover collector", a)
+		default:
+			return fmt.Errorf("unsupported mix runner argument %q for Elixir :cover collector (supported tag filters: --include, --exclude, --only)", a)
 		}
 	}
 	return nil
@@ -272,6 +292,15 @@ func runOne(ctx context.Context, opt RunOptions, u Unit, scriptPath, unitTmp str
 	if p := cleanProject(u.Project); p != "." {
 		workDir = filepath.Join(opt.Root, filepath.FromSlash(p))
 	}
+	// Resolve symlinks on BGRAPH_EX_ROOT (e.g. macOS /var -> /private/var) so Elixir's Path.expand
+	// matches Erlang :compile_info[:source] realpaths consistently with RepoRel.
+	canonRoot := opt.Root
+	if abs, aerr := filepath.Abs(canonRoot); aerr == nil {
+		canonRoot = abs
+	}
+	if ev, serr := filepath.EvalSymlinks(canonRoot); serr == nil {
+		canonRoot = ev
+	}
 
 	rctx, cancel := context.WithTimeout(ctx, opt.Timeout)
 	defer cancel()
@@ -279,7 +308,7 @@ func runOne(ctx context.Context, opt RunOptions, u Unit, scriptPath, unitTmp str
 	cmd.Dir = workDir
 	cmd.Env = buildEnv(opt.Elixir, opt.Env, []string{
 		"BGRAPH_EX_OUT=" + outPath,
-		"BGRAPH_EX_ROOT=" + opt.Root,
+		"BGRAPH_EX_ROOT=" + canonRoot,
 		"BGRAPH_EX_TEST_FILE=" + relFile,
 		"BGRAPH_EX_PROJECT=" + cleanProject(u.Project),
 		"BGRAPH_EX_COLLECTOR=" + CollectorID,

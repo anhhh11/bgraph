@@ -221,9 +221,12 @@ func RecordOf(o Outcome, u Unit, wt tree.Tree, root, env, commit string, now tim
 }
 
 // auditElixirSource detects constructs in Elixir file f that BEAM :cover cannot observe:
-// filesystem I/O (File, :file, :filelib, Path.wildcard, Application.app_dir, :code.priv_dir),
-// OS/port/process execution (System, Port, :os, :erlang.open_port, :erlang.load_nif),
-// and dynamic code loading (Code.eval_*, Code.require_file, Code.compile_*, :code.load_*).
+//   - filesystem I/O (File, :file, :filelib, Path.wildcard, Application.app_dir, :code.priv_dir),
+//   - OS/port/process execution (System, Port, :os, :erlang.open_port, :erlang.load_nif),
+//   - dynamic code loading (Code.eval_*, Code.require_file, Code.compile_*, :code.load_*),
+//   - aliasing/importing/applying File/System/Port/Code/Path/Application (incl. Elixir.* & multi-alias),
+//   - compile-time remote module calls (Alias.fn(...) / :atom.fn(...)) outside def/defp/test/setup bodies
+//     (e.g. `@limit Helper.default_limit()`, which evaluates during `mix compile` before :cover starts).
 func auditElixirSource(file string, src []byte) []string {
 	lx := exscan.Lex(src)
 	if lx.Uncertain {
@@ -231,34 +234,45 @@ func auditElixirSource(file string, src []byte) []string {
 	}
 	var reasons []string
 	toks := lx.Tokens
+	isCompiledEx := strings.HasSuffix(file, ".ex")
+	runtimeMask, typespecMask, inModuleMask := buildElixirScopeMasks(toks)
 	for i := 0; i < len(toks); i++ {
 		tk := toks[i]
+		// Compile-time remote call check outside runtime def/defp/test/setup bodies and typespecs.
+		if (isCompiledEx || inModuleMask[i]) && !runtimeMask[i] && !typespecMask[i] {
+			if (tk.Kind == exscan.Alias || tk.Kind == exscan.Atom) && hasDotCallAny(toks, i) {
+				reasons = append(reasons, "uses compile-time call outside def/defp: "+file)
+			}
+		}
 		// Qualified or aliased Elixir module references: File, System, Port, Code, Path, Application.
 		if tk.Kind == exscan.Alias {
 			switch tk.Text {
 			case "File":
-				if isRootAlias(toks, i) && isModuleCallOrImport(toks, i) {
+				if (isRootAlias(toks, i) && hasDotCallAny(toks, i)) || isDirectiveTarget(toks, i) || isApplyArg(toks, i) {
 					reasons = append(reasons, "uses unobserved I/O (File): "+file)
 				}
 			case "System":
-				if isRootAlias(toks, i) && isModuleCallOrImport(toks, i) {
+				if (isRootAlias(toks, i) && hasDotCallAny(toks, i)) || isDirectiveTarget(toks, i) || isApplyArg(toks, i) {
 					reasons = append(reasons, "uses unobserved I/O (System): "+file)
 				}
 			case "Port":
-				if isRootAlias(toks, i) && isModuleCallOrImport(toks, i) {
+				if (isRootAlias(toks, i) && hasDotCallAny(toks, i)) || isDirectiveTarget(toks, i) || isApplyArg(toks, i) {
 					reasons = append(reasons, "uses unobserved I/O (Port): "+file)
 				}
 			case "Code":
-				if isRootAlias(toks, i) && hasDotCall(toks, i, "eval_file", "eval_string", "eval_quoted", "require_file", "compile_file", "compile_string", "compile_quoted", "load_file") {
+				if (isRootAlias(toks, i) && hasDotCall(toks, i, "eval_file", "eval_string", "eval_quoted", "require_file", "compile_file", "compile_string", "compile_quoted", "load_file")) ||
+					isDirectiveTarget(toks, i) || isApplyArg(toks, i) {
 					reasons = append(reasons, "uses dynamic code loading (Code): "+file)
 				}
 			case "Path":
-				if isRootAlias(toks, i) && hasDotCall(toks, i, "wildcard") {
-					reasons = append(reasons, "uses unobserved I/O (Path.wildcard): "+file)
+				if (isRootAlias(toks, i) && hasDotCall(toks, i, "wildcard")) ||
+					isDirectiveTarget(toks, i) || isApplyArg(toks, i) {
+					reasons = append(reasons, "uses unobserved I/O (Path): "+file)
 				}
 			case "Application":
-				if isRootAlias(toks, i) && hasDotCall(toks, i, "app_dir") {
-					reasons = append(reasons, "uses unobserved I/O (Application.app_dir): "+file)
+				if (isRootAlias(toks, i) && hasDotCall(toks, i, "app_dir")) ||
+					isDirectiveTarget(toks, i) || isApplyArg(toks, i) {
+					reasons = append(reasons, "uses unobserved I/O (Application): "+file)
 				}
 			}
 			continue
@@ -288,6 +302,94 @@ func auditElixirSource(file string, src []byte) []string {
 	return dedupeStrings(reasons)
 }
 
+// buildElixirScopeMasks computes token masks for runtime bodies (def/defp/test/setup/setup_all),
+// non-evaluated typespec attributes (@spec/@type/@typep/@opaque/@callback/@macrocallback), and
+// tokens inside defmodule blocks.
+func buildElixirScopeMasks(toks []exscan.Token) (runtimeMask, typespecMask, inModuleMask []bool) {
+	n := len(toks)
+	runtimeMask = make([]bool, n)
+	typespecMask = make([]bool, n)
+	inModuleMask = make([]bool, n)
+
+	// Mark tokens inside defmodule ... do ... end blocks.
+	for i := 0; i < n; i++ {
+		if toks[i].Kind == exscan.Word && !isDottedOrKey(toks, i) && toks[i].Text == "defmodule" {
+			if doIdx := findBlockDo(toks, i+1); doIdx >= 0 {
+				if endIdx := findMatchingEnd(toks, doIdx+1); endIdx < n {
+					for k := doIdx + 1; k < endIdx; k++ {
+						inModuleMask[k] = true
+					}
+				}
+			}
+		}
+	}
+
+	// Mark typespec attributes (pure Dialyzer annotations, not executed at compile time).
+	for i := 0; i < n; i++ {
+		if toks[i].Kind != exscan.Attr {
+			continue
+		}
+		switch toks[i].Decoded {
+		case "spec", "type", "typep", "opaque", "callback", "macrocallback":
+			typespecMask[i] = true
+			depth := 0
+			for j := i + 1; j < n; j++ {
+				tk := toks[j]
+				if tk.Kind == exscan.Punct {
+					switch tk.Text {
+					case "(", "[", "{":
+						depth++
+					case ")", "]", "}":
+						if depth > 0 {
+							depth--
+						}
+					}
+				}
+				if tk.Kind == exscan.Newline && depth == 0 {
+					prev := toks[j-1]
+					if !(prev.Kind == exscan.Punct && (prev.Text == "|" || prev.Text == "," || prev.Text == "::" || prev.Text == "->")) &&
+						!(prev.Kind == exscan.Word && prev.Text == "when") {
+						i = j
+						break
+					}
+				}
+				typespecMask[j] = true
+				i = j
+			}
+		}
+	}
+
+	// Mark runtime function and ExUnit test/setup blocks (def, defp, test, setup, setup_all).
+	for i := 0; i < n; i++ {
+		tk := toks[i]
+		if tk.Kind != exscan.Word || isDottedOrKey(toks, i) {
+			continue
+		}
+		switch tk.Text {
+		case "def", "defp", "test", "setup", "setup_all":
+			if doColonIdx := findInlineDoColon(toks, i+1); doColonIdx >= 0 {
+				if endIdx, ok, _ := findInlineBodyEnd(toks, doColonIdx+2); ok {
+					for k := i; k < endIdx; k++ {
+						runtimeMask[k] = true
+					}
+					i = endIdx - 1
+					continue
+				}
+			}
+			if doIdx := findBlockDo(toks, i+1); doIdx >= 0 {
+				if endIdx := findMatchingEnd(toks, doIdx+1); endIdx < n {
+					for k := i; k <= endIdx; k++ {
+						runtimeMask[k] = true
+					}
+					i = endIdx
+					continue
+				}
+			}
+		}
+	}
+	return runtimeMask, typespecMask, inModuleMask
+}
+
 // isRootAlias reports whether toks[i] is NOT a sub-segment of a dotted module like `MyApp.File`.
 func isRootAlias(toks []exscan.Token, i int) bool {
 	if i == 0 {
@@ -304,24 +406,84 @@ func isRootAlias(toks []exscan.Token, i int) bool {
 	return true
 }
 
-// isModuleCallOrImport reports whether toks[i] (an Alias like File/System/Port) is called via `.fn`, aliased, imported, or passed to apply/Kernel.
-func isModuleCallOrImport(toks []exscan.Token, i int) bool {
-	if hasDotCallAny(toks, i) {
+func rootAliasStart(toks []exscan.Token, i int) (int, bool) {
+	if i == 0 {
+		return 0, true
+	}
+	if toks[i-1].Kind == exscan.Punct && toks[i-1].Text == "." {
+		if i >= 2 && toks[i-2].Kind == exscan.Alias && toks[i-2].Text == "Elixir" {
+			if i == 2 || toks[i-3].Kind != exscan.Punct || toks[i-3].Text != "." {
+				return i - 2, true
+			}
+		}
+		return 0, false
+	}
+	return i, true
+}
+
+func isDirectiveWord(tk exscan.Token) bool {
+	if tk.Kind != exscan.Word {
+		return false
+	}
+	switch tk.Text {
+	case "alias", "import", "require", "defdelegate":
 		return true
 	}
-	// Check `alias File`, `import File`, `require File`, `apply(File, ...)`.
-	if i > 0 && toks[i-1].Kind == exscan.Word {
-		switch toks[i-1].Text {
-		case "alias", "import", "require", "defdelegate":
+	return false
+}
+
+// isDirectiveTarget reports whether toks[i] is targeted by alias/import/require/defdelegate,
+// including `alias Elixir.File, as: F` and multi-alias `alias Elixir.{File, System}`.
+func isDirectiveTarget(toks []exscan.Token, i int) bool {
+	if head, ok := rootAliasStart(toks, i); ok {
+		if head > 0 && isDirectiveWord(toks[head-1]) {
 			return true
 		}
 	}
-	// Check `apply(File, ...)` or `Kernel.apply(File, ...)`.
-	return isApplyArg(toks, i)
+	// Multi-alias form: `alias Elixir.{File, System}` or `alias {File, System}`.
+	// Reject `alias Elixir.{MyApp.File}` where toks[i-1] is `.`.
+	if i > 0 && toks[i-1].Kind == exscan.Punct && toks[i-1].Text == "." {
+		return false
+	}
+	for j := i - 1; j >= 0; j-- {
+		tk := toks[j]
+		if tk.Kind == exscan.Newline || tk.Kind == exscan.Alias ||
+			(tk.Kind == exscan.Punct && (tk.Text == "," || tk.Text == ".")) {
+			continue
+		}
+		if tk.Kind == exscan.Punct && tk.Text == "{" {
+			if j > 0 && isDirectiveWord(toks[j-1]) {
+				return true
+			}
+			if j >= 3 && toks[j-1].Kind == exscan.Punct && toks[j-1].Text == "." &&
+				toks[j-2].Kind == exscan.Alias && toks[j-2].Text == "Elixir" &&
+				isDirectiveWord(toks[j-3]) {
+				return true
+			}
+		}
+		break
+	}
+	return false
 }
 
+// isApplyArg reports whether toks[i] (module Alias or Erlang atom) is passed as the module argument to apply/Kernel.apply.
 func isApplyArg(toks []exscan.Token, i int) bool {
-	return i >= 2 && toks[i-1].Kind == exscan.Punct && toks[i-1].Text == "(" && toks[i-2].Kind == exscan.Word && toks[i-2].Text == "apply"
+	head := i
+	if toks[i].Kind == exscan.Alias {
+		var ok bool
+		head, ok = rootAliasStart(toks, i)
+		if !ok {
+			return false
+		}
+	}
+	if head >= 2 && toks[head-1].Kind == exscan.Punct && toks[head-1].Text == "(" &&
+		toks[head-2].Kind == exscan.Word && toks[head-2].Text == "apply" {
+		return true
+	}
+	if head >= 1 && toks[head-1].Kind == exscan.Word && toks[head-1].Text == "apply" {
+		return true
+	}
+	return false
 }
 
 func hasDotCallAny(toks []exscan.Token, i int) bool {

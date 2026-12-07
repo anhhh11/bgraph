@@ -222,6 +222,45 @@ components:
 		t.Fatal("components.responses semantic edit MUST change HeaderHash")
 	}
 
+	// Path-Item-level parameters/servers/x-* fold into every operation on that route; $ref-only Path Item sets UncoveredChange.
+	piBase := `openapi: "3.0.3"
+info: { title: T, version: "1" }
+paths:
+  /orders/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getOrder
+      responses: { "200": { description: ok } }
+  /health:
+    get:
+      operationId: getHealth
+      responses: { "200": { description: ok } }
+`
+	piParamEdit := strings.Replace(piBase, "schema: { type: string }", "schema: { type: integer }", 1)
+	rPI0 := ParseSpec("api/openapi.yaml", KindOpenAPI, []byte(piBase))
+	rPI1 := ParseSpec("api/openapi.yaml", KindOpenAPI, []byte(piParamEdit))
+	hm0 := symbolHashMap(rPI0.Symbols)
+	hm1 := symbolHashMap(rPI1.Symbols)
+	if hm0["<openapi:getOrder>"] == hm1["<openapi:getOrder>"] {
+		t.Fatal("Path-Item parameters edit MUST change <openapi:getOrder> hash")
+	}
+	if hm0["<openapi:getHealth>"] != hm1["<openapi:getHealth>"] {
+		t.Fatal("Path-Item parameters edit on /orders/{id} should not alter unrelated /health operation hash")
+	}
+	refOnlyPI := `openapi: "3.0.3"
+info: { title: T, version: "1" }
+paths:
+  /external:
+    $ref: "#/components/pathItems/External"
+`
+	if rRefOnly := ParseSpec("api/openapi.yaml", KindOpenAPI, []byte(refOnlyPI)); !rRefOnly.UncoveredChange {
+		t.Fatal("$ref-only Path Item with zero inline HTTP operations MUST set UncoveredChange=true")
+	}
+
 	// Malformed YAML -> ParseErr.
 	if bad := ParseSpec("api/openapi.yaml", KindOpenAPI, []byte("openapi: [unclosed")); bad.ParseErr == "" {
 		t.Error("malformed OpenAPI YAML should produce ParseErr")

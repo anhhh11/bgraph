@@ -30,9 +30,14 @@ type Decision struct {
 	Widenings   []model.Widening
 }
 
-// Analyze builds the polyglot contract bridge pass across base and head trees.
+// Analyze builds the polyglot contract bridge pass across base and head trees for selection.
+// Omits <sym> -> specPath edges so seeding specPath for raw fixture readers never leaks into unchanged symbols.
 // Returns nil with zero allocations when neither tree contains any non-excluded contract files.
 func Analyze(base, head tree.Tree, rf *rules.File) *Pass {
+	return analyze(base, head, rf, false)
+}
+
+func analyze(base, head tree.Tree, rf *rules.File, includeSpecToSym bool) *Pass {
 	if !HasContractFiles(rf, base, head) {
 		return nil
 	}
@@ -103,7 +108,9 @@ func Analyze(base, head tree.Tree, rf *rules.File) *Pass {
 	slices.Sort(allSpecFiles)
 
 	registerSym := func(specPath string, kind Kind, sym Symbol) {
-		addEdge(sym.NodeID, specPath, sym.Name)
+		if includeSpecToSym {
+			addEdge(sym.NodeID, specPath, sym.Name)
+		}
 		if kind == KindProto {
 			stem := strings.TrimSuffix(baseName(specPath), ".proto")
 			if stem != "" {
@@ -160,11 +167,21 @@ func Analyze(base, head tree.Tree, rf *rules.File) *Pass {
 					}
 					continue
 				}
-				// Importer spec depends on imported spec and its symbols.
-				addEdge(f, target, imp)
+				// Importer spec symbols depend directly on imported spec symbols (and spec-to-spec edge
+				// for Dependents queries) without needing <sym> -> specPath edges during selection.
+				if includeSpecToSym {
+					addEdge(f, target, imp)
+				}
 				for _, tsr := range []SpecResult{p.baseSpecs[target], p.headSpecs[target]} {
 					for _, tsym := range tsr.Symbols {
-						addEdge(f, tsym.NodeID, imp)
+						if includeSpecToSym {
+							addEdge(f, tsym.NodeID, imp)
+						}
+						for _, fsr := range []SpecResult{p.baseSpecs[f], p.headSpecs[f]} {
+							for _, fsym := range fsr.Symbols {
+								addEdge(fsym.NodeID, tsym.NodeID, imp)
+							}
+						}
 					}
 				}
 			}
@@ -190,13 +207,16 @@ func Analyze(base, head tree.Tree, rf *rules.File) *Pass {
 			if !isConsumerCodeFile(f) {
 				continue
 			}
-			// Link generated proto stubs by filename stem directly to their proto spec & symbols.
+			// Link generated proto stubs by filename stem directly to their proto symbols
+			// (and to the spec path itself only for Dependents queries, not during selection).
 			if stem := protoStubStem(f); stem != "" {
 				for _, nid := range protoStemNodes[stem] {
 					addEdge(f, nid, "generated_stub")
 				}
-				for _, sp := range protoStemSpecs[stem] {
-					addEdge(f, sp, "generated_stub")
+				if includeSpecToSym {
+					for _, sp := range protoStemSpecs[stem] {
+						addEdge(f, sp, "generated_stub")
+					}
 				}
 			}
 			// Avoid re-scanning identical blobs across base and head.
@@ -226,9 +246,10 @@ func Analyze(base, head tree.Tree, rf *rules.File) *Pass {
 }
 
 // BuildAnalysis builds the contract bridge *eco.Analysis for a single tree (used by Index.Dependents).
+// Includes <sym> -> specPath edges so Dependents(specPath) reaches all cross-language consumers and stubs.
 // Returns nil with zero allocations when t has no non-excluded contract files.
 func BuildAnalysis(t tree.Tree, rf *rules.File) *eco.Analysis {
-	p := Analyze(nil, t, rf)
+	p := analyze(nil, t, rf, true)
 	if p == nil {
 		return nil
 	}
@@ -239,7 +260,12 @@ func BuildAnalysis(t tree.Tree, rf *rules.File) *eco.Analysis {
 //   - comment/description-only spec edit -> EarlyCutoff=true (0 contract seeds)
 //   - parse error, dynamic/unresolved ref, oversized consumer, or unmatched changed symbol -> schema_contract_widened (TierFull)
 //   - matched semantic symbol change -> Seeds containing only the changed virtual symbol nodes (<proto:...>, <openapi:...>, etc.)
-func (p *Pass) Classify(filePath string, status byte, g *graph.Graph) Decision {
+//
+// activeEcos is the number of ecosystems with projects or tests in the repo; testNodes lists test-unit file/node IDs.
+// Unmatched symbols defer to non-contract edges without TierFull ONLY when activeEcos <= 1 and filePath has a non-test
+// build/module owner (preserving single-ecosystem Maven/Go/Rust build-script ownership while failing closed in polyglot
+// repos and test-only fixture-reader cases).
+func (p *Pass) Classify(filePath string, status byte, g *graph.Graph, activeEcos int, testNodes map[string]bool) Decision {
 	if p == nil {
 		return Decision{}
 	}
@@ -324,9 +350,9 @@ func (p *Pass) Classify(filePath string, status byte, g *graph.Graph) Decision {
 	}
 
 	// 4. Fail-closed check: every changed symbol must reach at least one non-virtual, non-spec consumer file.
-	// If an existing ecosystem already owns or reads filePath statically (e.g. Maven module, Go package,
-	// Rust build.rs read_dir), unmatched symbols fall back to those existing non-contract edges (plus any
-	// matched cross-ecosystem contract symbols) instead of widening an unrelated monorepo to TierFull.
+	// Defer unmatched symbols without TierFull ONLY in single-ecosystem repos where filePath has a non-test
+	// build/module owner edge (e.g. Maven module, Go package, Rust build.rs read_dir), never in polyglot repos
+	// and never when the only non-contract edge is a RoleTest / test-unit fixture reader.
 	var matched, unmatched []string
 	for _, nid := range changedNodes {
 		if hasRealConsumer(g, nid) {
@@ -336,7 +362,7 @@ func (p *Pass) Classify(filePath string, status byte, g *graph.Graph) Decision {
 		}
 	}
 	if len(unmatched) > 0 {
-		if g != nil && g.HasNonContractDependents(filePath) {
+		if activeEcos <= 1 && g != nil && g.HasNonTestOwner(filePath, testNodes) {
 			return Decision{Claimed: true, Seeds: matched}
 		}
 		return widen("changed contract symbol(s) have no statically matched consumer: " + strings.Join(unmatched, ", "))

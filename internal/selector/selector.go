@@ -244,6 +244,7 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	headA := make(map[string]*eco.Analysis, len(in.Ecos))
 	var projects []eco.Project
 	var units []model.TestUnit
+	activeEcos := 0
 	for i, e := range in.Ecos {
 		ba, ha := baseRes[i], headRes[i]
 		all = append(all, ba, ha)
@@ -251,8 +252,20 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		projects = append(projects, ha.Projects...)
 		projects = append(projects, ba.Projects...)
 		units = append(units, ha.Tests...)
+		if len(ha.Projects) > 0 || len(ha.Tests) > 0 || len(ba.Projects) > 0 || len(ba.Tests) > 0 {
+			activeEcos++
+		}
 	}
 	cp := contract.Analyze(in.BaseTree, in.HeadTree, in.Rules)
+	var contractTestNodes map[string]bool
+	if cp != nil {
+		contractTestNodes = make(map[string]bool, len(units))
+		for _, u := range units {
+			for _, f := range u.Files {
+				contractTestNodes[f] = true
+			}
+		}
+	}
 	extra := []*eco.Analysis{eco.LinkAnalysis(in.BaseTree), eco.LinkAnalysis(in.HeadTree)}
 	if cp != nil && cp.Analysis != nil {
 		extra = append(extra, cp.Analysis)
@@ -432,7 +445,7 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		}
 		// 3b. MICROSCOPE polyglot contract specs (.proto, OpenAPI, .graphql, SQL migrations).
 		if cp != nil {
-			if dec := cp.Classify(p, c.Status, g); dec.Claimed {
+			if dec := cp.Classify(p, c.Status, g, activeEcos, contractTestNodes); dec.Claimed {
 				claimed = true
 				info[p].Claimed = append(info[p].Claimed, "contract")
 				for _, w := range dec.Widenings {

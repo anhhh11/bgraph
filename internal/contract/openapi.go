@@ -138,18 +138,40 @@ func parseOpenAPI(filePath string, src []byte) SpecResult {
 	// Also scan top-level $refs (e.g. path items referencing external files).
 	collectRefs(filePath, root)
 
-	// Extract operations from paths.<route>.<method>.
+	// Extract operations from paths.<route>.<method>, folding Path-Item-level non-doc keys
+	// (parameters, servers, $ref, x-*) into every operation's hash under that route.
 	if paths := yamlMapGet(root, "paths"); paths != nil && paths.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(paths.Content); i += 2 {
 			route := paths.Content[i].Value
 			item := paths.Content[i+1]
 			if item.Kind != yaml.MappingNode {
+				res.UncoveredChange = true
 				continue
 			}
+			var sharedParts []string
+			for j := 0; j+1 < len(item.Content); j += 2 {
+				k := item.Content[j].Value
+				lk := strings.ToLower(k)
+				if httpMethods[lk] || openAPIDocFields[k] {
+					continue
+				}
+				sharedParts = append(sharedParts, k+"="+hashYAMLNode(item.Content[j+1], false, 3))
+			}
+			slices.Sort(sharedParts)
+			sharedHash := ""
+			if len(sharedParts) > 0 {
+				sharedHash = sha256Hex(sharedParts...)
+			}
+			opsInRoute := 0
 			for j := 0; j+1 < len(item.Content); j += 2 {
 				method := strings.ToLower(item.Content[j].Value)
 				op := item.Content[j+1]
-				if method == "$ref" || !httpMethods[method] || op.Kind != yaml.MappingNode {
+				if !httpMethods[method] {
+					continue
+				}
+				opsInRoute++
+				if op.Kind != yaml.MappingNode {
+					res.UncoveredChange = true
 					continue
 				}
 				opIDNode := yamlMapGet(op, "operationId")
@@ -164,9 +186,13 @@ func parseOpenAPI(filePath string, src []byte) SpecResult {
 					NodeID: nodeID,
 					Name:   opID,
 					Names:  nameVariants(opID),
-					Hash:   sha256Hex(route, method, hashYAMLNode(op, false, 3)),
+					Hash:   sha256Hex(route, method, sharedHash, hashYAMLNode(op, false, 3)),
 				})
 				collectRefs(nodeID, op)
+			}
+			if opsInRoute == 0 && sharedHash != "" {
+				// Path Item with non-doc keys (e.g. $ref-only Path Item) and zero inline HTTP operations: fail closed.
+				res.UncoveredChange = true
 			}
 		}
 	}

@@ -17,7 +17,13 @@ defmodule BgraphExCollector do
     tracer = start_port_tracer()
     :erlang.trace(:all, true, [:procs, :ports])
 
-    {passed, ran, failed, skipped, run_err} = run_exunit_file(test_file)
+    extra_args =
+      case System.argv() do
+        [_ | rest] -> rest
+        _ -> []
+      end
+
+    {passed, ran, failed, skipped, run_err} = run_exunit_file(test_file, extra_args)
 
     :erlang.trace(:all, false, [:procs, :ports])
     ports_opened = stop_port_tracer(tracer)
@@ -192,7 +198,7 @@ defmodule BgraphExCollector do
   defp format_driver(driver) when is_list(driver), do: List.to_string(driver)
   defp format_driver(driver), do: inspect(driver)
 
-  defp run_exunit_file(test_file) do
+  defp run_exunit_file(test_file, extra_args) do
     try do
       if Code.ensure_loaded?(Mix.Task) do
         Mix.Task.run("app.start", [])
@@ -209,21 +215,101 @@ defmodule BgraphExCollector do
         true -> ExUnit.start(autorun: false)
       end
 
-      ExUnit.configure(autorun: false)
-      Code.require_file(test_file)
-      res = ExUnit.run()
-      total = Map.get(res, :total, 0)
-      failures = Map.get(res, :failures, 0)
-      skipped = Map.get(res, :skipped, 0)
-      excluded = Map.get(res, :excluded, 0)
-      ran = max(0, total - excluded)
-      {failures == 0 and ran > 0, ran, failures, skipped, nil}
+      case apply_exunit_args(extra_args) do
+        :ok ->
+          ExUnit.configure(autorun: false)
+          Code.require_file(test_file)
+          res = ExUnit.run()
+          total = Map.get(res, :total, 0)
+          failures = Map.get(res, :failures, 0)
+          skipped = Map.get(res, :skipped, 0)
+          excluded = Map.get(res, :excluded, 0)
+          ran = max(0, total - excluded)
+          {failures == 0 and ran > 0, ran, failures, skipped, nil}
+
+        {:error, msg} ->
+          {false, 0, 1, 0, msg}
+      end
     rescue
       e ->
         {false, 0, 1, 0, Exception.format(:error, e, __STACKTRACE__)}
     catch
       kind, reason ->
         {false, 0, 1, 0, "#{kind}: #{inspect(reason)}"}
+    end
+  end
+
+  defp apply_exunit_args([]), do: :ok
+
+  defp apply_exunit_args(args) do
+    strict = [
+      include: :keep,
+      exclude: :keep,
+      only: :keep,
+      trace: :boolean,
+      color: :boolean,
+      slowest: :integer,
+      max_failures: :integer,
+      max_cases: :integer,
+      seed: :integer,
+      formatter: :keep,
+      timeout: :integer,
+      warnings_as_errors: :boolean
+    ]
+
+    case OptionParser.parse(args, strict: strict) do
+      {parsed, [], []} ->
+        cfg = ExUnit.configuration()
+        only_vals = parsed |> Keyword.get_values(:only) |> Enum.map(&parse_exunit_tag/1)
+        inc_vals = parsed |> Keyword.get_values(:include) |> Enum.map(&parse_exunit_tag/1)
+        exc_vals = parsed |> Keyword.get_values(:exclude) |> Enum.map(&parse_exunit_tag/1)
+
+        opts = [autorun: false]
+
+        opts =
+          cond do
+            only_vals != [] ->
+              # Matches Mix.Tasks.Test: --only excludes :test and includes the specified tags (+ any --include).
+              opts ++ [exclude: [:test] ++ exc_vals, include: only_vals ++ inc_vals]
+
+            inc_vals != [] or exc_vals != [] ->
+              cur_inc = Keyword.get(cfg, :include, [])
+              cur_exc = Keyword.get(cfg, :exclude, [])
+              opts ++ [include: cur_inc ++ inc_vals, exclude: cur_exc ++ exc_vals]
+
+            true ->
+              opts
+          end
+
+        opts =
+          Enum.reduce([:trace, :max_failures, :max_cases, :seed, :timeout], opts, fn k, acc ->
+            case Keyword.fetch(parsed, k) do
+              {:ok, v} -> Keyword.put(acc, k, v)
+              :error -> acc
+            end
+          end)
+
+        ExUnit.configure(opts)
+        :ok
+
+      {_parsed, rest, invalid} ->
+        {:error, "unsupported mix test args: #{inspect({rest, invalid})}"}
+    end
+  end
+
+  defp parse_exunit_tag(str) do
+    case String.split(str, ":", parts: 2) do
+      [k] ->
+        String.to_atom(k)
+
+      [k, "true"] ->
+        {String.to_atom(k), true}
+
+      [k, "false"] ->
+        {String.to_atom(k), false}
+
+      [k, v] ->
+        {String.to_atom(k), v}
     end
   end
 
