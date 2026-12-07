@@ -425,6 +425,15 @@ type NarrowedTest struct {
 	Reason   string    `json:"reason"`
 }
 
+// CachedTest is a precise test unit elided by the opt-in TASTING verifying-trace result cache.
+type CachedTest struct {
+	Unit        string    `json:"unit"`
+	Fingerprint string    `json:"fingerprint"`
+	Recorded    time.Time `json:"recorded"`
+	DurationMs  int64     `json:"duration_ms,omitempty"`
+	Reason      string    `json:"reason"`
+}
+
 // Selection is the selection result (its JSON form is documented in docs/cli.md).
 type Selection struct {
 	Scope     Tier           `json:"scope"`
@@ -436,6 +445,9 @@ type Selection struct {
 	Warnings  []Widening     `json:"warnings,omitempty"` // do not change the scope (case_mismatch, rule_rejected...)
 	AlwaysRun []string       `json:"always_run,omitempty"`
 	// Narrowed: widened units removed by the dynamic layer (docs/dynamic-layer.md); they are not in Tests.
-	Narrowed   []NarrowedTest `json:"narrowed,omitempty"`
-	IndexStats map[string]int `json:"index_stats,omitempty"`
+	Narrowed []NarrowedTest `json:"narrowed,omitempty"`
+	// CachedPassed: precise units elided by the opt-in TASTING verifying-trace result cache; they are not in Tests.
+	CachedPassed []CachedTest   `json:"cached_passed,omitempty"`
+	Notes        []string       `json:"notes,omitempty"`
+	IndexStats   map[string]int `json:"index_stats,omitempty"`
 }

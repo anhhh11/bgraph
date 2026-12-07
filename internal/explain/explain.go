@@ -56,6 +56,26 @@ func Lines(sel model.Selection, target string) []string {
 			out = append(out, fmt.Sprintf("test %s was selected but removed by the dynamic layer:", n.Unit), line)
 		}
 	}
+	for _, c := range sel.CachedPassed {
+		if c.Unit == target {
+			found = true
+			line := "  - " + c.Reason
+			if c.Fingerprint != "" || !c.Recorded.IsZero() {
+				line += " ("
+				if c.Fingerprint != "" {
+					line += "fingerprint " + short(c.Fingerprint)
+				}
+				if !c.Recorded.IsZero() {
+					if c.Fingerprint != "" {
+						line += ", "
+					}
+					line += "recorded " + c.Recorded.UTC().Format("2006-01-02 15:04 MST")
+				}
+				line += ")"
+			}
+			out = append(out, fmt.Sprintf("test %s was elided by the result cache (verified passing trace):", c.Unit), line)
+		}
+	}
 	if found {
 		return out
 	}

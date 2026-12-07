@@ -41,6 +41,7 @@ type trxUnitResult struct {
 	TestID   string          `xml:"testId,attr"`
 	TestName string          `xml:"testName,attr"`
 	Outcome  string          `xml:"outcome,attr"`
+	Duration string          `xml:"duration,attr"`
 	Output   trxOutput       `xml:"Output"`
 	Inner    []trxUnitResult `xml:"InnerResults>UnitTestResult"`
 }
@@ -105,6 +106,23 @@ func parseTRX(data []byte) (Result, error) {
 		}
 		r.Total++
 		if !trxFailedOutcome(ur.Outcome) {
+			if strings.TrimSpace(ur.Outcome) == "Passed" {
+				def := defs[ur.TestID]
+				caseName := firstNonEmpty(ur.TestName, def.method)
+				full := caseName
+				if def.className != "" && caseName != "" && !strings.HasPrefix(caseName, def.className+".") {
+					full = def.className + "." + caseName
+				} else if full == "" {
+					full = firstNonEmpty(def.className, "(unknown test)")
+				}
+				r.Passed = append(r.Passed, PassedCase{
+					Test:       full,
+					Candidates: nonEmpty(def.className, caseName),
+					Classname:  def.className,
+					Case:       caseName,
+					Storage:    def.storage,
+				})
+			}
 			return
 		}
 		def := defs[ur.TestID]

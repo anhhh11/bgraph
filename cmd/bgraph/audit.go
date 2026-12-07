@@ -62,6 +62,7 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	asJSON := fs.Bool("json", false, "in JSON")
 	logPath := fs.String("log", "", "append one JSON line per run to this file and print the clean-run streak")
 	strict := fs.Bool("strict", false, "also exit 3 when a failure cannot be mapped to a test file")
+	recordResults := fs.Bool("record-results", false, "persist verified passing unit fingerprints (TASTING verifying traces) to the state directory for --reuse-passed")
 	summary := fs.Bool("summary", false, "print aggregates over the --log file instead of auditing (no --results)")
 	var dyn dynamicFlag
 	dyn.register(fs)
@@ -132,6 +133,17 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	rep, err := ix.Audit(ctx, ch, parsed)
 	if err != nil {
 		return fail(err)
+	}
+	if *recordResults {
+		n, rerr := ix.RecordAuditResults(ctx, ch, parsed)
+		if rerr != nil {
+			return fail(rerr)
+		}
+		if *asJSON {
+			fmt.Fprintf(stderr, "recorded %d verified passing unit result(s) in result cache\n", n)
+		} else {
+			fmt.Fprintf(stdout, "recorded %d verified passing unit result(s) in result cache\n", n)
+		}
 	}
 	ok := rep.Clean && (!*strict || len(rep.Unmapped) == 0)
 

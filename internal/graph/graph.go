@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/glob"
@@ -27,6 +28,11 @@ type Graph struct {
 	badPattern []model.Edge // globs that fail to compile: the selector widens
 	roles      map[string]model.Role
 	Unresolved []model.Unresolved
+
+	// Lazy forward adjacency index (populated only when ForwardClosure is called: zero overhead on normal selections).
+	fwdOnce sync.Once
+	fwd     map[string][]model.Edge
+	fwdPat  map[string]bool
 }
 
 // unresolvedKey identifies an Unresolved for deduplication (every field).
@@ -127,6 +133,139 @@ func rolePrio(r model.Role) int {
 
 // Role returns the role of a file (empty if no ecosystem claims it).
 func (g *Graph) Role(p string) model.Role { return g.roles[p] }
+
+// RoleFiles returns all graph files whose role is in roles, sorted lexicographically.
+func (g *Graph) RoleFiles(roles ...model.Role) []string {
+	if len(roles) == 0 || len(g.roles) == 0 {
+		return nil
+	}
+	want := make(map[model.Role]bool, len(roles))
+	for _, r := range roles {
+		want[r] = true
+	}
+	var out []string
+	for p, r := range g.roles {
+		if want[r] {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// IsVerifiableEdge reports whether edge kind k is statically verifiable by content hashing (TASTING).
+// Glob patterns, fixture data reads, probes, generated outputs, user rules, and unknown kinds fail closed.
+func IsVerifiableEdge(k model.EdgeKind) bool {
+	switch k {
+	case model.EdgeImport, model.EdgeTypeOnly, model.EdgeReExport, model.EdgeMod,
+		model.EdgeInclude, model.EdgeProjectRef, model.EdgeConftest, model.EdgeImplicit,
+		model.EdgeMock, model.EdgeSymlink:
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *Graph) ensureForward() {
+	g.fwdOnce.Do(func() {
+		g.fwd = make(map[string][]model.Edge, len(g.rev))
+		for _, es := range g.rev {
+			for _, e := range es {
+				g.fwd[e.From] = append(g.fwd[e.From], e)
+			}
+		}
+		for from := range g.fwd {
+			slices.SortFunc(g.fwd[from], func(a, b model.Edge) int {
+				if c := strings.Compare(a.To, b.To); c != 0 {
+					return c
+				}
+				return strings.Compare(string(a.Kind), string(b.Kind))
+			})
+		}
+		if len(g.patterns) > 0 {
+			g.fwdPat = make(map[string]bool, len(g.patterns))
+			for _, pe := range g.patterns {
+				g.fwdPat[pe.edge.From] = true
+			}
+		}
+	})
+}
+
+// ForwardClosure computes the deterministic transitive dependency closure reachable forward (From -> To) from roots.
+// Cycles are handled deterministically by collecting all reachable nodes and edges and sorting them canonically.
+// If any fail-closed invariant is violated (invalid patterns, glob pattern edges, non-verifiable edge kinds such as
+// fixture_data/probe/generated/rule, or unresolved/dynamic imports touching or covering the closure), unsafeReason is non-empty.
+func (g *Graph) ForwardClosure(roots []string) (nodes []string, edges []model.Edge, unsafeReason string) {
+	if g == nil {
+		return nil, nil, "no dependency graph"
+	}
+	if len(g.badPattern) > 0 {
+		return nil, nil, "graph contains invalid glob pattern edges"
+	}
+	if len(roots) == 0 {
+		return nil, nil, "unit has no graph root files"
+	}
+	g.ensureForward()
+	visited := make(map[string]bool, len(roots))
+	queue := make([]string, 0, len(roots))
+	for _, r := range roots {
+		if r == "" || visited[r] {
+			continue
+		}
+		visited[r] = true
+		queue = append(queue, r)
+	}
+	if len(queue) == 0 {
+		return nil, nil, "unit has no non-empty graph root files"
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if g.fwdPat[cur] {
+			return nil, nil, "closure contains glob pattern edge from " + cur
+		}
+		for _, e := range g.fwd[cur] {
+			if !IsVerifiableEdge(e.Kind) {
+				return nil, nil, fmt.Sprintf("closure contains non-verifiable %s edge (%s -> %s)", e.Kind, e.From, e.To)
+			}
+			edges = append(edges, e)
+			if !visited[e.To] {
+				visited[e.To] = true
+				queue = append(queue, e.To)
+			}
+		}
+	}
+	nodes = make([]string, 0, len(visited))
+	for n := range visited {
+		nodes = append(nodes, n)
+	}
+	slices.Sort(nodes)
+	for _, u := range g.Unresolved {
+		if visited[u.File] {
+			return nil, nil, fmt.Sprintf("closure contains unresolved %s import in %s", u.Class, u.File)
+		}
+		if u.ScopeTier == model.TierFull {
+			return nil, nil, fmt.Sprintf("graph contains repo-wide unresolved %s import in %s", u.Class, u.File)
+		}
+		if u.ScopeTier != model.TierNone {
+			for _, n := range nodes {
+				if !strings.HasPrefix(n, "<") && eco.Within(n, u.ScopeDir) {
+					return nil, nil, fmt.Sprintf("unresolved %s import in %s covers closure scope %q", u.Class, u.File, u.ScopeDir)
+				}
+			}
+		}
+	}
+	slices.SortFunc(edges, func(a, b model.Edge) int {
+		if c := strings.Compare(a.From, b.From); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.To, b.To); c != 0 {
+			return c
+		}
+		return strings.Compare(string(a.Kind), string(b.Kind))
+	})
+	return nodes, edges, ""
+}
 
 // BadPatterns returns the glob edges that fail to compile.
 func (g *Graph) BadPatterns() []model.Edge { return g.badPattern }

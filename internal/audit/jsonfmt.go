@@ -38,13 +38,16 @@ func (s *looseString) UnmarshalJSON(b []byte) error {
 
 // Jest and Vitest's json reporters share one shape.
 type jestFile struct {
-	Name       string `json:"name"`
-	Status     string `json:"status"`
-	Message    string `json:"message"`
+	Name       string  `json:"name"`
+	Status     string  `json:"status"`
+	Message    string  `json:"message"`
+	StartTime  float64 `json:"startTime"`
+	EndTime    float64 `json:"endTime"`
 	Assertions []struct {
 		FullName looseString   `json:"fullName"`
 		Title    looseString   `json:"title"`
 		Status   string        `json:"status"`
+		Duration float64       `json:"duration"`
 		Messages []looseString `json:"failureMessages"`
 	} `json:"assertionResults"`
 }
@@ -70,8 +73,17 @@ func parseJest(data []byte) (Result, error) {
 	}
 	for _, f := range doc.TestResults {
 		failedHere := 0
+		passedHere := 0
+		var durMs int64
 		for _, a := range f.Assertions {
 			r.Total++
+			if a.Status == "passed" {
+				passedHere++
+				if a.Duration > 0 {
+					durMs += int64(a.Duration)
+				}
+				continue
+			}
 			if a.Status != "failed" {
 				continue
 			}
@@ -89,6 +101,15 @@ func parseJest(data []byte) (Result, error) {
 		// A suite that failed without any failed assertion (syntax error, import error, setup crash) is a failure too.
 		if f.Status == "failed" && failedHere == 0 {
 			add(f.Name, "(test suite failed to run)", f.Message)
+		} else if f.Status == "passed" && failedHere == 0 && passedHere > 0 && f.Name != "" {
+			if durMs == 0 && f.EndTime > f.StartTime {
+				durMs = int64(f.EndTime - f.StartTime)
+			}
+			r.Passed = append(r.Passed, PassedCase{
+				Test:       f.Name,
+				Candidates: nonEmpty(f.Name),
+				DurationMs: durMs,
+			})
 		}
 	}
 	return r, nil
@@ -105,8 +126,9 @@ type pwSuite struct {
 		Tests []struct {
 			Status  string `json:"status"`
 			Results []struct {
-				Status string `json:"status"`
-				Error  struct {
+				Status   string  `json:"status"`
+				Duration float64 `json:"duration"`
+				Error    struct {
 					Message string `json:"message"`
 				} `json:"error"`
 			} `json:"results"`
@@ -137,19 +159,27 @@ func parsePlaywright(data []byte) (Result, error) {
 		for _, sp := range s.Specs {
 			r.Total++
 			failed := !sp.OK
+			flakyOrSkipped := false
+			expectedPassed := 0
+			var durMs int64
 			msg := ""
 			for _, t := range sp.Tests {
-				if t.Status == "unexpected" {
+				switch t.Status {
+				case "unexpected":
 					failed = true
+				case "flaky", "skipped":
+					flakyOrSkipped = true
+				case "expected":
+					expectedPassed++
 				}
 				for _, res := range t.Results {
+					if res.Duration > 0 {
+						durMs += int64(res.Duration)
+					}
 					if (res.Status == "failed" || res.Status == "timedOut") && msg == "" {
 						msg = res.Error.Message
 					}
 				}
-			}
-			if !failed {
-				continue
 			}
 			f := sp.File
 			if f == "" {
@@ -161,6 +191,12 @@ func parsePlaywright(data []byte) (Result, error) {
 				cands = append(cands, path.Join(root, strings.ReplaceAll(f, "\\", "/")))
 			}
 			cands = append(cands, nonEmpty(f)...)
+			if !failed {
+				if !flakyOrSkipped && expectedPassed > 0 {
+					r.Passed = append(r.Passed, PassedCase{Test: titles + sp.Title, Candidates: cands, DurationMs: durMs})
+				}
+				continue
+			}
 			r.Failures = append(r.Failures, Failure{Test: titles + sp.Title, Message: clip(msg), Candidates: cands})
 		}
 		for _, sub := range s.Suites {

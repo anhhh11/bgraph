@@ -5,6 +5,8 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
+	"strconv"
 	"strings"
 )
 
@@ -14,12 +16,18 @@ type xmlProblem struct {
 }
 
 type xmlCase struct {
-	Name      string       `xml:"name,attr"`
-	Classname string       `xml:"classname,attr"`
-	Class     string       `xml:"class,attr"`
-	File      string       `xml:"file,attr"`
-	Failures  []xmlProblem `xml:"failure"`
-	Errors    []xmlProblem `xml:"error"`
+	Name          string       `xml:"name,attr"`
+	Classname     string       `xml:"classname,attr"`
+	Class         string       `xml:"class,attr"`
+	File          string       `xml:"file,attr"`
+	Time          string       `xml:"time,attr"`
+	Failures      []xmlProblem `xml:"failure"`
+	Errors        []xmlProblem `xml:"error"`
+	Skipped       []xmlProblem `xml:"skipped"`
+	FlakyFailures []xmlProblem `xml:"flakyFailure"`
+	FlakyErrors   []xmlProblem `xml:"flakyError"`
+	RerunFailures []xmlProblem `xml:"rerunFailure"`
+	RerunErrors   []xmlProblem `xml:"rerunError"`
 }
 
 // xmlSuite decodes both <testsuites> and <testsuite> roots (a <testsuites> has only nested suites).
@@ -52,14 +60,6 @@ func walkSuite(s xmlSuite, r *Result) {
 	for _, c := range s.Cases {
 		r.Total++
 		probs := append(append([]xmlProblem(nil), c.Failures...), c.Errors...)
-		if len(probs) == 0 {
-			continue // passed or skipped
-		}
-		failedCases++
-		msg := probs[0].Message
-		if msg == "" {
-			msg = probs[0].Text
-		}
 		name := c.Name
 		if c.Classname != "" && c.Name != "" {
 			name = c.Classname + " > " + c.Name
@@ -70,6 +70,26 @@ func walkSuite(s xmlSuite, r *Result) {
 			cls = c.Class
 		} else if cls == "" {
 			cls = c.Class
+		}
+		if len(probs) == 0 {
+			// Only clean passes (never skipped or flaky-retried) qualify for result caching.
+			if len(c.Skipped) == 0 && len(c.FlakyFailures) == 0 && len(c.FlakyErrors) == 0 &&
+				len(c.RerunFailures) == 0 && len(c.RerunErrors) == 0 {
+				r.Passed = append(r.Passed, PassedCase{
+					Test:       name,
+					Candidates: nonEmpty(c.File, s.File, c.Classname, s.Name),
+					Classname:  cls,
+					Suite:      s.Name,
+					Case:       c.Name,
+					DurationMs: parseSecondsMs(c.Time),
+				})
+			}
+			continue
+		}
+		failedCases++
+		msg := probs[0].Message
+		if msg == "" {
+			msg = probs[0].Text
 		}
 		r.Failures = append(r.Failures, Failure{
 			Test:       name,
@@ -103,6 +123,18 @@ func walkSuite(s xmlSuite, r *Result) {
 		}
 		walkSuite(sub, r)
 	}
+}
+
+func parseSecondsMs(s string) int64 {
+	s = strings.TrimSpace(strings.ReplaceAll(s, ",", ""))
+	if s == "" {
+		return 0
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	return int64(math.Round(v * 1000))
 }
 
 func nonEmpty(ss ...string) []string {

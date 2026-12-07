@@ -8,6 +8,7 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,6 +59,10 @@ type RecordOptions struct {
 	// Their records stay as they are. With a recording cancelled midway (whose finished records are stored), the next Resume run
 	// only runs what is left.
 	Resume bool
+	// ShardIndex and ShardTotal partition candidate test units deterministically across parallel CI recorders (1-based: 1 <= ShardIndex <= ShardTotal;
+	// both 0 means no sharding). Every matching unit belongs to exactly one shard.
+	ShardIndex int
+	ShardTotal int
 	// Progress is called after each unit.
 	Progress func(done, total int, rec DynamicRecord, elapsed time.Duration, tail string)
 
@@ -233,6 +238,11 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	if err != nil {
 		return sum, err
 	}
+	if opt.ShardIndex != 0 || opt.ShardTotal != 0 {
+		if opt.ShardTotal < 1 || opt.ShardIndex < 1 || opt.ShardIndex > opt.ShardTotal {
+			return sum, fmt.Errorf("invalid shard %d/%d (want 1 <= index <= total)", opt.ShardIndex, opt.ShardTotal)
+		}
+	}
 	keep := func(string) bool { return true }
 	if opt.Units != "" {
 		pat, err := glob.Compile(opt.Units)
@@ -249,13 +259,31 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	now := time.Now()
 	stores := map[string][]dynamic.Record{}
 	var all []dynamic.Record
+	totalMatched := 0
 	// stopped: ctx was cancelled; the records made so far (an ecosystem may hand back those of the units that finished) are
 	// stored and the cancellation is returned.
 	var stopped error
 	for _, e := range ecos {
+		ecoKeep := keep
+		if opt.ShardTotal > 0 {
+			var ids []string
+			for _, a := range an.Analyses {
+				for _, u := range a.Tests {
+					if u.Eco == e && !u.Whole && keep(u.ID) {
+						ids = append(ids, u.ID)
+					}
+				}
+			}
+			totalMatched += len(ids)
+			selected := ShardUnits(ids, opt.ShardIndex, opt.ShardTotal)
+			if len(selected) == 0 {
+				continue
+			}
+			ecoKeep = func(id string) bool { return keep(id) && selected[id] }
+		}
 		var recs []dynamic.Record
 		var skipped []string
-		recs, skipped, err = ix.recordWithRunners(ctx, e, opt, rf, an, wt, head, now, keep, &sum)
+		recs, skipped, err = ix.recordWithRunners(ctx, e, opt, rf, an, wt, head, now, ecoKeep, &sum)
 		sum.Skipped = append(sum.Skipped, skipped...)
 		if err != nil && ctx.Err() == nil {
 			return sum, err
@@ -274,6 +302,20 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 		return sum, stopped
 	}
 	if stopped == nil && sum.Units == 0 && sum.Reused == 0 {
+		if opt.ShardTotal > 0 && totalMatched > 0 {
+			if opt.Out != "" {
+				sum.Store = opt.Out
+				var old []dynamic.Record
+				if opt.Resume {
+					old, _ = dynamic.Load(opt.Out)
+				}
+				if serr := dynamic.Save(opt.Out, dynamic.Merge(old, nil)); serr != nil {
+					return sum, serr
+				}
+			}
+			sum.Elapsed = time.Since(t0)
+			return sum, nil
+		}
 		return sum, errors.New("no test unit to record")
 	}
 	for _, r := range all {
@@ -526,6 +568,67 @@ func reasonKey(why string) string {
 		}
 	}
 	return why
+}
+
+// ParseShard parses a 1-based shard specification "I/N" (empty string -> 0, 0, nil).
+func ParseShard(spec string) (index, total int, err error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return 0, 0, nil
+	}
+	a, b, ok := strings.Cut(spec, "/")
+	if !ok {
+		return 0, 0, fmt.Errorf("invalid --shard %q (want I/N, e.g. 1/4)", spec)
+	}
+	index, err1 := strconv.Atoi(strings.TrimSpace(a))
+	total, err2 := strconv.Atoi(strings.TrimSpace(b))
+	if err1 != nil || err2 != nil || total < 1 || index < 1 || index > total {
+		return 0, 0, fmt.Errorf("invalid --shard %q (want 1 <= I <= N)", spec)
+	}
+	return index, total, nil
+}
+
+// ShardUnits partitions unique sorted unit IDs deterministically across shardTotal shards (1-based shardIndex),
+// guaranteeing an exact disjoint union across shardIndex = 1..shardTotal.
+func ShardUnits(ids []string, shardIndex, shardTotal int) map[string]bool {
+	if shardTotal <= 0 || shardIndex < 1 || shardIndex > shardTotal || len(ids) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	out := map[string]bool{}
+	for i, id := range sorted {
+		if i%shardTotal == shardIndex-1 {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// MergeRecordFiles merges one or more dynamic JSONL record files (typically from sharded CI recordings) into out,
+// keeping the newest record per (eco, unit, env) via dynamic.Merge. Fails closed if any input file is missing.
+func MergeRecordFiles(files []string, out string) (int, []string, error) {
+	if len(files) == 0 {
+		return 0, nil, errors.New("dynamic merge: at least one input file is required")
+	}
+	if strings.TrimSpace(out) == "" {
+		return 0, nil, errors.New("dynamic merge: output file (-o) is required")
+	}
+	var merged []dynamic.Record
+	var warns []string
+	for _, f := range files {
+		if _, err := os.Stat(f); err != nil {
+			return 0, warns, err
+		}
+		recs, w := dynamic.Load(f)
+		warns = append(warns, w...)
+		merged = dynamic.Merge(merged, recs)
+	}
+	if err := dynamic.Save(out, merged); err != nil {
+		return 0, warns, err
+	}
+	return len(merged), warns, nil
 }
 
 // ImportRecords merges the records of a JSONL file (made by Record with Out, typically on CI) into the state directory.

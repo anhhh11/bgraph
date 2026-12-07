@@ -12,6 +12,7 @@ import (
 type analyzed struct {
 	Tree     tree.Tree
 	Rules    *rules.File
+	RulesKey string
 	Analyses []*eco.Analysis
 }
 
@@ -52,7 +53,7 @@ func (ix *Index) analyzeRev(ctx context.Context, rev string) (*analyzed, error) 
 	}
 	defer ix.cache.Flush()
 	defer ix.memo.prune()
-	out := &analyzed{Tree: t, Rules: rf}
+	out := &analyzed{Tree: t, Rules: rf, RulesKey: rulesKey}
 	for _, e := range ecos {
 		a, err := memoEco{Ecosystem: e, m: &ix.memo, rules: rulesKey}.Analyze(ctx, t, ix.cache)
 		if err != nil {

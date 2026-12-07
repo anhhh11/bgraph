@@ -6,16 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
 
 // goEvent is one line of `go test -json` (cmd/test2json). Build events of Go ≥ 1.24 carry ImportPath instead of Package
 // and are ignored: a failed build also ends in a package-level fail event.
 type goEvent struct {
-	Action  string `json:"Action"`
-	Package string `json:"Package"`
-	Test    string `json:"Test"`
-	Output  string `json:"Output"`
+	Action  string  `json:"Action"`
+	Package string  `json:"Package"`
+	Test    string  `json:"Test"`
+	Output  string  `json:"Output"`
+	Elapsed float64 `json:"Elapsed"`
 }
 
 // parseGoJSON reads `go test -json` output. A failed test maps to its package (Failure.Package): the Go unit is the
@@ -27,6 +29,8 @@ func parseGoJSON(data []byte) (Result, error) {
 	var r Result
 	var order []goKey
 	failed := map[goKey]bool{}
+	var passOrder []goKey
+	passed := map[goKey]int64{}
 	msg := map[goKey]string{}
 	events := 0
 	sc := bufio.NewScanner(bytes.NewReader(data))
@@ -53,7 +57,19 @@ func parseGoJSON(data []byte) (Result, error) {
 					msg[k] = s
 				}
 			}
-		case "pass", "skip":
+		case "pass":
+			if ev.Test != "" {
+				r.Total++
+			}
+			if _, ok := passed[k]; !ok {
+				passOrder = append(passOrder, k)
+			}
+			var durMs int64
+			if ev.Elapsed > 0 && !math.IsNaN(ev.Elapsed) && !math.IsInf(ev.Elapsed, 0) {
+				durMs = int64(math.Round(ev.Elapsed * 1000))
+			}
+			passed[k] = durMs
+		case "skip":
 			if ev.Test != "" {
 				r.Total++
 			}
@@ -91,6 +107,11 @@ func parseGoJSON(data []byte) (Result, error) {
 			continue
 		}
 		r.Failures = append(r.Failures, Failure{Test: k.test, Message: clip(msg[k]), Package: k.pkg})
+	}
+	for _, k := range passOrder {
+		if k.test == "" && !failed[k] {
+			r.Passed = append(r.Passed, PassedCase{Test: "(package passed)", Package: k.pkg, DurationMs: passed[k]})
+		}
 	}
 	return r, nil
 }
