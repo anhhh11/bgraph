@@ -304,11 +304,15 @@ reason = "The test environment loads these services lazily through ordinary Ruby
 #                          selects the full suite wherever it lies.
 #                          "subtree" — one below the repository root (CI files excepted) widens only to the subtree of
 #                          its project or directory, nested projects included.                           (NARROWING)
+#   strip_coverage       : true — disable repo-wide coverage gates (--no-cov on pytest, --coverage=false on
+#                          vitest/jest/bun, -cover stripped on go) when `bgraph command` runs a narrowed (non-full)
+#                          selection; full-suite runs keep coverage thresholds enforced. Default false.
 # ---------------------------------------------------------------------------------------------------------------------
 
 [options]
 max_changed = 5000
 # nested_global_inputs = "full"
+# strip_coverage = false
 
 # ---------------------------------------------------------------------------------------------------------------------
 # [runner_args] / [runner_env]

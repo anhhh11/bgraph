@@ -448,6 +448,9 @@ type SelectedTest struct {
 	Classes     []string `json:"classes,omitempty"`     // binary names of the top-level test classes to run (with ClassFilter)
 	RunnerArgs  []string `json:"runner_args,omitempty"` // resolved [runner_args] / Options.RunnerArgs for this unit
 	RunnerEnv   []string `json:"runner_env,omitempty"`  // resolved [runner_env] / Options.RunnerEnv (KEY=VALUE) for this unit
+	// Flaky: durable audit history recorded both pass and fail on an identical git tree (or a runner <flakyFailure>);
+	// the unit is never omitted from selection.
+	Flaky bool `json:"flaky,omitempty"`
 }
 
 // NarrowedTest is a widened unit the dynamic layer removed from the selection (docs/dynamic-layer.md §6).
@@ -474,4 +477,6 @@ type Selection struct {
 	// NoopFiles: changed source/test files skipped as proven comment/formatting-only semantic no-ops.
 	NoopFiles  []string       `json:"noop_files,omitempty"`
 	IndexStats map[string]int `json:"index_stats,omitempty"`
+	// ConfigStripCoverage carries bgraph.toml [options] strip_coverage to runner.Commands without altering JSON output.
+	ConfigStripCoverage bool `json:"-"`
 }

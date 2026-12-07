@@ -129,7 +129,7 @@ func pytestCommands(project, config, setup string, tests []model.SelectedTest, o
 		if err := os.MkdirAll(opt.ListDir, 0o755); err != nil {
 			return nil, nil, err
 		}
-		file := filepath.Join(opt.ListDir, "pytest-"+sanitize(project)+setupSlug(setup)+".txt")
+		file := filepath.Join(opt.ListDir, "pytest-"+sanitize(project)+setupSlug(setup)+shardSlug(opt)+".txt")
 		if err := os.WriteFile(file, []byte(strings.Join(args, "\n")+"\n"), 0o644); err != nil {
 			return nil, nil, err
 		}

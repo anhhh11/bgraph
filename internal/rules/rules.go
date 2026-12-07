@@ -103,6 +103,8 @@ type Options struct {
 	NestedGlobalInputs string
 	// Order: OrderAlpha (default) or OrderFailFast ([options] order).
 	Order string
+	// StripCoverage: strip repo-wide coverage gates (--no-cov, --coverage=false) on narrowed non-full plans.
+	StripCoverage bool
 }
 
 // Values of [options] order and --order.
@@ -147,6 +149,11 @@ func (f *File) NestedGlobal() string {
 		return NestedGlobalFull
 	}
 	return f.Options.NestedGlobalInputs
+}
+
+// StripCoverage returns the configured [options] strip_coverage setting (false when f is nil or unset).
+func (f *File) StripCoverage() bool {
+	return f != nil && f.Options.StripCoverage
 }
 
 // Index is the [index] table.
@@ -381,6 +388,7 @@ type rawFile struct {
 		MaxChanged         *int64 `toml:"max_changed"`
 		NestedGlobalInputs string `toml:"nested_global_inputs"`
 		Order              string `toml:"order"`
+		StripCoverage      *bool  `toml:"strip_coverage"`
 	} `toml:"options"`
 	Index struct {
 		Exclude []string `toml:"exclude"`
@@ -650,6 +658,9 @@ func Parse(name string, data []byte) (*File, error) {
 		f.Options.Order = ord
 	} else {
 		return nil, fmt.Errorf("%s: options.order: %q is not an order (%q or %q)", name, raw.Options.Order, OrderAlpha, OrderFailFast)
+	}
+	if sc := raw.Options.StripCoverage; sc != nil {
+		f.Options.StripCoverage = *sc
 	}
 	if ix := raw.Index; len(ix.Exclude) > 0 || ix.Reason != "" {
 		if len(ix.Exclude) == 0 {

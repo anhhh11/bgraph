@@ -22,28 +22,51 @@ import (
 // AuditResult is the parsed content of one test-results file (see internal/audit).
 type AuditResult = audit.Result
 
+// Audit run status values (Google ICSE-SEIP 3-state shadow taxonomy).
+const (
+	AuditStatusClean            = "clean"
+	AuditStatusMissedRegression = "missed_regression"
+	AuditStatusMissedFlaky      = "missed_flaky"
+)
+
+// AuditWidening is a compact widening record persisted in AuditReport and shadow audit JSONL logs.
+type AuditWidening struct {
+	Reason string `json:"reason"`
+	Tier   Tier   `json:"tier"`
+	Path   string `json:"path,omitempty"`
+	Scope  string `json:"scope,omitempty"`
+}
+
 // FailedTest is one failed test case together with the test file and/or unit it was mapped to.
 type FailedTest struct {
-	File   string `json:"file,omitempty"` // repo-relative test file; empty for unmapped failures and unit-only mappings
-	Unit   string `json:"unit,omitempty"` // test unit ID when mapped to a unit (Go, JVM, .NET, PHP, Rust, Swift, C/C++)
-	Test   string `json:"test"`
-	Source string `json:"source,omitempty"` // results file it came from
-	Reason string `json:"reason"`           // why it is missed / unmapped
+	File        string `json:"file,omitempty"` // repo-relative test file; empty for unmapped failures and unit-only mappings
+	Unit        string `json:"unit,omitempty"` // test unit ID when mapped to a unit (Go, JVM, .NET, PHP, Rust, Swift, C/C++)
+	Test        string `json:"test"`
+	Source      string `json:"source,omitempty"` // results file it came from
+	Reason      string `json:"reason"`           // why it is missed / unmapped
+	Flaky       bool   `json:"flaky,omitempty"`  // proven flaky on this git tree or tagged <flakyFailure>/<flakyError>
+	FlakeReason string `json:"flake_reason,omitempty"`
 }
 
 // AuditReport is the outcome of shadow-mode auditing (docs/cli.md, audit).
 type AuditReport struct {
-	Scope    Tier         `json:"scope"`
-	Base     string       `json:"base,omitempty"`
-	Head     string       `json:"head,omitempty"`
-	Selected int          `json:"selected"`           // number of selected test units (0 for scope full)
-	Total    int          `json:"total"`              // test units at head (0 when unknown)
-	Full     bool         `json:"full"`               // the selection runs the whole suite (scope full, or a runner falls back to it)
-	Failed   int          `json:"failed"`             // failed test cases across all results
-	Missed   []FailedTest `json:"missed"`             // failed, but the selection would not have run them
-	Unmapped []FailedTest `json:"unmapped"`           // failed, but not attributable to a known test file or unit
-	Warnings []string     `json:"warnings,omitempty"` // warnings when coverage cannot be verified (e.g. 100% unmapped failures)
-	Clean    bool         `json:"clean"`              // no missed failure (unmapped failures do not affect it)
+	Scope            Tier            `json:"scope"`
+	Base             string          `json:"base,omitempty"`
+	Head             string          `json:"head,omitempty"`
+	Tree             string          `json:"tree,omitempty"`              // git tree SHA (or dirty worktree content digest)
+	Status           string          `json:"status,omitempty"`            // "clean", "missed_regression", or "missed_flaky"
+	Selected         int             `json:"selected"`                    // number of selected test units (0 for scope full)
+	Total            int             `json:"total"`                       // test units at head (0 when unknown)
+	Full             bool            `json:"full"`                        // the selection runs the whole suite (scope full, or a runner falls back to it)
+	Widening         []AuditWidening `json:"widening,omitempty"`          // compact widening attribution for shadow analytics
+	Narrowed         int             `json:"narrowed,omitempty"`          // widened test units removed by the dynamic layer
+	Failed           int             `json:"failed"`                      // failed test cases across all results
+	Missed           []FailedTest    `json:"missed"`                      // failed, but the selection would not have run them
+	MissedRegression int             `json:"missed_regression,omitempty"` // non-flaky missed failures
+	MissedFlaky      int             `json:"missed_flaky,omitempty"`      // missed failures proven flaky on this git tree or runner report
+	Unmapped         []FailedTest    `json:"unmapped"`                    // failed, but not attributable to a known test file or unit
+	Warnings         []string        `json:"warnings,omitempty"`          // warnings when coverage cannot be verified (e.g. 100% unmapped failures)
+	Clean            bool            `json:"clean"`                       // no missed failure (unmapped failures do not affect it)
 }
 
 // Audit compares what bgraph would have selected for ch with the failures in results (a full suite run) and reports
@@ -84,16 +107,19 @@ func (ix *Index) Audit(ctx context.Context, ch Change, results []AuditResult) (A
 		total = n
 	}
 	var an *analyzed
-	failedCount := 0
+	failedCount, caseCount := 0, 0
 	for _, r := range results {
 		failedCount += len(r.Failures)
+		caseCount += len(r.Cases)
 	}
-	if !full && failedCount > 0 {
+	needHistory := ix.stateDir != "" && caseCount > 0
+	if (!full && failedCount > 0) || needHistory {
 		an, err = ix.analyzeRev(ctx, rev)
 		if err != nil {
-			return AuditReport{}, err
-		}
-		if total == 0 {
+			if !full && failedCount > 0 {
+				return AuditReport{}, err
+			}
+		} else if total == 0 {
 			for _, a := range an.Analyses {
 				total += len(a.Tests)
 			}
@@ -105,12 +131,31 @@ func (ix *Index) Audit(ctx context.Context, ch Change, results []AuditResult) (A
 			}
 		}
 	}
-	return ix.auditSelection(sel, full, total, an, results), nil
+	treeSHA := ix.auditTreeSHA(ctx, ch)
+	flakyOnTree := ix.recordAuditHistory(treeSHA, an, results)
+	return ix.auditSelectionWithHistory(sel, full, total, treeSHA, flakyOnTree, an, results), nil
 }
 
 func (ix *Index) auditSelection(sel Selection, full bool, total int, an *analyzed, results []AuditResult) AuditReport {
-	rep := AuditReport{Scope: sel.Scope, Base: sel.Base, Head: sel.Head, Selected: len(sel.Tests), Total: total, Full: full,
-		Missed: []FailedTest{}, Unmapped: []FailedTest{}, Clean: true}
+	return ix.auditSelectionWithHistory(sel, full, total, "", nil, an, results)
+}
+
+func (ix *Index) auditSelectionWithHistory(sel Selection, full bool, total int, treeSHA string, flakyOnTree map[string]string, an *analyzed, results []AuditResult) AuditReport {
+	rep := AuditReport{
+		Scope:    sel.Scope,
+		Base:     sel.Base,
+		Head:     sel.Head,
+		Tree:     treeSHA,
+		Status:   AuditStatusClean,
+		Selected: len(sel.Tests),
+		Total:    total,
+		Full:     full,
+		Widening: compactAuditWidening(sel.Widening),
+		Narrowed: len(sel.Narrowed),
+		Missed:   []FailedTest{},
+		Unmapped: []FailedTest{},
+		Clean:    true,
+	}
 	for _, r := range results {
 		rep.Failed += len(r.Failures)
 	}
@@ -192,6 +237,10 @@ func (ix *Index) auditSelection(sel Selection, full bool, total int, an *analyze
 		m := &audit.Mapper{Root: ix.repo.Root, AltRoots: altRoots, ResultsDir: resDir, Known: known, Projects: fileProjects}
 		for _, f := range r.Failures {
 			ft := FailedTest{Test: f.Test, Source: r.Source}
+			if f.Flaky {
+				ft.Flaky = true
+				ft.FlakeReason = "reported as flaky/retried by test runner"
+			}
 			if f.Package != "" {
 				units := byPkg[f.Package]
 				switch len(units) {
@@ -312,6 +361,7 @@ func (ix *Index) auditSelection(sel Selection, full bool, total int, an *analyze
 			"all %d failed test case(s) are unmapped: shadow audit could not verify selection coverage (pass --strict to fail on unmapped failures, or enable file/class attributes in your test reporter)",
 			rep.Failed))
 	}
+	finalizeAuditFlakyStatus(&rep, flakyOnTree)
 	rep.Clean = len(rep.Missed) == 0
 	return rep
 }

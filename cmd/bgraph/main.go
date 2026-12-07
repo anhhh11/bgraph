@@ -21,6 +21,7 @@ import (
 	"github.com/qxbao/bgraph/internal/explain"
 	"github.com/qxbao/bgraph/internal/model"
 	"github.com/qxbao/bgraph/internal/rules"
+	"github.com/qxbao/bgraph/internal/runner"
 )
 
 // version is set at release time (-ldflags "-X main.version=..."); see buildVersion for other builds.
@@ -47,7 +48,7 @@ Usage:
   bgraph affected   [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--order alpha|fail-fast] [--json] [--failed ID,...] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
   bgraph explain    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] <test|file>
   bgraph unresolved [--root DIR] [--state-dir DIR] [--rev REF] [--class unknown|dynamic|ambiguous|uncertain_scan] [--json]
-  bgraph command    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--order alpha|fail-fast] [--failed ID,...] [--full-threshold RATIO] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--no-runner-args] [--json] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
+  bgraph command    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--order alpha|fail-fast] [--failed ID,...] [--full-threshold RATIO] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--no-runner-args] [--strip-coverage[=false]] [--shard I/N | --matrix-json [--max-shards K] [--min-units-per-shard M]] [--json] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
   bgraph impact     [--root DIR] [--state-dir DIR] [--rev REF] [--status M|A|D] [--order alpha|fail-fast] [--json] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] <file> [<file> ...]
   bgraph dependents [--root DIR] [--state-dir DIR] [--rev REF] [--json] <file> [<file> ...]
   bgraph index      [--root DIR] [--state-dir DIR] [--rev REF] [--json]
@@ -56,7 +57,7 @@ Usage:
   bgraph agent uninstall [--root DIR] [--json]
   bgraph agent hook      (PostToolUse hook of Claude Code and Codex, reads stdin)
   bgraph audit      --results FILE [--results FILE ...] [--format auto|junit|trx|jest-json|playwright-json|go-json] [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--log FILE] [--strict] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
-  bgraph audit      --summary --log FILE [--json]
+  bgraph audit      --summary --log FILE [--json | --markdown] [--gate SPEC]
   bgraph record     [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust|dart] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--units GLOB] [--jobs N] [--timeout D] [--allow-dirty] [--resume] [--out FILE] [--build-args ARGS] [--keep-logs] [--quiet] [--json]
   bgraph dynamic import [--root DIR] [--state-dir DIR] FILE
   bgraph dynamic status [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust|dart] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--json]
@@ -105,9 +106,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
 	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
-	var base, head, rev, failed, class, order, listDir, buildDir, buildConfig, python, nodeExe, rubyExe, phpExe, goExe, cargoExe, dartExe, flutterExe string
+	var base, head, rev, failed, class, order, listDir, buildDir, buildConfig, shardSpec, python, nodeExe, rubyExe, phpExe, goExe, cargoExe, dartExe, flutterExe string
 	var fullThreshold float64
-	var asJSON, noRunnerArgs bool
+	var asJSON, noRunnerArgs, matrixJSON bool
+	var maxShards, minUnitsPerShard int
+	var stripCov triBoolFlag
 	var dyn dynamicFlag
 	var trust, skipNoop bool
 	switch cmd {
@@ -156,6 +159,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fs.StringVar(&buildDir, "build-dir", "", "configured CTest or Meson build directory (default: build relative to each project)")
 		fs.StringVar(&buildConfig, "build-config", "", "CMake build configuration for multi-config generators")
 		fs.BoolVar(&noRunnerArgs, "no-runner-args", false, "do not apply [runner_args] and [runner_env] from bgraph.toml")
+		stripCov.register(fs, "strip-coverage", "disable repo-wide coverage gates (--no-cov, --coverage=false) on narrowed non-full plans; =false overrides bgraph.toml")
+		fs.StringVar(&shardSpec, "shard", "", "1-indexed CI shard I/N (e.g. 1/4), partitioned via timing-aware LPT")
+		fs.BoolVar(&matrixJSON, "matrix-json", false, "output dynamic CI shard matrix JSON (collapsing empty shards)")
+		fs.IntVar(&maxShards, "max-shards", runner.DefaultMaxShards, "maximum active shards emitted by --matrix-json")
+		fs.IntVar(&minUnitsPerShard, "min-units-per-shard", 1, "minimum selected test units per shard for --matrix-json")
 		fs.BoolVar(&asJSON, "json", false, "in JSON")
 	}
 	if err := fs.Parse(rest); err != nil {
@@ -191,9 +199,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
-	if cmd == "command" && (math.IsNaN(fullThreshold) || fullThreshold < 0 || fullThreshold > 1) {
-		fmt.Fprintf(stderr, "invalid --full-threshold: %v (want 0..1)\n", fullThreshold)
-		return 2
+	var shardIdx, shardTot int
+	if cmd == "command" {
+		if math.IsNaN(fullThreshold) || fullThreshold < 0 || fullThreshold > 1 {
+			fmt.Fprintf(stderr, "invalid --full-threshold: %v (want 0..1)\n", fullThreshold)
+			return 2
+		}
+		var ok bool
+		shardIdx, shardTot, ok = validateCommandShardFlags(shardSpec, matrixJSON, maxShards, minUnitsPerShard, stderr)
+		if !ok {
+			return 2
+		}
 	}
 
 	ctx := context.Background()
@@ -317,7 +333,33 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, l)
 		}
 	case "command":
-		plan, err := bgraph.Commands(sel, bgraph.CommandOptions{ListDir: listDir, BuildDir: buildDir, BuildConfig: buildConfig, FullThreshold: fullThreshold, NoRunnerArgs: noRunnerArgs, Order: order})
+		durations := ix.UnitDurations()
+		if matrixJSON {
+			mat, err := bgraph.Matrix(sel, bgraph.MatrixOptions{
+				MaxShards:        maxShards,
+				MinUnitsPerShard: minUnitsPerShard,
+				FullThreshold:    fullThreshold,
+				NoRunnerArgs:     noRunnerArgs,
+				UnitDurations:    durations,
+			})
+			if err != nil {
+				return fail(err)
+			}
+			return printJSON(stdout, stderr, mat)
+		}
+		plan, err := bgraph.Commands(sel, bgraph.CommandOptions{
+			ListDir:         listDir,
+			BuildDir:        buildDir,
+			BuildConfig:     buildConfig,
+			FullThreshold:   fullThreshold,
+			NoRunnerArgs:    noRunnerArgs,
+			Order:           order,
+			ShardIndex:      shardIdx,
+			ShardTotal:      shardTot,
+			UnitDurations:   durations,
+			StripCoverage:   stripCov.forceOn(),
+			NoStripCoverage: stripCov.forceOff(),
+		})
 		if err != nil {
 			return fail(err)
 		}
@@ -325,6 +367,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return printJSON(stdout, stderr, plan)
 		}
 		fmt.Fprintf(stdout, "# scope: %s\n", plan.Scope)
+		if plan.Shard != nil {
+			fmt.Fprintf(stdout, "# shard: %d/%d (%d units)\n", plan.Shard.Index, plan.Shard.Total, plan.Shard.Units)
+		}
 		for _, n := range plan.Notes {
 			fmt.Fprintf(stdout, "# %s\n", n)
 		}
