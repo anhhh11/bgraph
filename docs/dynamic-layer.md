@@ -1799,7 +1799,7 @@ Per selection; any refusal keeps the static selection with a `dynamic_skipped` w
 
 ### 14.3 Records
 
-Collector ID `dart-vm-cov-1`; unit = the repo-relative test file path. Records use the shared `line_cov` field
+Collector ID `dart-vm-cov-2`; unit = the repo-relative test file path. Records use the shared `line_cov` field
 (`"<executed ranges>|<unexecuted instrumentable ranges>"`) and require no new schema fields:
 
 - `deps`: every tracked repository file mapped from coverage (`file://`, `package:<name>/...` via
@@ -1827,12 +1827,19 @@ recorded `.dart` file in `deps`:
 - imports `dart:io`, `dart:cli`, or filesystem/process/golden wrapper packages (`package:file/`, `package:io/`,
   `package:process/`, `package:test_process/`, `package:cli_util/`, `package:universal_io/`, `package:cross_file/`,
   `package:flutter_goldens/`), uses an escaped import URI, or calls `Process.run` / `runSync` / `start` / `TestProcess.start`;
-- imports `dart:ffi` or `package:ffi/`;
+- imports `dart:ffi`, `dart:nativewrappers`, or `package:ffi/`;
 - imports `dart:isolate` or invokes `Isolate.spawnUri`, `loadUri`, `spawnHybridUri`, or `spawnHybridCode`;
 - imports `dart:mirrors`;
 - references Flutter asset or golden APIs (`rootBundle`, `AssetBundle`, `PlatformAssetBundle`, `NetworkAssetBundle`,
   `DefaultAssetBundle`, `matchesGoldenFile`, `goldenFileComparator`, `LocalFileComparator`);
+- imports an external `package:` URI outside the minimal test-harness allowlist (`package:test/test.dart`, `test/expect.dart`,
+  `test/scaffolding.dart`, `flutter_test/flutter_test.dart`, `matcher/matcher.dart`, `checks/checks.dart`) that either cannot
+  be resolved and audited transitively via `.dart_tool/package_config.json` or transitively reaches any of the unobserved
+  constructs above;
 - produces an uncertain lexical scan.
+
+At selection time, `WalkTainted` also keeps any Dart test unit reached from a changed file through a non-import static edge
+(`fixture_data`, `pattern`, Flutter assets/host inputs, native assets hooks, runner deps).
 
 A record is also **incomplete** on timeout, crash/runner error, non-VM test platform (`chrome`, `firefox`, `node`…), zero
 executed tests, missing JSON reporter completion, executed untracked repository file (outside `.dart_tool/`), or missing
@@ -1841,7 +1848,7 @@ and never narrows.
 
 ### 14.5 Environment fingerprint
 
-Per package directory and runner, `sha256` of: the collector ID (`dart-vm-cov-1`), OS and architecture, `dart --version`
+Per package directory and runner, `sha256` of: the collector ID (`dart-vm-cov-2`), OS and architecture, `dart --version`
 (and `flutter --version --suppress-analytics` for Flutter packages, cached by executable path, modification time and size),
 `DART_VM_OPTIONS` when set, every installed package from `.dart_tool/package_config.json` (walking up to workspace roots),
 and the content keys of `dart_test.yaml`, `l10n.yaml`, `melos.yaml`, `pubspec_overrides.yaml`, `build.yaml` and
@@ -1850,9 +1857,10 @@ narrowed.
 
 ### 14.6 Residual risks (accepted)
 
-- **Transitive external packages doing unobserved I/O**: the runtime-I/O audit inspects repository `.dart` files in `deps`,
-  not third-party packages under `.pub-cache`; a test calling an un-allowlisted external wrapper that reads arbitrary
-  repository files without importing `dart:io` in repository code is not detected automatically.
+- **Conventional test-harness allowlist**: the minimal test-runner entry points (`package:test/test.dart`, `test/expect.dart`,
+  `test/scaffolding.dart`, `flutter_test/flutter_test.dart`, `matcher/matcher.dart`, `checks/checks.dart`) are exempted from
+  transitive `.pub-cache` auditing because the test runner itself uses `dart:io`/`dart:isolate` internally; their known
+  unobserved APIs (`spawnHybrid*`, `matchesGoldenFile`, `rootBundle`, `LocalFileComparator`) are blocked directly in repo code.
 - **Line shifts for unexecuted code**: the line-shift rule checks executed lines only (`StackTrace` of code that ran), not
   source positions queried reflectively on uncalled code.
 - **Shared state across tests**: isolated per-file recording does not capture order-dependent state left behind when suites

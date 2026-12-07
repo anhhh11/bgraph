@@ -31,7 +31,7 @@ const Eco = dart.Name
 
 // CollectorID identifies the Dart/Flutter collector and record format. Bump it whenever what the collector observes or
 // writes changes (never bump dynamic.Fingerprint's global prefix for one ecosystem).
-const CollectorID = "dart-vm-cov-1"
+const CollectorID = "dart-vm-cov-2"
 
 // Runner names matching internal/eco/dart.
 const (

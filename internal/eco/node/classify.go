@@ -48,10 +48,11 @@ func (e *Eco) ClassifyChange(p string, base, head tree.Tree, a *eco.Analysis) ([
 			if only {
 				return nil, true
 			}
-			return []model.Widening{{Tier: model.TierModule, Reason: model.ReasonManifestChanged, Path: p, Scope: dir,
-				Detail: "keys changed: " + strings.Join(keys, ", ")}}, true
+			return []model.Widening{{Tier: model.TierModule, Reason: model.ReasonManifestChanged, Path: p, Scope: dir, Eco: Name,
+				Detail: "keys changed: " + strings.Join(keys, ", "), Seeds: projectSeeds(dir, base, head, a)}}, true
 		}
-		return []model.Widening{{Tier: model.TierModule, Reason: model.ReasonManifestChanged, Path: p, Scope: dir}}, true
+		return []model.Widening{{Tier: model.TierModule, Reason: model.ReasonManifestChanged, Path: p, Scope: dir, Eco: Name,
+			Seeds: projectSeeds(dir, base, head, a)}}, true
 	case isLockfile(p):
 		return e.classifyLock(p, base, head, a), true
 	case isTSConfig(p):
@@ -62,14 +63,57 @@ func (e *Eco) ClassifyChange(p string, base, head tree.Tree, a *eco.Analysis) ([
 		dirs = slices.Compact(dirs)
 		var ws []model.Widening
 		for _, d := range dirs {
-			ws = append(ws, model.Widening{Tier: model.TierModule, Reason: model.ReasonTestConfig, Path: p, Scope: d, Detail: "tsconfig/jsconfig changed"})
+			ws = append(ws, model.Widening{Tier: model.TierModule, Reason: model.ReasonTestConfig, Path: p, Scope: d, Eco: Name, Detail: "tsconfig/jsconfig changed"})
 		}
 		return ws, true
 	case configKind(p) != "":
-		return []model.Widening{{Tier: model.TierModule, Reason: model.ReasonTestConfig, Path: p, Scope: scopeOf(p),
+		return []model.Widening{{Tier: model.TierModule, Reason: model.ReasonTestConfig, Path: p, Scope: scopeOf(p), Eco: Name,
 			Detail: configKind(p) + " config changed"}}, true
 	}
 	return nil, false
+}
+
+// projectSeeds returns the Node files within dir to seed into the graph walk when a package.json changes,
+// so downstream workspace packages importing files from dir (e.g. via `@scope/lib` -> `packages/lib/src/index.ts`)
+// are selected even though they have no direct edge to `packages/lib/package.json`.
+func projectSeeds(dir string, base, head tree.Tree, a *eco.Analysis) []string {
+	seen := map[string]bool{}
+	if a != nil {
+		for f, r := range a.Roles {
+			if (r == model.RoleSource || r == model.RoleTest || r == model.RoleConfig || r == model.RoleData) && eco.Within(f, dir) && !inNodeModules(f) {
+				seen[f] = true
+			}
+		}
+		for _, ed := range a.Edges {
+			if ed.Kind != model.EdgePattern && !strings.HasPrefix(ed.To, "<") && eco.Within(ed.To, dir) && !inNodeModules(ed.To) {
+				seen[ed.To] = true
+			}
+		}
+	}
+	// Also seed JS/TS/SFC (and package-local JSON) files from base and head trees so deleting a workspace package.json
+	// or switching exports away from a removed entry point still seeds base-graph edges to downstream consumers.
+	for _, t := range []tree.Tree{base, head} {
+		if t == nil {
+			continue
+		}
+		for _, f := range t.Files() {
+			if !eco.Within(f, dir) || inNodeModules(f) {
+				continue
+			}
+			if isJS(f) || isSFC(f) || (dir != "." && strings.EqualFold(path.Ext(f), ".json") && path.Base(f) != "package.json") {
+				seen[f] = true
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for f := range seen {
+		out = append(out, f)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // changedTopKeys returns the top-level keys that differ between two JSON versions; ok=false if one side is unreadable
