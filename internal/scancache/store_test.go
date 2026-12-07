@@ -545,3 +545,88 @@ func TestLinkTargetsPersist(t *testing.T) {
 		t.Fatalf("store: %q %v", tg, ok)
 	}
 }
+
+// TestPruneIdleRows: rows not used for maxIdleDays are deleted on the first Flush of a day; rows read again are marked
+// used and survive, so a store persisted across CI runs stops growing with every blob ever scanned.
+func TestPruneIdleRows(t *testing.T) {
+	day := int64(20000)
+	old := today
+	today = func() int64 { return day }
+	t.Cleanup(func() { today = old })
+
+	dir := t.TempDir()
+	tr, paths := synthTree(6)
+	var src []string
+	for _, p := range paths {
+		if lang(p) != "" {
+			src = append(src, p)
+		}
+	}
+	keep, drop := src[:3], src[3:]
+
+	c, _ := Open(dir)
+	for _, p := range src {
+		if _, err := c.Scan(tr, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Close()
+
+	count := func() int {
+		db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dir, dbName)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var n int
+		if err := db.QueryRow(`SELECT count(*) FROM scan`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := count(); n != len(src) {
+		t.Fatalf("rows after first run: %d, want %d", n, len(src))
+	}
+
+	// Ten days later the kept files are read again (hits): they are marked used.
+	day += 10
+	c2, _ := Open(dir)
+	for _, p := range keep {
+		if _, err := c2.Scan(tr, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c2.Hits != len(keep) {
+		t.Fatalf("hits=%d, want %d", c2.Hits, len(keep))
+	}
+	c2.Close()
+	if n := count(); n != len(src) {
+		t.Fatalf("nothing is idle yet: rows=%d, want %d", n, len(src))
+	}
+
+	// maxIdleDays after the first run, the files not read since are pruned; the kept ones are not.
+	day += maxIdleDays - 10 + 1
+	c3, _ := Open(dir)
+	if _, err := c3.Scan(tr, keep[0]); err != nil {
+		t.Fatal(err)
+	}
+	c3.Close()
+	if n := count(); n != len(keep) {
+		t.Fatalf("rows after prune: %d, want %d", n, len(keep))
+	}
+
+	c4, _ := Open(dir)
+	defer c4.Close()
+	ct := &countTree{Tree: tr}
+	for _, p := range keep {
+		if _, err := c4.Scan(ct, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ct.reads.Load() != 0 {
+		t.Fatalf("kept rows must still hit: reads=%d", ct.reads.Load())
+	}
+	if _, err := c4.Scan(ct, drop[0]); err != nil || ct.reads.Load() != 1 {
+		t.Fatalf("a pruned row is a miss and is re-scanned: reads=%d err=%v", ct.reads.Load(), err)
+	}
+}

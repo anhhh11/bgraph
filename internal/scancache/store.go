@@ -16,7 +16,16 @@ import (
 )
 
 // schemaVersion: change when the table layout or blob encoding changes.
-const schemaVersion = "1"
+// 2: scan.used (the day a row was last written or read) for pruning.
+const schemaVersion = "2"
+
+// maxIdleDays: a scan row not used for this many days is deleted (at most one prune pass per day). Rows are keyed by file
+// content, so without pruning the store only grows: every blob ever scanned stays, and a cache persisted across CI runs
+// (the action's `cache: true`) is saved bigger each time. A pruned row that is needed again is simply re-scanned.
+const maxIdleDays = 30
+
+// today returns the current day number (days since the Unix epoch); a variable so tests can move the clock.
+var today = func() int64 { return time.Now().Unix() / 86400 }
 
 const dbName = "scan.sqlite"
 
@@ -100,7 +109,7 @@ func (c *Cache) attach(file string) error {
 		// Version mismatch (or new DB): drop the old table and rebuild.
 		for _, q := range []string{
 			`DROP TABLE IF EXISTS scan`,
-			`CREATE TABLE scan(key TEXT PRIMARY KEY, result BLOB) WITHOUT ROWID`,
+			`CREATE TABLE scan(key TEXT PRIMARY KEY, result BLOB, used INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`,
 			`DELETE FROM meta`,
 			`INSERT INTO meta(k,v) VALUES('schema_version','` + schemaVersion + `'),('scanner_version','` + ScannerVersion + `')`,
 		} {
@@ -117,7 +126,7 @@ func (c *Cache) attach(file string) error {
 	if err := db.QueryRow(`SELECT count(*) FROM (SELECT 1 FROM scan LIMIT 1)`).Scan(&n); err != nil {
 		return err
 	}
-	c.get, err = db.Prepare(`SELECT result FROM scan WHERE key=?`)
+	c.get, err = db.Prepare(`SELECT result, used FROM scan WHERE key=?`)
 	if err != nil {
 		return err
 	}
@@ -153,10 +162,12 @@ func (c *Cache) disableDB(err error) {
 	c.closeDB()
 }
 
-// Flush writes all new results to the store in ONE transaction. Does nothing without a store. Write errors become warnings only.
+// Flush writes all new results to the store in ONE transaction, marks the rows read from the store as used today, and,
+// at most once a day, deletes the rows not used for maxIdleDays. Does nothing without a store. Write errors become
+// warnings only.
 func (c *Cache) Flush() error {
 	c.mu.Lock()
-	if c.db == nil || len(c.dirty) == 0 && len(c.newLinks) == 0 {
+	if c.db == nil || len(c.dirty) == 0 && len(c.newLinks) == 0 && len(c.touched) == 0 {
 		c.mu.Unlock()
 		return nil
 	}
@@ -169,24 +180,44 @@ func (c *Cache) Flush() error {
 	for k := range c.newLinks {
 		links[k] = c.links[k]
 	}
+	touched := make([]string, 0, len(c.touched))
+	for k := range c.touched {
+		if _, ok := rows[k]; !ok {
+			touched = append(touched, k)
+		}
+	}
 	c.dirty = map[string]struct{}{}
 	c.newLinks = map[string]struct{}{}
+	c.touched = map[string]struct{}{}
 	c.mu.Unlock()
 
+	day := today()
 	err := func() error {
 		tx, err := db.Begin()
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		st, err := tx.Prepare(`INSERT OR REPLACE INTO scan(key,result) VALUES(?,?)`)
+		st, err := tx.Prepare(`INSERT OR REPLACE INTO scan(key,result,used) VALUES(?,?,?)`)
 		if err != nil {
 			return err
 		}
 		defer st.Close()
 		for k, r := range rows {
-			if _, err := st.Exec(k, encode(r)); err != nil {
+			if _, err := st.Exec(k, encode(r), day); err != nil {
 				return err
+			}
+		}
+		if len(touched) > 0 {
+			us, err := tx.Prepare(`UPDATE scan SET used=? WHERE key=?`)
+			if err != nil {
+				return err
+			}
+			defer us.Close()
+			for _, k := range touched {
+				if _, err := us.Exec(day, k); err != nil {
+					return err
+				}
 			}
 		}
 		if len(links) > 0 {
@@ -199,6 +230,16 @@ func (c *Cache) Flush() error {
 				if _, err := ls.Exec(k, t); err != nil {
 					return err
 				}
+			}
+		}
+		var last string
+		_ = tx.QueryRow(`SELECT v FROM meta WHERE k='last_prune'`).Scan(&last)
+		if last != strconv.FormatInt(day, 10) {
+			if _, err := tx.Exec(`DELETE FROM scan WHERE used < ?`, day-maxIdleDays); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(k,v) VALUES('last_prune',?)`, strconv.FormatInt(day, 10)); err != nil {
+				return err
 			}
 		}
 		return tx.Commit()

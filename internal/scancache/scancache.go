@@ -41,6 +41,7 @@ type Cache struct {
 	mu       sync.Mutex
 	m        map[string]model.ScanResult
 	dirty    map[string]struct{} // keys in m not yet written to the store
+	touched  map[string]struct{} // keys read from the store whose row was last used before today (Flush marks them used)
 	db       *sql.DB             // nil: memory-only
 	get      *sql.Stmt
 	getLink  *sql.Stmt
@@ -53,7 +54,7 @@ type Cache struct {
 
 // New creates an empty, memory-only cache.
 func New() *Cache {
-	return &Cache{m: map[string]model.ScanResult{}, dirty: map[string]struct{}{}, links: map[string]string{}, newLinks: map[string]struct{}{}}
+	return &Cache{m: map[string]model.ScanResult{}, dirty: map[string]struct{}{}, touched: map[string]struct{}{}, links: map[string]string{}, newLinks: map[string]struct{}{}}
 }
 
 // LinkTarget returns the target stored in the symbolic-link blob oid, if known (gitx.LinkCache). Blobs are content-addressed,
@@ -191,7 +192,8 @@ func (c *Cache) lookup(ck string) (model.ScanResult, bool) {
 		return model.ScanResult{}, false
 	}
 	var blob []byte
-	err := stmt.QueryRow(ck).Scan(&blob)
+	var used int64
+	err := stmt.QueryRow(ck).Scan(&blob, &used)
 	if err == nil {
 		r, derr := decode(blob)
 		c.mu.Lock()
@@ -201,6 +203,9 @@ func (c *Cache) lookup(ck string) (model.ScanResult, bool) {
 			return model.ScanResult{}, false
 		}
 		c.m[ck] = r
+		if used < today() {
+			c.touched[ck] = struct{}{}
+		}
 		return r, true
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
