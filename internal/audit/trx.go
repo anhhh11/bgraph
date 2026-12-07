@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 )
 
@@ -41,6 +42,7 @@ type trxUnitResult struct {
 	TestID   string          `xml:"testId,attr"`
 	TestName string          `xml:"testName,attr"`
 	Outcome  string          `xml:"outcome,attr"`
+	Duration string          `xml:"duration,attr"`
 	Output   trxOutput       `xml:"Output"`
 	Inner    []trxUnitResult `xml:"InnerResults>UnitTestResult"`
 }
@@ -104,9 +106,6 @@ func parseTRX(data []byte) (Result, error) {
 			}
 		}
 		r.Total++
-		if !trxFailedOutcome(ur.Outcome) {
-			return
-		}
 		def := defs[ur.TestID]
 		caseName := firstNonEmpty(ur.TestName, def.method)
 		full := caseName
@@ -115,18 +114,45 @@ func parseTRX(data []byte) (Result, error) {
 		} else if full == "" {
 			full = firstNonEmpty(def.className, "(unknown test)")
 		}
+		dur := parseTRXDuration(ur.Duration)
+		cands := nonEmpty(def.className, caseName)
+		if strings.EqualFold(strings.TrimSpace(ur.Outcome), "Passed") {
+			r.Cases = append(r.Cases, TestCase{
+				Test:        full,
+				Outcome:     OutcomePass,
+				DurationSec: dur,
+				Candidates:  cands,
+				Classname:   def.className,
+				Case:        caseName,
+				Storage:     def.storage,
+			})
+			return
+		}
+		if !trxFailedOutcome(ur.Outcome) {
+			return
+		}
+		r.Cases = append(r.Cases, TestCase{
+			Test:        full,
+			Outcome:     OutcomeFail,
+			DurationSec: dur,
+			Candidates:  cands,
+			Classname:   def.className,
+			Case:        caseName,
+			Storage:     def.storage,
+		})
 		key := [3]string{def.storage, def.className, full}
 		if seen[key] {
 			return
 		}
 		seen[key] = true
 		r.Failures = append(r.Failures, Failure{
-			Test:       full,
-			Message:    clip(ur.Output.ErrorInfo.Message),
-			Candidates: nonEmpty(def.className, caseName),
-			Classname:  def.className,
-			Case:       caseName,
-			Storage:    def.storage,
+			Test:        full,
+			Message:     clip(ur.Output.ErrorInfo.Message),
+			Candidates:  cands,
+			Classname:   def.className,
+			Case:        caseName,
+			Storage:     def.storage,
+			DurationSec: dur,
 		})
 	}
 	for _, ur := range run.Results {
@@ -193,4 +219,23 @@ func trxRunFailure(run *trxRun) string {
 		return "test run outcome: " + sumOutcome
 	}
 	return ""
+}
+
+// parseTRXDuration parses VSTest "HH:MM:SS.fffffff" timestamps into seconds.
+func parseTRXDuration(raw string) float64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	parts := strings.Split(s, ":")
+	if len(parts) != 3 {
+		return parseSeconds(s)
+	}
+	hh, err1 := strconv.ParseFloat(parts[0], 64)
+	mm, err2 := strconv.ParseFloat(parts[1], 64)
+	ss, err3 := strconv.ParseFloat(parts[2], 64)
+	if err1 != nil || err2 != nil || err3 != nil || hh < 0 || mm < 0 || ss < 0 {
+		return 0
+	}
+	return hh*3600 + mm*60 + ss
 }

@@ -17,8 +17,17 @@ type (
 	Command = runner.Command
 	// CommandOptions configures Commands: ListDir (where list files are written; "" passes arguments directly),
 	// MaxArgChars (default 8000), FullThreshold (0 = off; a selected/total unit ratio above it makes the plan full),
-	// NoRunnerArgs (true omits [runner_args] and [runner_env]), and the native runner options BuildDir and BuildConfig.
+	// NoRunnerArgs (true omits [runner_args] and [runner_env]), ShardIndex/ShardTotal, StripCoverage, and the native
+	// runner options BuildDir and BuildConfig.
 	CommandOptions = runner.Options
+	// ShardInfo describes a single CI shard in Plan.Shard.
+	ShardInfo = runner.ShardInfo
+	// MatrixPlan is the dynamic CI shard matrix produced by Matrix (bgraph command --matrix-json).
+	MatrixPlan = runner.MatrixPlan
+	// MatrixShard is one active shard entry in MatrixPlan.Include.
+	MatrixShard = runner.MatrixShard
+	// MatrixOptions configures Matrix.
+	MatrixOptions = runner.MatrixOptions
 )
 
 // Commands builds the run plan of sel. A plan whose Scope is TierFull has no commands: the caller runs its full suite.
@@ -31,6 +40,11 @@ func Commands(sel Selection, opt CommandOptions) (Plan, error) {
 		plan.Commands[i].Shell = ShellLine(plan.Commands[i])
 	}
 	return plan, nil
+}
+
+// Matrix builds a dynamic LPT shard matrix for sel, collapsing empty shards.
+func Matrix(sel Selection, opt MatrixOptions) (MatrixPlan, error) {
+	return runner.BuildMatrix(sel, opt)
 }
 
 // Explain explains target (a test unit or a file path) against sel, one line per element, as `bgraph explain` prints it.

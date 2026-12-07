@@ -46,7 +46,7 @@ func gradleCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Comman
 	prefix := []string{tool}
 	initFile := ""
 	if len(filters) > 0 {
-		file, err := gradleFilterScript(opt.ListDir, k.root, k.setup, filters)
+		file, err := gradleFilterScript(opt.ListDir, k.root, k.setup, shardSlug(opt), filters)
 		if err != nil {
 			return nil, []string{"gradle: cannot write the class filter init script: " + err.Error()}
 		}
@@ -66,7 +66,7 @@ func gradleCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Comman
 // gradleFilterScript writes an init script that restricts the Test tasks of each narrowed project to its kept classes and
 // their nested classes (docs/dynamic-layer.md §9.6), with failOnNoMatchingTests = false (a kept type of a changed test file may be
 // no test class).
-func gradleFilterScript(dir, root, setup string, filters map[string][]string) (string, error) {
+func gradleFilterScript(dir, root, setup, shardSuffix string, filters map[string][]string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -86,7 +86,7 @@ func gradleFilterScript(dir, root, setup string, filters map[string][]string) (s
 	}
 	b.WriteString("]\nallprojects { p ->\n  def f = bgraphFilters[p.path]\n  if (f != null) {\n    p.tasks.withType(Test).configureEach { t ->\n" +
 		"      t.filter.failOnNoMatchingTests = false\n      f.each { t.filter.includeTestsMatching(it) }\n    }\n  }\n}\n")
-	file := filepath.Join(dir, "gradle-classes-"+sanitize(root)+setupSlug(setup)+".gradle")
+	file := filepath.Join(dir, "gradle-classes-"+sanitize(root)+setupSlug(setup)+shardSuffix+".gradle")
 	return file, os.WriteFile(file, []byte(b.String()), 0o644)
 }
 

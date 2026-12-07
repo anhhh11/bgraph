@@ -277,6 +277,7 @@ See [Lockfiles](lockfiles.md) for what each level does and which formats support
 |---|---|---|
 | `max_changed` | `5000` | above this many changed files, run the full suite (`diff_too_large`); must be at least 1 |
 | `nested_global_inputs` | `"full"` | `"full"` or `"subtree"`: how far a file of the [global widening table](architecture.md#global-inputs-and-harmless-files) below the repository root widens (below) |
+| `strip_coverage` | `false` | `true` or `false`: when `true`, narrowed (non-`full`) `bgraph command` plans disable repo-wide coverage gates (`--no-cov` on `pytest`, `--coverage=false` on `vitest`/`jest`/`bun`, `-cover*` stripped on `go`) while `full` plans keep enforcing coverage |
 
 ### `nested_global_inputs`
 

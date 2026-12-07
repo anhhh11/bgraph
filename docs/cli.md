@@ -112,6 +112,7 @@ A selected test:
 | `dynamic` | why the dynamic layer kept the unit |
 | `class_filter`, `classes` | the JVM or .NET class layer narrowed the unit: only these test classes run (the module is still built); the PHP layer: only these test files (repo-relative) run, none when `classes` is empty |
 | `runner_args`, `runner_env` | `[runner_args]` and `[runner_env]` entries resolved for this unit (`<runner>@<project>` overriding `<runner>`) |
+| `flaky` | `true` when durable audit history recorded both pass and fail on an identical git tree (or a runner `<flakyFailure>`); never omitted from selection |
 
 A widening:
 
@@ -130,11 +131,12 @@ A widening:
 
 ```text
 bgraph command [--root DIR] [--base REF] [--head REF] [--failed ID,...] [--full-threshold RATIO]
-               [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--no-runner-args] [--json] [dynamic flags]
+               [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--no-runner-args] [--strip-coverage[=false]]
+               [--shard I/N | --matrix-json [--max-shards K] [--min-units-per-shard M]] [--json] [dynamic flags]
 ```
 
 Turns the selection into runner commands, applying any matching [`[runner_args]` and `[runner_env]`](configuration.md#runner_args-and-runner_env)
-entries from `bgraph.toml`. Text output starts with `# scope: <scope>` and `# <note>` lines, then one
+entries from `bgraph.toml`. Text output starts with `# scope: <scope>`, optional `# shard: I/N (U units)`, and `# <note>` lines, then one
 shell line per command. A command for a nested project runs in a subshell, so every line starts from the repository
 root. Any environment variables appear before the executable.
 
@@ -147,10 +149,16 @@ root. Any environment variables appear before the executable.
 | `--build-dir DIR` | configured CTest or Meson build directory, relative to each project or absolute |
 | `--build-config NAME` | configuration for CMake multi-config builds, such as `Debug` or `Release` |
 | `--no-runner-args` | omit `[runner_args]` and `[runner_env]` from the generated commands |
+| `--strip-coverage[=false]` | on narrowed (non-`full`) plans only, inject `--no-cov` (`pytest`) / `--coverage=false` (`vitest`, `jest`, `bun`) and strip coverage-threshold flags; `=false` overrides `bgraph.toml` `[options] strip_coverage` |
+| `--shard I/N` | partition selected units across `N` deterministic shards via Longest-Processing-Time (LPT) bin-packing (using recorded unit duration medians when available) and emit commands for 1-indexed shard `I` |
+| `--matrix-json` | output dynamic CI matrix JSON (`{scope, full, shard_count, total_units, include, widening, notes}`), collapsing empty shards (`shard_count: 0` on `none` and `full`) |
+| `--max-shards K` | upper bound on active shards emitted by `--matrix-json` (default `8`) |
+| `--min-units-per-shard M` | minimum selected units per shard before `--matrix-json` spawns another shard (default `1`) |
 | `--json` | print the plan as JSON |
 
 JSON plan: `scope`, `commands` (each with `runner`, `project` (working directory), `argv`, `shell` (POSIX shell line to
-run from the repository root), optional `env`, `list_file`, `batch` / `batches` when split, `note`) and `notes`.
+run from the repository root), optional `env`, `list_file`, `batch` / `batches` when split, `note`), optional `shard`,
+optional `widening`, and `notes`.
 
 Rules:
 
@@ -217,21 +225,24 @@ Analyzes the working tree (or commit `--rev REF`) and prints `files`, `edges`, `
 ```text
 bgraph audit --results FILE [--results FILE ...] [--format auto|junit|trx|jest-json|playwright-json|go-json]
              [--root DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--log FILE] [--strict] [dynamic flags]
-bgraph audit --summary --log FILE [--json]
+bgraph audit --summary --log FILE [--json | --markdown] [--gate SPEC]
 ```
 
 Shadow mode: CI runs the **full** suite as usual, then `audit` computes the selection for the same change and reports
-every failed test that lies outside it. Such a failure is an unsafe miss, a flaky test or a failure that already existed
-on the base; the audit cannot tell which, so it reports and a human judges.
+every failed test that lies outside it. Using JUnit `<flakyFailure>` / `<flakyError>` tags (keeping `<failure>` + `<rerunFailure>` fail-closed as deterministic regressions) and durable `(unit, GitTreeSHA)`
+pass/fail history in `<stateDir>/audit_history.sqlite`, `audit` distinguishes 3 states (`clean`, `missed_regression`,
+and `missed_flaky`) while recording per-unit durations for LPT sharding.
 
 | Flag | Meaning |
 |---|---|
 | `--results FILE` | test results (repeatable): JUnit XML, VSTest TRX (`dotnet test --logger trx`), Jest/Vitest JSON, Playwright JSON, `go test -json` output |
 | `--format` | `auto` (default) or a fixed format: `junit`, `trx`, `jest-json`, `playwright-json`, `go-json` |
-| `--json` | print the report as JSON: `scope`, `base`, `head`, `selected`, `total` (test units at head), `full` (the selection runs the whole suite), `failed`, `missed[]`, `unmapped[]`, `warnings[]` (optional), `clean` |
+| `--json` | print the report as JSON: `scope`, `base`, `head`, `tree`, `status`, `selected`, `total` (test units at head), `full`, `widening[]`, `narrowed`, `failed`, `missed[]`, `missed_regression`, `missed_flaky`, `unmapped[]`, `warnings[]`, `clean` |
 | `--log FILE` | append one JSON line per run (the report's fields and `time`) and print the number of clean runs in a row |
 | `--strict` | also exit `3` when a failure cannot be mapped to a test file or unit |
 | `--summary` | with `--log FILE` and no `--results`: aggregate the log instead of auditing (see below) |
+| `--markdown` | with `--summary`: render a GitHub-Flavored Markdown graduation dashboard (for `$GITHUB_STEP_SUMMARY`) |
+| `--gate SPEC` | with `--summary`: evaluate comma-separated graduation thresholds (`min_streak`, `min_deflaked_streak`, `min_runs`, `max_missed`, `max_regressions`, `max_share`, `max_full_share`, `max_unmapped`, `allow_flaky`), exiting `3` if unmet |
 
 A failed test in `missed[]` or `unmapped[]` has `file` (the test file it was mapped to, when known), `unit` (the test
 unit ID for package-, module-, target- or project-level ecosystems), `test`, `source` (the results file) and `reason`.
@@ -262,9 +273,13 @@ With `--json`: `runs`, `skipped_lines`, `clean_runs`, `clean_streak`, `missed_ru
 `tests[]`), `unmapped`, `unmapped_runs`, `full_runs`, `full_share`, `measured_runs`, `mean_selected`, `mean_total`,
 `mean_share`, `median_share`, `unmeasured_runs` (shares are fractions). Exit code `0`.
 
-Switch selection on after N clean shadow runs in a row. A ready-to-adapt GitHub Actions workflow is in
-[`ci/shadow-github-actions.yml`](ci/shadow-github-actions.yml); to audit the dynamic layer with records made on the
-default branch, see [`ci/record-github-actions.yml`](ci/record-github-actions.yml).
+Switch selection on after N clean shadow runs in a row (or enforce `--gate min_streak=50,max_missed=0,max_share=0.5`).
+Ready-to-adapt CI templates are in [`ci/select-github-actions.yml`](ci/select-github-actions.yml),
+[`ci/shadow-github-actions.yml`](ci/shadow-github-actions.yml),
+[`ci/record-github-actions.yml`](ci/record-github-actions.yml),
+[`ci/gitlab-ci.yml`](ci/gitlab-ci.yml),
+[`ci/buildkite.pipeline.yml`](ci/buildkite.pipeline.yml), and
+[`ci/circleci-config.yml`](ci/circleci-config.yml).
 
 ## `record`
 

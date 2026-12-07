@@ -76,6 +76,12 @@ outputs:
   records:
     description: 'Mode record: path to the records file written.'
     value: ${{ steps.run.outputs.records }}
+  matrix:
+    description: 'Mode command with --matrix-json: compact JSON shard matrix ({"scope":...,"full":...,"shard_count":...,"include":[...]}) for dynamic strategy.matrix.'
+    value: ${{ steps.run.outputs.matrix }}
+  shard_count:
+    description: 'Mode command with --matrix-json: number of non-empty test shards ("0" for scope none or full).'
+    value: ${{ steps.run.outputs.shard_count }}
   path:
     description: Path to the installed bgraph binary (its directory is also added to PATH).
     value: ${{ steps.install.outputs.path }}

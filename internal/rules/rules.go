@@ -101,6 +101,8 @@ type Options struct {
 	MaxChanged int
 	// NestedGlobalInputs: NestedGlobalFull (default) or NestedGlobalSubtree (docs/configuration.md, [options]).
 	NestedGlobalInputs string
+	// StripCoverage: strip repo-wide coverage gates (--no-cov, --coverage=false) on narrowed non-full plans.
+	StripCoverage bool
 }
 
 // Values of [options] nested_global_inputs.
@@ -118,6 +120,11 @@ func (f *File) NestedGlobal() string {
 		return NestedGlobalFull
 	}
 	return f.Options.NestedGlobalInputs
+}
+
+// StripCoverage returns the configured [options] strip_coverage setting (false when f is nil or unset).
+func (f *File) StripCoverage() bool {
+	return f != nil && f.Options.StripCoverage
 }
 
 // Index is the [index] table.
@@ -325,6 +332,7 @@ type rawFile struct {
 	Options struct {
 		MaxChanged         *int64 `toml:"max_changed"`
 		NestedGlobalInputs string `toml:"nested_global_inputs"`
+		StripCoverage      *bool  `toml:"strip_coverage"`
 	} `toml:"options"`
 	Index struct {
 		Exclude []string `toml:"exclude"`
@@ -584,6 +592,9 @@ func Parse(name string, data []byte) (*File, error) {
 		f.Options.NestedGlobalInputs = v
 	default:
 		return nil, fmt.Errorf("%s: options.nested_global_inputs: %q is not a mode (%q or %q)", name, v, NestedGlobalFull, NestedGlobalSubtree)
+	}
+	if sc := raw.Options.StripCoverage; sc != nil {
+		f.Options.StripCoverage = *sc
 	}
 	if ix := raw.Index; len(ix.Exclude) > 0 || ix.Reason != "" {
 		if len(ix.Exclude) == 0 {

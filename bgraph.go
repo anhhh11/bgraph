@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/qxbao/bgraph/internal/audit"
 	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
 	"github.com/qxbao/bgraph/internal/dynamic/nodedyn"
@@ -272,7 +273,37 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 	ix.cache.Flush()
 	sel := ix.applyDynamic(ctx, ch, in, res)
 	ix.attachRunnerSetup(rf, &sel)
+	sel.ConfigStripCoverage = rf.StripCoverage()
+	ix.annotateKnownFlaky(&sel)
 	return sel, nil
+}
+
+// UnitDurations returns recorded median execution durations (seconds) per test unit from durable audit history, or nil
+// when no history database exists yet.
+func (ix *Index) UnitDurations() map[string]float64 {
+	return audit.LoadUnitDurations(ix.stateDir)
+}
+
+func (ix *Index) annotateKnownFlaky(sel *Selection) {
+	if ix.stateDir == "" || len(sel.Tests) == 0 {
+		return
+	}
+	flaky := audit.LoadKnownFlakyUnits(ix.stateDir)
+	if len(flaky) == 0 {
+		return
+	}
+	for i := range sel.Tests {
+		if flaky[sel.Tests[i].Unit] {
+			sel.Tests[i].Flaky = true
+			continue
+		}
+		for _, f := range sel.Tests[i].Files {
+			if flaky[f] {
+				sel.Tests[i].Flaky = true
+				break
+			}
+		}
+	}
 }
 
 // prefetchTree prefetches cache-missing files of t, skipping commit-tree files whose ecosystem analyses are already cached in memo/disk.
