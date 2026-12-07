@@ -60,19 +60,21 @@ func pythonCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 		}
 		groups[k] = append(groups[k], t)
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		a, b := keys[i], keys[j]
-		if a.project != b.project {
-			return a.project < b.project
-		}
-		if a.runner != b.runner {
-			return a.runner < b.runner
-		}
-		if a.config != b.config {
-			return a.config < b.config
-		}
-		return a.setup < b.setup
-	})
+	if !opt.failFast() {
+		sort.Slice(keys, func(i, j int) bool {
+			a, b := keys[i], keys[j]
+			if a.project != b.project {
+				return a.project < b.project
+			}
+			if a.runner != b.runner {
+				return a.runner < b.runner
+			}
+			if a.config != b.config {
+				return a.config < b.config
+			}
+			return a.setup < b.setup
+		})
+	}
 	var cmds []Command
 	var notes []string
 	for _, k := range keys {
@@ -120,7 +122,7 @@ func pytestCommands(project, config, setup string, tests []model.SelectedTest, o
 		return []Command{{Runner: "pytest", Project: project, Argv: append(slices.Clone(prefix), rArgs...), Env: mergeEnv(rEnv),
 			Note: "test file set of the project is computed: running the whole project"}}, []string{project + "/pytest: running the whole project suite"}, nil
 	}
-	args = dedupe(args)
+	args = dedupeOrder(args, opt.failFast())
 	max := maxArgs(opt)
 	size := argLen(prefix) + argLen(args) + argLen(rArgs)
 	if size > max && opt.ListDir != "" {
@@ -168,6 +170,6 @@ func djangoCommands(project, driver string, tests []model.SelectedTest, opt Opti
 			labels = append(labels, strings.ReplaceAll(strings.TrimSuffix(rel, ".py"), "/", "."))
 		}
 	}
-	cmds, notes := batchWith("django", project, prefix, dedupe(labels), rArgs, rEnv, maxArgs(opt))
+	cmds, notes := batchWith("django", project, prefix, dedupeOrder(labels, opt.failFast()), rArgs, rEnv, maxArgs(opt))
 	return cmds, notes
 }

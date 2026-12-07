@@ -461,6 +461,7 @@ type NarrowedTest struct {
 // Selection is the selection result (its JSON form is documented in docs/cli.md).
 type Selection struct {
 	Scope     Tier           `json:"scope"`
+	Order     string         `json:"order,omitempty"`
 	Base      string         `json:"base,omitempty"`
 	Head      string         `json:"head,omitempty"`
 	Changed   []string       `json:"changed"`

@@ -54,7 +54,7 @@ func gradleCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Comman
 		prefix = append(prefix, "-I", file)
 	}
 	prefix = append(prefix, rArgs...)
-	cmds, bn := batchWith(jvm.RunnerGradle, k.root, prefix, dedupe(tasks), nil, rEnv, maxArgs(opt))
+	cmds, bn := batchWith(jvm.RunnerGradle, k.root, prefix, dedupeOrder(tasks, opt.failFast()), nil, rEnv, maxArgs(opt))
 	for i := range cmds {
 		if initFile != "" {
 			cmds[i].ListFile = initFile

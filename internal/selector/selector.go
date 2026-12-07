@@ -101,6 +101,9 @@ type Result struct {
 	// Graph: the union graph the selection walked (nil when the selection ended before it was built). Dynamic layers that narrow
 	// inside precise units read the edge kinds on the paths from the changed files.
 	Graph *graph.Graph
+	// Reach and PreciseReach are the full and changed-seed-only reverse reachability maps from Run.
+	Reach        graph.Reach
+	PreciseReach graph.Reach
 	// ChangedSeeds: the paths the precise walk starts from (the changed files that are graph nodes, the paths that read them
 	// through a symbolic link, the targets of changed links), in seed order.
 	ChangedSeeds []string
@@ -552,7 +555,9 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		walkChangedSeeds = append(slices.Clone(changedSeeds), narrowedSeeds...)
 	}
 	reach := g.WalkSkipping(walkSeeds, skipEdges)
+	res.Reach = reach
 	reachP := g.WalkSkipping(walkChangedSeeds, skipEdges)
+	res.PreciseReach = reachP
 	// Warnings of the current tree relevant to the selection (the file with the problem is on the backward path).
 	for _, e := range in.Ecos {
 		if ha := headA[e.Name()]; ha != nil {

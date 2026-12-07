@@ -44,13 +44,14 @@ func main() {
 const usage = `bgraph - select affected tests from the file-level import graph (fail-closed)
 
 Usage:
-  bgraph affected   [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--json] [--failed ID,...] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
+  bgraph affected   [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--order alpha|fail-fast] [--json] [--failed ID,...] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
   bgraph explain    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] <test|file>
   bgraph unresolved [--root DIR] [--state-dir DIR] [--rev REF] [--class unknown|dynamic|ambiguous|uncertain_scan] [--json]
-  bgraph command    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--full-threshold RATIO] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--no-runner-args] [--json] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
+  bgraph command    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--order alpha|fail-fast] [--failed ID,...] [--full-threshold RATIO] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--no-runner-args] [--json] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
+  bgraph impact     [--root DIR] [--state-dir DIR] [--rev REF] [--status M|A|D] [--order alpha|fail-fast] [--json] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] <file> [<file> ...]
   bgraph dependents [--root DIR] [--state-dir DIR] [--rev REF] [--json] <file> [<file> ...]
   bgraph index      [--root DIR] [--state-dir DIR] [--rev REF] [--json]
-  bgraph mcp        [--root DIR] [--state-dir DIR] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] (MCP server on stdio)
+  bgraph mcp        [--root DIR] [--state-dir DIR] [--text-only] [--ops-log FILE] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] (MCP server on stdio)
   bgraph agent install   [--root DIR] [--target auto|claude|agents|claude,agents] [--skill] [--hook] [--mcp[=auto|all|claude,cursor,vscode,codex]] [--mcp-target auto|all|claude,cursor,vscode,codex] [--json]
   bgraph agent uninstall [--root DIR] [--json]
   bgraph agent hook      (PostToolUse hook of Claude Code and Codex, reads stdin)
@@ -92,6 +93,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runUpdate(rest, stdout, stderr)
 	case "doctor":
 		return runDoctor(rest, stdout, stderr)
+	case "impact":
+		return runImpact(rest, stdout, stderr)
 	case "affected", "explain", "unresolved", "command", "dependents", "index":
 	default:
 		fmt.Fprintf(stderr, "invalid command: %q\n\n%s", cmd, usage)
@@ -102,7 +105,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
 	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
-	var base, head, rev, failed, class, listDir, buildDir, buildConfig, python, nodeExe, rubyExe, phpExe, goExe, cargoExe, dartExe, flutterExe string
+	var base, head, rev, failed, class, order, listDir, buildDir, buildConfig, python, nodeExe, rubyExe, phpExe, goExe, cargoExe, dartExe, flutterExe string
 	var fullThreshold float64
 	var asJSON, noRunnerArgs bool
 	var dyn dynamicFlag
@@ -126,6 +129,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fs.StringVar(&base, "base", "", "base ref (default: merge-base with origin/HEAD, origin/main, main, master)")
 		fs.StringVar(&head, "head", "", "target commit (default: working tree)")
 		fs.StringVar(&failed, "failed", "", "ids of test units that failed in the previous run, comma-separated")
+		fs.StringVar(&order, "order", "", "test ordering mode: alpha or fail-fast (default: bgraph.toml [options] order or alpha)")
 		fs.BoolVar(&asJSON, "json", false, "in JSON")
 	case "explain":
 		fs.StringVar(&base, "base", "", "base ref (default: merge-base with origin/HEAD, origin/main, main, master)")
@@ -146,6 +150,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fs.StringVar(&base, "base", "", "base ref (default: merge-base with origin/HEAD, origin/main, main, master)")
 		fs.StringVar(&head, "head", "", "target commit (default: working tree)")
 		fs.StringVar(&failed, "failed", "", "ids of test units that failed in the previous run, comma-separated")
+		fs.StringVar(&order, "order", "", "test ordering mode: alpha or fail-fast (default: bgraph.toml [options] order or alpha)")
 		fs.Float64Var(&fullThreshold, "full-threshold", 0, "selected/total unit ratio (0..1) above which the plan falls back to the full suite (0 = off)")
 		fs.StringVar(&listDir, "list-dir", "", "directory to write the list file to")
 		fs.StringVar(&buildDir, "build-dir", "", "configured CTest or Meson build directory (default: build relative to each project)")
@@ -179,6 +184,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if cmd == "unresolved" && class != "" && !slices.Contains([]string{"unknown", "dynamic", "ambiguous", "uncertain_scan"}, class) {
 		fmt.Fprintf(stderr, "invalid --class: %q\n", class)
 		return 2
+	}
+	if (cmd == "affected" || cmd == "command") && order != "" {
+		if _, ok := rules.NormalizeOrder(order); !ok {
+			fmt.Fprintf(stderr, "invalid --order: %q (want alpha or fail-fast)\n", order)
+			return 2
+		}
 	}
 	if cmd == "command" && (math.IsNaN(fullThreshold) || fullThreshold < 0 || fullThreshold > 1) {
 		fmt.Fprintf(stderr, "invalid --full-threshold: %v (want 0..1)\n", fullThreshold)
@@ -269,7 +280,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		base = b // empty → Select returns full (no_base)
 	}
-	ch := bgraph.Change{Base: base, Head: head, Worktree: head == "", Dynamic: dyn.mode, SkipNoop: skipNoop}
+	ch := bgraph.Change{Base: base, Head: head, Worktree: head == "", Dynamic: dyn.mode, SkipNoop: skipNoop, Order: order}
 	if failed != "" {
 		ch.PreviouslyFailed = strings.Split(failed, ",")
 	}
@@ -306,7 +317,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, l)
 		}
 	case "command":
-		plan, err := bgraph.Commands(sel, bgraph.CommandOptions{ListDir: listDir, BuildDir: buildDir, BuildConfig: buildConfig, FullThreshold: fullThreshold, NoRunnerArgs: noRunnerArgs})
+		plan, err := bgraph.Commands(sel, bgraph.CommandOptions{ListDir: listDir, BuildDir: buildDir, BuildConfig: buildConfig, FullThreshold: fullThreshold, NoRunnerArgs: noRunnerArgs, Order: order})
 		if err != nil {
 			return fail(err)
 		}

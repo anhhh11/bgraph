@@ -101,6 +101,35 @@ type Options struct {
 	MaxChanged int
 	// NestedGlobalInputs: NestedGlobalFull (default) or NestedGlobalSubtree (docs/configuration.md, [options]).
 	NestedGlobalInputs string
+	// Order: OrderAlpha (default) or OrderFailFast ([options] order).
+	Order string
+}
+
+// Values of [options] order and --order.
+const (
+	OrderAlpha    = "alpha"
+	OrderFailFast = "fail-fast"
+)
+
+// NormalizeOrder validates and canonicalizes a test ordering mode ("", "alpha", "fail-fast", or "fail_fast").
+func NormalizeOrder(s string) (string, bool) {
+	switch strings.TrimSpace(s) {
+	case "":
+		return "", true
+	case OrderAlpha:
+		return OrderAlpha, true
+	case OrderFailFast, "fail_fast":
+		return OrderFailFast, true
+	}
+	return "", false
+}
+
+// TestOrder returns the configured test ordering mode (OrderAlpha when f is nil or unset).
+func (f *File) TestOrder() string {
+	if f == nil || f.Options.Order == "" {
+		return OrderAlpha
+	}
+	return f.Options.Order
 }
 
 // Values of [options] nested_global_inputs.
@@ -351,6 +380,7 @@ type rawFile struct {
 	Options struct {
 		MaxChanged         *int64 `toml:"max_changed"`
 		NestedGlobalInputs string `toml:"nested_global_inputs"`
+		Order              string `toml:"order"`
 	} `toml:"options"`
 	Index struct {
 		Exclude []string `toml:"exclude"`
@@ -615,6 +645,11 @@ func Parse(name string, data []byte) (*File, error) {
 		f.Options.NestedGlobalInputs = v
 	default:
 		return nil, fmt.Errorf("%s: options.nested_global_inputs: %q is not a mode (%q or %q)", name, v, NestedGlobalFull, NestedGlobalSubtree)
+	}
+	if ord, ok := NormalizeOrder(raw.Options.Order); ok {
+		f.Options.Order = ord
+	} else {
+		return nil, fmt.Errorf("%s: options.order: %q is not an order (%q or %q)", name, raw.Options.Order, OrderAlpha, OrderFailFast)
 	}
 	if ix := raw.Index; len(ix.Exclude) > 0 || ix.Reason != "" {
 		if len(ix.Exclude) == 0 {

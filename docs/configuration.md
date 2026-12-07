@@ -277,6 +277,7 @@ See [Lockfiles](lockfiles.md) for what each level does and which formats support
 |---|---|---|
 | `max_changed` | `5000` | above this many changed files, run the full suite (`diff_too_large`); must be at least 1 |
 | `nested_global_inputs` | `"full"` | `"full"` or `"subtree"`: how far a file of the [global widening table](architecture.md#global-inputs-and-harmless-files) below the repository root widens (below) |
+| `order` | `"alpha"` | `"alpha"` (alphabetical) or `"fail-fast"` (`previously_failed` + edited tests → 1-hop `RTP_add` diversity → transitive `MinDist <= 10` → widened, dropping zero tests); overridden by `--order` / `order` |
 
 ### `nested_global_inputs`
 

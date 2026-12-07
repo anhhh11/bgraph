@@ -264,6 +264,7 @@ type Step struct {
 	Edge   model.Edge
 	Seed   bool
 	Reason string // the seed's reason (changed, unresolved...)
+	Dist   int    // shortest BFS edge distance from a seed (0 for seeds)
 }
 
 // Reach is the set of files reached when walking backwards.
@@ -306,6 +307,7 @@ func (g *Graph) WalkSkipping(seeds []Seed, skip map[EdgeKey]bool) Reach {
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
+		curStep := r[cur]
 		for _, e := range g.rev[cur] {
 			if len(skip) > 0 && skip[EdgeKey{From: e.From, To: e.To, Kind: e.Kind}] {
 				continue
@@ -313,7 +315,7 @@ func (g *Graph) WalkSkipping(seeds []Seed, skip map[EdgeKey]bool) Reach {
 			if _, ok := r[e.From]; ok {
 				continue
 			}
-			r[e.From] = Step{Via: cur, Edge: e}
+			r[e.From] = Step{Via: cur, Edge: e, Dist: curStep.Dist + 1}
 			queue = append(queue, e.From)
 		}
 		g.candidates(cur, func(pe patternEdge) bool {
@@ -326,7 +328,7 @@ func (g *Graph) WalkSkipping(seeds []Seed, skip map[EdgeKey]bool) Reach {
 			if !pe.pat.Match(cur) {
 				return true
 			}
-			r[pe.edge.From] = Step{Via: cur, Edge: pe.edge}
+			r[pe.edge.From] = Step{Via: cur, Edge: pe.edge, Dist: curStep.Dist + 1}
 			queue = append(queue, pe.edge.From)
 			return true
 		})
@@ -389,4 +391,89 @@ func (r Reach) Chain(p string) []string {
 		p = s.Via
 	}
 	return out
+}
+
+// DirectDependents returns the distinct nodes that have a direct or pattern reverse edge to p (excluding p itself), sorted.
+func (g *Graph) DirectDependents(p string) []string {
+	var out []string
+	seen := map[string]bool{p: true}
+	for _, e := range g.rev[p] {
+		if !seen[e.From] {
+			seen[e.From] = true
+			out = append(out, e.From)
+		}
+	}
+	g.candidates(p, func(pe patternEdge) bool {
+		if !seen[pe.edge.From] && pe.pat.Match(p) {
+			seen[pe.edge.From] = true
+			out = append(out, pe.edge.From)
+		}
+		return true
+	})
+	slices.Sort(out)
+	return out
+}
+
+// SemanticDists computes the shortest semantic hop distance backwards from seeds via 0-1 BFS:
+// ownership/alias glue edges (EdgeImplicit, EdgeSymlink) cost 0 hops and real dependency edges cost 1 hop.
+func (g *Graph) SemanticDists(seeds []string) map[string]int {
+	dist := make(map[string]int, len(seeds)*4)
+	if len(seeds) == 0 {
+		return dist
+	}
+	// Two-slice deque: front grows backwards (pushed at end of head, popped from end of head), back is tail.
+	var head, tail []string
+	for _, s := range seeds {
+		if _, ok := dist[s]; ok {
+			continue
+		}
+		dist[s] = 0
+		tail = append(tail, s)
+	}
+	popFront := func() (string, bool) {
+		if len(head) > 0 {
+			v := head[len(head)-1]
+			head = head[:len(head)-1]
+			return v, true
+		}
+		if len(tail) > 0 {
+			v := tail[0]
+			tail = tail[1:]
+			return v, true
+		}
+		return "", false
+	}
+	relax := func(from string, baseDist, cost int) {
+		nd := baseDist + cost
+		if old, ok := dist[from]; ok && old <= nd {
+			return
+		}
+		dist[from] = nd
+		if cost == 0 {
+			head = append(head, from)
+		} else {
+			tail = append(tail, from)
+		}
+	}
+	for {
+		cur, ok := popFront()
+		if !ok {
+			break
+		}
+		d := dist[cur]
+		for _, e := range g.rev[cur] {
+			cost := 1
+			if e.Kind == model.EdgeImplicit || e.Kind == model.EdgeSymlink {
+				cost = 0
+			}
+			relax(e.From, d, cost)
+		}
+		g.candidates(cur, func(pe patternEdge) bool {
+			if pe.edge.From != cur && pe.pat.Match(cur) {
+				relax(pe.edge.From, d, 1)
+			}
+			return true
+		})
+	}
+	return dist
 }
