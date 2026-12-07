@@ -428,9 +428,9 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		if g.IsNode(p) {
 			seeds = append(seeds, graph.Seed{Path: p, Reason: seedReason})
 			// Code/data file that nothing depends on: walking backwards reaches no test, but a test may still use it outside the graph
-			// (read via fs, run via child_process). Nobody known → widen to the project (unreferenced_file, docs/architecture.md).
-			if r := g.Role(p); !claimed && r != model.RoleTest && r != model.RoleConfig && r != model.RoleManifest && r != model.RoleLock &&
-				!g.HasDependents(p) {
+			// (read via fs, run via child_process). An unclaimed manifest/config/lock node with no dependents (e.g. a deleted project
+			// marker no ecosystem's head analysis claimed) must also widen fail-closed instead of silently selecting 0 tests.
+			if r := g.Role(p); !claimed && r != model.RoleTest && !g.HasDependents(p) {
 				if pr, ok := eco.NearestProject(projects, p); ok {
 					s.widen(model.Widening{Tier: model.TierModule, Reason: model.ReasonUnreferenced, Path: p, Scope: pr.Dir,
 						Detail:  "no file in the graph depends on this file; a test may read/run it outside the graph",
