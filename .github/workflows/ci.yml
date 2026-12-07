@@ -142,6 +142,8 @@ jobs:
           binary: ${{ steps.build.outputs.binary }}
           root: ${{ steps.fixture.outputs.dir }}
           base: HEAD~1
+          args: |
+            --list-dir "${{ runner.temp }}/bgraph lists"
 
       - name: Check mode command
         env:
@@ -158,6 +160,7 @@ jobs:
           [ "$COMMANDS" = "go test ./a" ]
           [ -s "$JSON" ]
           grep -q '"scope": "graph"' "$JSON"
+          grep -q '"shell": "go test ./a"' "$JSON"
           (cd "$FIXTURE" && bash "$SCRIPT")
 
       - name: Action, mode affected (fixture)
@@ -310,13 +313,43 @@ jobs:
           if-no-files-found: ignore
 
       # The real install path: the latest release from GitHub, checksum-verified (no `binary`).
+      # On qxbao/bgraph a release must always exist; on contributor forks with no releases yet, prefer the fork's own
+      # release when present, else fall back to qxbao/bgraph (and skip gracefully if GitHub Releases cannot be reached).
+      - name: Check release availability
+        id: release_check
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          target="qxbao/bgraph"
+          if [ "$REPO" != "qxbao/bgraph" ]; then
+            fork_url=$(curl -fsSL --retry 3 -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null || true)
+            fork_tag=${fork_url##*/tag/}
+            if [ "$fork_tag" != "$fork_url" ] && [ -n "$fork_tag" ]; then
+              target="$REPO"
+            else
+              echo "::notice title=dogfood::fork $REPO has no GitHub releases yet; verifying action install against qxbao/bgraph"
+              up_url=$(curl -fsSL --retry 3 -o /dev/null -w '%{url_effective}' "https://github.com/qxbao/bgraph/releases/latest" 2>/dev/null || true)
+              up_tag=${up_url##*/tag/}
+              if [ "$up_tag" = "$up_url" ] || [ -z "$up_tag" ]; then
+                echo "::notice title=dogfood::cannot reach GitHub Releases from fork runner; skipping release download check"
+                echo "available=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+          echo "available=true" >> "$GITHUB_OUTPUT"
+          echo "repo=$target" >> "$GITHUB_OUTPUT"
+
       - name: Action with the latest release
         id: release
+        if: steps.release_check.outputs.available == 'true'
         uses: ./
         with:
           version: latest
+          repository: ${{ steps.release_check.outputs.repo }}
 
       - name: Check the release install
+        if: steps.release_check.outputs.available == 'true'
         env:
           RELEASE_PATH: ${{ steps.release.outputs.path }}
           SCOPE: ${{ steps.release.outputs.scope }}

@@ -1,6 +1,7 @@
-// Package mcpserver serves bgraph's agent tools (package agent: affected_tests, test_commands, dependents_of and
-// explain_selection) over the Model Context Protocol with the official Go SDK (docs/cli.md, mcp). The server keeps one
-// *bgraph.Index open for the whole session, so the scan cache and the analysis memo stay warm.
+// Package mcpserver serves bgraph's agent tools (package agent: affected_tests, test_commands, dependents_of,
+// explain_selection, unresolved_imports and repo_status) over the Model Context Protocol with the official Go SDK
+// (docs/agents.md). The server keeps one *bgraph.Index open for the whole session, so the scan cache and the analysis memo
+// stay warm.
 //
 // A host that already runs its own MCP server can register the same tools with AddTools, or serve agent.Specs and
 // agent.Tools.Call with any other implementation.
@@ -35,9 +36,12 @@ func AddTools(srv *mcp.Server, t *agent.Tools) error {
 	}
 	for _, s := range specs {
 		tool := &mcp.Tool{Name: s.Name, Description: s.Description, InputSchema: s.InputSchema, OutputSchema: s.OutputSchema}
+		f := false
 		if s.ReadOnly {
-			f := false
 			tool.Annotations = &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &f}
+		} else {
+			// Writes files (test_commands: runner list files into list_dir) but deletes nothing (agent.ToolSpec.ReadOnly).
+			tool.Annotations = &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}
 		}
 		name := s.Name
 		srv.AddTool(tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

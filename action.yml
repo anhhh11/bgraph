@@ -10,6 +10,12 @@ inputs:
     description: bgraph release to install, "latest" or a tag such as "v0.1.0".
     required: false
     default: latest
+  repository:
+    description: >-
+      GitHub repository (owner/name) whose release is installed, checked against that release's checksums.txt. Change
+      it only to install a fork's build: the checksum proves the download matches the release, not who published it.
+    required: false
+    default: qxbao/bgraph
   base:
     description: >-
       Base ref or commit to compare with. Default: origin/<PR base branch> on pull_request and pull_request_target, the
@@ -30,9 +36,19 @@ inputs:
     required: false
     default: .
   args:
-    description: Extra flags for the bgraph command, split on whitespace (e.g. "--list-dir .bgraph-lists" or "--dynamic=false").
+    description: >-
+      Extra flags for the bgraph command. Spaces, tabs and newlines separate them; '...' or "..." groups text with
+      spaces (no escapes inside: put ' within "..." and " within '...'). Backslashes are literal, so Windows paths such
+      as D:\a\_temp\ pass unchanged; a lone \ ending a line continues it. A line starting with # is a comment.
+      E.g. '--list-dir .bgraph-lists' or '--build-args "-c Release -p:Foo=Bar"'.
     required: false
     default: ""
+  cache:
+    description: >-
+      Persist bgraph's scan cache and commit-analysis snapshots across workflow runs with actions/cache
+      ("true" or "false"). Needs a bgraph release with --state-dir; with an older one the action warns and caches nothing.
+    required: false
+    default: "false"
   records:
     description: >-
       Path of a dynamic-layer records file. Mode record writes it (default: a file in the runner's temporary
@@ -81,8 +97,17 @@ runs:
       env:
         BGRAPH_VERSION: ${{ inputs.version }}
         BGRAPH_BINARY: ${{ inputs.binary }}
-        BGRAPH_REPO: qxbao/bgraph
+        BGRAPH_REPO: ${{ inputs.repository }}
       run: bash "$GITHUB_ACTION_PATH/action/install.sh"
+
+    - name: Cache bgraph state
+      if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/bgraph-cache
+        key: bgraph-state-${{ runner.os }}-${{ github.sha }}
+        restore-keys: |
+          bgraph-state-${{ runner.os }}-
 
     - name: Run bgraph
       id: run
@@ -94,6 +119,7 @@ runs:
         ROOT: ${{ inputs.root }}
         ARGS: ${{ inputs.args }}
         RECORDS: ${{ inputs.records }}
+        CACHE: ${{ inputs.cache }}
         EVENT_NAME: ${{ github.event_name }}
         BASE_REF: ${{ github.base_ref }}
         BEFORE: ${{ github.event.before }}

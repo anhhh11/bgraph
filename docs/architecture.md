@@ -282,17 +282,18 @@ graph nodes: a Markdown file that is embedded, imported or collected as a test s
 ## Index and caches
 
 bgraph keeps three kinds of state, all outside the repository, in the user cache directory
-(`<user cache dir>/bgraph/<hash of the repository path>/`):
+(`<user cache dir>/bgraph/<hash of the repository path>/`, overridden by `$BGRAPH_CACHE_DIR/<hash of the repository path>/`
+or `--state-dir DIR`; a state directory inside the repository is an error, since its files would show up as changes):
 
 | Store | Content | Keyed by |
 |---|---|---|
-| `scan.sqlite` | per-file import scan results | file content (blob OID) and the scanner version |
-| `analysis/` | per-ecosystem analysis of commit trees (newest 32 kept) | ecosystem and its version, scanner version, commit, `bgraph.toml` content |
+| `scan.sqlite` | per-file import scan results (a row not used for 30 days is deleted) | file content (blob OID) and the scanner version |
+| `analysis/` | per-ecosystem analysis of commit trees (least recently used evicted beyond 220 files or 512 MiB; an empty analysis is a zero-byte `.empty` marker) | ecosystem and its version, scanner version, commit, `bgraph.toml` content |
 | `dynamic/<eco>.jsonl` | records of the [dynamic layer](dynamic-layer.md) | unit and environment |
 
 The caches are accelerators only: a locked, corrupt or unwritable store degrades to memory with a warning and never
-changes a selection. Unchanged files are not read again; the working tree is re-analyzed on each query (the scan cache
-makes that cheap). A long-lived process (`bgraph mcp`, a library `Index`) also keeps trees and analyses in memory.
+changes a selection; the CLI prints these warnings on stderr. Unchanged files are not read again; the working tree is
+re-analyzed on each query (the scan cache makes that cheap). A long-lived process (`bgraph mcp`, a library `Index`) also keeps trees and analyses in memory.
 
 `bgraph index` analyzes the working tree and prints counts (files, edges, units, unresolved imports, elapsed time).
 

@@ -74,6 +74,40 @@ func Triggers(u model.Unresolved, p string) bool {
 	return false
 }
 
+// TriggerMatcher evaluates Unresolved.TriggerGlobs while compiling each unique glob pattern once.
+// Not safe for concurrent use; create one per selection.
+type TriggerMatcher struct {
+	pats map[string]*glob.Pattern // nil entry caches an invalid glob (never matches, matching glob.Match)
+}
+
+func (m *TriggerMatcher) match(pattern, p string) bool {
+	if m.pats == nil {
+		m.pats = map[string]*glob.Pattern{}
+	}
+	pat, ok := m.pats[pattern]
+	if !ok {
+		pat, _ = glob.Compile(pattern)
+		m.pats[pattern] = pat
+	}
+	return pat != nil && pat.Match(p)
+}
+
+// Triggers reports whether the changed path p makes u fire (identical to Triggers(u, p), with compiled glob memoization).
+func (m *TriggerMatcher) Triggers(u model.Unresolved, p string) bool {
+	if !Within(p, u.ScopeDir) {
+		return false
+	}
+	if len(u.TriggerGlobs) == 0 {
+		return true
+	}
+	for _, g := range u.TriggerGlobs {
+		if m.match(g, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // NearestProject returns the deepest project containing p.
 func NearestProject(projects []Project, p string) (Project, bool) {
 	best, ok := Project{}, false

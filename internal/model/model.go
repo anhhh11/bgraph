@@ -86,6 +86,9 @@ type Widening struct {
 	// Seeds are graph nodes the selector walks backwards from, besides the changed files (lockfile levels L1/L2: the files of
 	// a project whose dependency closure changed, or the virtual node of a changed package).
 	Seeds []string `json:"-"`
+	// OrphanFallback marks the widening of an Unresolved with WidenOrphan: the selector widens its scope (to Eco's units) only
+	// when the Unresolved's file has no dependents in the graph; otherwise it is handled through the seed like any Unresolved.
+	OrphanFallback bool `json:"-"`
 }
 
 // Role is the role of a file.
@@ -323,6 +326,12 @@ type Unresolved struct {
 	// trigger. For computed loads in ecosystems whose test files are only loaded by the runner (a Ruby `require name`): such a
 	// file is run on its own when it changes, and a computed load is assumed not to load it.
 	SkipTests bool `json:"skip_tests,omitempty"`
+	// WidenOrphan: when File is a config/manifest that nothing in the graph depends on (and no test unit holds), a trigger widens
+	// to Eco's test units within ScopeDir instead of only seeding File, whose walk would reach no test. For a broken config whose
+	// dependents the ecosystem cannot know (a Whole unit's computed test set). Other Unresolveds never widen this way.
+	WidenOrphan bool `json:"widen_orphan,omitempty"`
+	// Eco is the ecosystem that reported the Unresolved; set with WidenOrphan to restrict that widening to its test units.
+	Eco string `json:"eco,omitempty"`
 }
 
 // TestUnit is a unit a test runner can run on its own (docs/architecture.md).
@@ -376,7 +385,9 @@ type SelectedTest struct {
 	// ClassFilter: the JVM class layer narrowed the unit (docs/dynamic-layer.md §9): the unit is still built, but only the test classes
 	// in Classes run (none when Classes is empty).
 	ClassFilter bool     `json:"class_filter,omitempty"`
-	Classes     []string `json:"classes,omitempty"` // binary names of the top-level test classes to run (with ClassFilter)
+	Classes     []string `json:"classes,omitempty"`     // binary names of the top-level test classes to run (with ClassFilter)
+	RunnerArgs  []string `json:"runner_args,omitempty"` // resolved [runner_args] / Options.RunnerArgs for this unit
+	RunnerEnv   []string `json:"runner_env,omitempty"`  // resolved [runner_env] / Options.RunnerEnv (KEY=VALUE) for this unit
 }
 
 // NarrowedTest is a widened unit the dynamic layer removed from the selection (docs/dynamic-layer.md §6).
