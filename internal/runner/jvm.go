@@ -95,6 +95,24 @@ func millCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Command,
 			Note:    "the module set of this Mill build is computed or root-scoped: running every test module",
 		}}, []string{millNote}
 	}
-	cmds, bn := batchWith(jvm.RunnerMill, k.root, prefix, dedupe(tasks), nil, rEnv, maxArgs(opt))
+	// Mill reads every argument after the first task as that task's arguments (`mill app.test core.test` runs app.test with
+	// the test filter "core.test"), so the tasks are separated with `+`. Each task is padded by the two characters its
+	// separator adds while batching, so batches still respect the command-line limit.
+	const pad = "\x00\x00"
+	padded := make([]string, 0, len(tasks))
+	for _, t := range dedupe(tasks) {
+		padded = append(padded, t+pad)
+	}
+	cmds, bn := batchWith(jvm.RunnerMill, k.root, prefix, padded, nil, rEnv, maxArgs(opt))
+	for i := range cmds {
+		argv := slices.Clone(cmds[i].Argv[:len(prefix)])
+		for j, a := range cmds[i].Argv[len(prefix):] {
+			if j > 0 {
+				argv = append(argv, "+")
+			}
+			argv = append(argv, strings.TrimSuffix(a, pad))
+		}
+		cmds[i].Argv = argv
+	}
 	return cmds, append([]string{millNote}, bn...)
 }

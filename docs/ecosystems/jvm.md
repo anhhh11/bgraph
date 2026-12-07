@@ -186,7 +186,7 @@ sbt api/test core/test
 `./mill` or `./millw` when present):
 
 ```sh
-./millw app.it app.test core.test
+./millw app.it + app.test + core.test
 ```
 
 `[runner_args]` (`sbt`, `mill`) go before the tasks and `[runner_env]` sets the environment of the command. Long task lists in
