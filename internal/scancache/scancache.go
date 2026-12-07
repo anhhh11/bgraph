@@ -34,7 +34,7 @@ import (
 )
 
 // ScannerVersion: bump this string whenever scanner behavior changes (lexer, import recognition rules) to invalidate the durable cache.
-const ScannerVersion = "js-1+sfc-1+rs-2+py-2+go-3+php-5+rb-9+swift-6+cpp-3+dart-4"
+const ScannerVersion = "js-1+sfc-1+rs-3+py-2+go-4+php-5+rb-9+swift-6+cpp-3+dart-4"
 
 // Cache is a caching eco.Scanner, safe for concurrent use.
 type Cache struct {
@@ -167,7 +167,7 @@ func phpInclude(b []byte) bool {
 // path-dependent scanner mode (Go _test.go files extract fixture/path literals), and the content key.
 func cacheKey(l, p, key string) string {
 	ext := strings.ToLower(path.Ext(p))
-	if l == "go" && strings.HasSuffix(path.Base(p), "_test.go") {
+	if l == "go" && goscan.IsTest(p) {
 		return ScannerVersion + ":" + l + ":" + ext + ":test:" + key
 	}
 	return ScannerVersion + ":" + l + ":" + ext + ":" + key

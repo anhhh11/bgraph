@@ -16,10 +16,11 @@ import (
 // MaxFileSize: files larger than this threshold (bytes) are treated as uncertain (not scanned).
 const MaxFileSize = 8 << 20
 
-// Scan scans one .rs file. path is only used for diagnostics.
+// Scan scans one .rs file. scancache shares the result between files with the same content, so nothing in it may name path
+// (callers add the file to their own diagnostics).
 func Scan(path string, src []byte) model.ScanResult {
 	if len(src) > MaxFileSize {
-		return uncertain("file_too_large: " + path)
+		return uncertain("file_too_large")
 	}
 	toks, reason := lex(src)
 	if reason != "" {
