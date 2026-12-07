@@ -13,6 +13,7 @@ import (
 	"go/scanner"
 	"go/token"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -25,13 +26,30 @@ const MaxFileSize = 8 << 20
 // maxString bounds the length of a string literal kept as a candidate path.
 const maxString = 1024
 
-// Scan scans one .go file. p decides whether the file is a test file (_test.go) and is used for diagnostics.
+// IsTest reports whether p names a Go test file (_test.go). Scan extracts more from test files than from other files, so a cache
+// that shares scan results between files with the same content must key on it too (scancache).
+func IsTest(p string) bool {
+	return strings.HasSuffix(path.Base(p), "_test.go")
+}
+
+// joinDot matches a Join call whose first argument is the literal "." (or `.`): the joined literal then starts with "./".
+var joinDot = regexp.MustCompile("Join\\(\\s*[\"`]\\.[\"`]")
+
+// relMarkers: the opening of a relative-path literal, with forward slashes or Windows backslashes ("..\\x" in an interpreted
+// string, `..\x` in a raw one).
+var relMarkers = [][]byte{
+	[]byte(`"./`), []byte(`"../`), []byte(`".."`), []byte("`./"), []byte("`../"), []byte("`..`"),
+	[]byte(`".\\`), []byte(`"..\\`), []byte("`.\\"), []byte("`..\\"),
+}
+
+// Scan scans one .go file. p only decides whether the file is a test file (IsTest): scancache shares the result between files
+// with the same content and the same IsTest, so nothing in it may name p (callers add the path to their own diagnostics).
 func Scan(p string, src []byte) model.ScanResult {
 	if len(src) > MaxFileSize {
-		return uncertain("file_too_large: " + p)
+		return uncertain("file_too_large")
 	}
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, p, src, parser.ImportsOnly|parser.ParseComments)
+	f, err := parser.ParseFile(fset, "", src, parser.ImportsOnly|parser.ParseComments)
 	if err != nil {
 		return uncertain("parse: " + firstLine(err.Error()))
 	}
@@ -46,21 +64,26 @@ func Scan(p string, src []byte) model.ScanResult {
 		}
 		r.Imports = append(r.Imports, model.ImportRef{Spec: v, Kind: model.ImportStatic, Line: fset.Position(im.Path.Pos()).Line})
 	}
-	isTest := strings.HasSuffix(path.Base(p), "_test.go")
-	if isTest {
+	if IsTest(p) {
 		r.Go.Embeds, r.Go.Strings = tokens(src, true)
 		return r
 	}
-	// Other files: embeds, and the relative-path literals ("../../bin/x", "./cmd/x", `./cmd/x`) a helper may run a built program by.
-	rel := bytes.Contains(src, []byte(`"./`)) || bytes.Contains(src, []byte(`"../`)) || bytes.Contains(src, []byte(`".."`)) ||
-		bytes.Contains(src, []byte("`./")) || bytes.Contains(src, []byte("`../")) || bytes.Contains(src, []byte("`..`")) ||
-		(bytes.Contains(src, []byte("Join")) && (bytes.Contains(src, []byte(`"."`)) || bytes.Contains(src, []byte("`.`"))))
+	// Other files: embeds, and the relative-path literals ("../../bin/x", "./cmd/x", `./cmd/x`, `..\bin\x.exe`) a helper may run a
+	// built program by. Backslashes are normalized to "/".
+	rel := joinDot.Match(src)
+	for _, m := range relMarkers {
+		if rel {
+			break
+		}
+		rel = bytes.Contains(src, m)
+	}
 	if !rel && !bytes.Contains(src, []byte("go:embed")) {
 		return r
 	}
 	var strs []string
 	r.Go.Embeds, strs = tokens(src, rel)
 	for _, v := range strs {
+		v = strings.ReplaceAll(v, "\\", "/")
 		if strings.HasPrefix(v, "./") || strings.HasPrefix(v, "../") {
 			r.Go.Strings = append(r.Go.Strings, v)
 		}

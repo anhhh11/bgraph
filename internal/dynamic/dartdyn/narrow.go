@@ -57,6 +57,11 @@ func isHookOrTestConfig(p string) bool {
 		strings.HasSuffix(p, "/hook/build.dart") || strings.HasSuffix(p, "/hook/link.dart")
 }
 
+// underTestDir reports whether repo-relative p lies in a test/ directory (of the root package or of a nested one).
+func underTestDir(p string) bool {
+	return strings.HasPrefix(p, "test/") || strings.Contains(p, "/test/")
+}
+
 func docFile(c dynamic.Change) bool {
 	return (classify.Doc(c.Path) || classify.Harmless(c.Path)) && !c.Referenced && !c.OtherRole && !c.Rule && !c.Declared &&
 		!c.Global && !c.Claimed && c.BaseRole == "" && c.HeadRole == ""
@@ -118,6 +123,10 @@ func Guard(sel model.Selection, changes []dynamic.Change, base, head tree.Tree) 
 				why = "native-assets hook or flutter_test_config.dart (applies to every test)"
 			case c.BaseRole == model.RoleTest && c.HeadRole == model.RoleTest:
 				out = append(out, Changed{Path: c.Path, Kind: KindFile, Note: "test file"})
+			case !c.Referenced && underTestDir(c.Path):
+				// Analyzer and code-generator tests read .dart fixtures as text: such a file is never executed, so no
+				// record can show that a test depends on it.
+				why = "Dart file under test/ that no file imports (tests may read it as data)"
 			case c.BaseRole == model.RoleSource && c.HeadRole == model.RoleSource:
 				b, err1 := base.Read(c.Path)
 				h, err2 := head.Read(c.Path)

@@ -55,11 +55,16 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
+	code := 0
 	if *asJSON {
-		return printJSON(stdout, stderr, rep)
+		code = printJSON(stdout, stderr, rep)
+	} else {
+		printDoctor(stdout, rep)
 	}
-	printDoctor(stdout, rep)
-	return 0
+	if code == 0 && !rep.OK {
+		code = 1 // issues found: let scripts and CI fail on a broken setup without parsing the report
+	}
+	return code
 }
 
 func printDoctor(w io.Writer, rep bgraph.DoctorReport) {

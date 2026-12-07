@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/qxbao/bgraph/internal/dynamic"
 	"github.com/qxbao/bgraph/internal/dynamic/rustdyn"
 	"github.com/qxbao/bgraph/internal/model"
 	"github.com/qxbao/bgraph/internal/runner"
@@ -60,7 +62,16 @@ func TestMain(m *testing.M) {
 			os.Exit(runFakeRustE2E(role, os.Args[1:]))
 		}
 	}
-	os.Exit(m.Run())
+	// The Rust recording reads Cargo's configuration (rustflags) from CARGO_HOME: the developer's ~/.cargo/config.toml must
+	// not change the tests.
+	home, err := os.MkdirTemp("", "bgraph-cargo-home-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("CARGO_HOME", home)
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
 }
 
 func runFakeRustE2E(role string, args []string) int {
@@ -118,6 +129,25 @@ func runFakeRustE2E(role string, args []string) int {
 				return 1
 			}
 			depsDir := filepath.Join(targetDir, "debug", "deps")
+			if !slices.Contains(args, "--no-run") {
+				// cargo test <selection> -- <libtest>: run the built binary.
+				if i := slices.Index(args, "--"); i >= 0 && (slices.Contains(args[:i], "-q") || slices.Contains(args[:i], "--quiet")) {
+					fmt.Fprintln(os.Stderr, "fake cargo: --quiet makes libtest output terse")
+					return 2
+				}
+				i := slices.Index(args, "--")
+				exe := filepath.Join(depsDir, strings.NewReplacer(":", "_", "/", "_").Replace(key), "fake-rust-testbin"+ext)
+				cmd := exec.Command(exe, args[i+1:]...)
+				cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+				if err := cmd.Run(); err != nil {
+					if ee, ok := err.(*exec.ExitError); ok {
+						return ee.ExitCode()
+					}
+					fmt.Fprintln(os.Stderr, err)
+					return 2
+				}
+				return 0
+			}
 			_ = os.MkdirAll(depsDir, 0o755)
 			for rel, content := range tg.DepFiles {
 				_ = os.WriteFile(filepath.Join(depsDir, rel), []byte(content), 0o644)
@@ -161,6 +191,10 @@ func runFakeRustE2E(role string, args []string) int {
 			return 0
 		}
 		if slices.Contains(args, "sysroot") {
+			if s, ok := os.LookupEnv("BGRAPH_FAKE_SYSROOT"); ok {
+				fmt.Println(s) // a toolchain picked by the environment (RUSTUP_TOOLCHAIN...)
+				return 0
+			}
 			fmt.Println(spec.Sysroot)
 			return 0
 		}
@@ -682,6 +716,22 @@ func TestRecordRustRunnerArgs(t *testing.T) {
 	if lib2 := findLib(s2); lib2.ClassFilter {
 		t.Fatalf("mismatched runner_args must not narrow: lib=%+v", lib2)
 	}
+	// [runner_env] switching the toolchain: the recording probes the toolchain with it (here one without llvm-tools). PATH holds
+	// only git, so a system LLVM (GitHub's Windows runners ship one) cannot stand in for the missing llvm-tools.
+	gitExe, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(gitExe))
+	ix, err := Open(ctx, root, Options{MemoryOnly: true, StateDir: t.TempDir(), Cargo: cargoExe,
+		RunnerEnv: map[string][]string{"cargo": {"BGRAPH_FAKE_SYSROOT=" + filepath.Join(t.TempDir(), "other-toolchain")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	if _, err := ix.Record(ctx, RecordOptions{Eco: "rust", Jobs: 1, Timeout: time.Minute, AllowDirty: true}); err == nil || !strings.Contains(err.Error(), "llvm-profdata") {
+		t.Fatalf("err = %v, want the runner toolchain's missing llvm-tools", err)
+	}
 }
 
 func TestRustRealToolchainProbe(t *testing.T) {
@@ -704,4 +754,64 @@ func TestRustRealToolchainProbe(t *testing.T) {
 	if fp1 == "" || fp1 != fp2 {
 		t.Fatalf("non-deterministic fingerprint: %q vs %q", fp1, fp2)
 	}
+}
+
+// TestRecordSkipsUnrequestedRust: Rust picked by default (the repository has Cargo targets) with no usable toolchain is skipped
+// with a warning and the other ecosystems are recorded; requested, it fails Record, after the ecosystems recorded before it
+// are stored.
+func TestRecordSkipsUnrequestedRust(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds instrumented test binaries")
+	}
+	goExe, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go")
+	}
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOTOOLCHAIN", "local")
+	files := map[string]string{
+		"go.mod":           "module example.com/m\n\ngo 1.21\n",
+		"m/m.go":           "package m\n\n// One returns 1.\nfunc One() int { return 1 }\n",
+		"m/m_test.go":      "package m\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {\n\tif One() != 1 {\n\t\tt.Fatal()\n\t}\n}\n",
+		"crate/Cargo.toml": "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"crate/src/lib.rs": "pub fn one() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(super::one(), 1); }\n}\n",
+	}
+	ctx := context.Background()
+	missing := filepath.Join(t.TempDir(), "no-cargo", "cargo")
+	record := func(t *testing.T, files map[string]string) (RecordSummary, string, error) {
+		root := testRepo(t, files)
+		state := t.TempDir()
+		ix, err := Open(ctx, root, Options{MemoryOnly: true, StateDir: state, Go: goExe, Cargo: missing})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ix.Close()
+		sum, err := ix.Record(ctx, RecordOptions{Jobs: 1, Timeout: 5 * time.Minute})
+		return sum, state, err
+	}
+
+	t.Run("not requested", func(t *testing.T) {
+		sum, state, err := record(t, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(sum.Ecos, []string{"go"}) || !slices.ContainsFunc(sum.Warnings, func(w string) bool { return strings.HasPrefix(w, "rust skipped (not requested") }) {
+			t.Fatalf("summary %+v", sum)
+		}
+		if recs, _ := dynamic.Load(dynamic.StorePath(state, "go")); len(recs) == 0 {
+			t.Fatal("go records not stored")
+		}
+	})
+	t.Run("requested", func(t *testing.T) {
+		withCfg := maps.Clone(files)
+		withCfg["bgraph.toml"] = "[dynamic_layer]\necosystems = [\"go\", \"rust\"]\n"
+		_, state, err := record(t, withCfg)
+		if err == nil || !strings.Contains(err.Error(), "cargo") {
+			t.Fatalf("err = %v, want the cargo failure", err)
+		}
+		if recs, _ := dynamic.Load(dynamic.StorePath(state, "go")); len(recs) == 0 {
+			t.Fatal("go records (recorded before rust failed) not stored")
+		}
+	})
 }

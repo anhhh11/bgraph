@@ -483,7 +483,7 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]*Package, []O
 		if left[j.p]--; left[j.p] == 0 {
 			os.Remove(j.p.bin)
 		}
-		if opt.Progress != nil {
+		if opt.Progress != nil && finished[i] { // a run cut short by cancellation is not reported (it is not stored)
 			opt.Progress(done, len(jobsList), o)
 		}
 	})

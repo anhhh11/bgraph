@@ -33,6 +33,7 @@ func TestRunMCPFlagsAndErrors(t *testing.T) {
 }
 
 func TestRunMCPCleanEOF(t *testing.T) {
+	isolateUserCache(t)
 	root := initSimpleRepo(t, map[string]string{
 		"go.mod": "module example.com/m\n\ngo 1.22\n",
 		"a.go":   "package m\n",

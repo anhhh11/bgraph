@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/qxbao/bgraph"
@@ -60,15 +61,17 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 2
 	}
-	// Ctrl+C cancels the recording: the records of the units that finished are stored (Index.Record) before exiting.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// Ctrl+C, SIGTERM, SIGHUP (terminal closed) and SIGQUIT cancel the recording: the unit process trees are killed and the
+	// records of the units that finished are stored (Index.Record) before exiting. Uncaught, they would end bgraph and leave the
+	// unit processes (in process groups of their own on Unix) running.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
 	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, Cargo: *cargoExe, Dart: *dartExe, Flutter: *flutterExe, Elixir: *elixirExe, TrustNativeEnv: *trust})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	defer ix.Close()
+	defer closeIndex(ix, stderr)
 	opt := bgraph.RecordOptions{Eco: *ecoName, Units: *units, Jobs: *jobs, Timeout: *timeout, AllowDirty: *allowDirty, Out: *out,
 		BuildArgs: strings.Fields(*buildArgs), KeepLogs: *keepLogs, Resume: *resume, ShardIndex: shardIdx, ShardTotal: shardTotal}
 	if !*quiet {
@@ -98,7 +101,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		if sum.Recorded > 0 && ctx.Err() != nil {
 			hint := ""
-			if slices.ContainsFunc(sum.Ecos, func(e string) bool { return e != "jvm" && e != "dotnet" }) || (*ecoName != "" && *ecoName != "jvm" && *ecoName != "dotnet") {
+			if slices.Contains(sum.Ecos, "go") || *ecoName == "go" {
 				hint = " (continue with --resume)"
 			}
 			fmt.Fprintf(stderr, "interrupted: %d records of the finished units stored in %s%s\n", sum.Recorded, sum.Store, hint)
@@ -222,7 +225,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	defer ix.Close()
+	defer closeIndex(ix, stderr)
 	if sub == "import" {
 		n, warn, err := ix.ImportRecords(fs.Arg(0))
 		for _, w := range warn {

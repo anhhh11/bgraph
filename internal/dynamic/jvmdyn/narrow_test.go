@@ -270,3 +270,26 @@ func TestNarrow(t *testing.T) {
 		t.Errorf("Groovy module narrowed instead of staying whole: %+v", got)
 	}
 }
+
+// nonNarrowableDirs finds, in one pass, every module directory with a Scala or Groovy source under its src/.
+func TestNonNarrowableDirs(t *testing.T) {
+	got := nonNarrowableDirs(tree.NewMapTree(map[string]string{
+		"src/main/scala/A.scala":             "",
+		"core/src/test/groovy/BSpec.groovy":  "",
+		"api/src/main/java/C.java":           "",
+		"lib/src/main/resources/src/x.scala": "",
+		"docs/notes.scala":                   "",
+	}))
+	want := map[string]bool{".": true, "core": true, "lib": true, "lib/src/main/resources": true}
+	if len(got) != len(want) {
+		t.Fatalf("dirs = %v, want %v", got, want)
+	}
+	for d := range want {
+		if !got[d] {
+			t.Errorf("missing %q in %v", d, got)
+		}
+	}
+	if len(nonNarrowableDirs(nil)) != 0 {
+		t.Error("nil tree")
+	}
+}

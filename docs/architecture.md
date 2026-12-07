@@ -289,20 +289,22 @@ graph nodes: a Markdown file that is embedded, imported or collected as a test s
 
 bgraph keeps its durable state outside the repository, in the user cache directory
 (`<user cache dir>/bgraph/<hash of the git-common-dir or repository path>/`, shared automatically across linked
-`git worktree` checkouts and overridden by `$BGRAPH_CACHE_DIR/<hash>/` or `--state-dir DIR`):
+`git worktree` checkouts and overridden by `$BGRAPH_CACHE_DIR/<hash>/` or `--state-dir DIR`; a state directory inside
+the repository is an error, since its files would show up as changes):
 
 | Store | Content | Keyed by |
 |---|---|---|
-| `scan.sqlite` | per-file import and literal scan results (batched WAL flushes) | file content (blob OID) and the scanner version |
-| `analysis/` | `BGS1` interned-string binary snapshots of commit-tree analyses (newest 220 kept) | ecosystem and its version, scanner version, commit, `bgraph.toml` content |
+| `scan.sqlite` | per-file import and literal scan results (batched WAL flushes; a row not used for 30 days is deleted) | file content (blob OID) and the scanner version |
+| `analysis/` | `BGS1` interned-string binary snapshots of commit-tree analyses (least recently used evicted beyond 220 files or 512 MiB; an empty analysis is a zero-byte `.empty` marker) | ecosystem and its version, scanner version, commit, `bgraph.toml` content |
 | `dynamic/<eco>.jsonl` | records of the [dynamic layer](dynamic-layer.md) | unit and environment |
 | `audit_history.sqlite` | shadow-audit `(unit, GitTreeSHA)` outcomes (flake disambiguation) and per-unit duration medians (LPT sharding) | unit ID and git tree SHA |
 | `results.sqlite` | opt-in verifying-trace (`VT`) passing test result cache (`--reuse-passed`, `audit --record-results`) | unit ID and transitive closure + config/lockfile/launcher fingerprint |
 
-The caches are accelerators only: a locked, corrupt or unwritable store degrades to memory (or self-heals) with a warning and never
-changes a selection. Unchanged files are not read again. Long-lived processes (`bgraph mcp`, `bgraph serve`, a library `Index`)
-also keep commit trees and racy-safe working-tree per-ecosystem analyses memoized in memory so unaffected ecosystems skip
-both `Prefetch` and `Analyze` on single-language edits.
+The caches are accelerators only: a locked, corrupt or unwritable store degrades to memory (or self-heals) with a
+warning and never changes a selection; the CLI prints these warnings on stderr. Unchanged files are not read again.
+Long-lived processes (`bgraph mcp`, `bgraph serve`, a library `Index`) also keep commit trees and racy-safe working-tree
+per-ecosystem analyses memoized in memory so unaffected ecosystems skip both `Prefetch` and `Analyze` on single-language
+edits.
 
 `bgraph index` analyzes the working tree and prints counts (files, edges, units, unresolved imports, elapsed time).
 

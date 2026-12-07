@@ -2,8 +2,11 @@ package audit
 
 import (
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/qxbao/bgraph/internal/pathx"
 )
 
 // Mapper maps the candidate paths of a failure to a known repo-relative test file.
@@ -116,8 +119,21 @@ func (m *Mapper) normalize(c string) string {
 }
 
 // toRepoRel makes the absolute slash path p relative to the repo root. The comparison is case-insensitive on Windows
-// and whenever a drive letter is involved.
+// and whenever a drive letter is involved. A native path of this machine that reaches the repository through another
+// spelling of its root (a symlinked directory, a Windows 8.3 short name) is retried in its real form.
 func (m *Mapper) toRepoRel(p string) (string, bool) {
+	if rel, ok := m.toRepoRelAs(p); ok {
+		return rel, true
+	}
+	if native := filepath.FromSlash(p); filepath.IsAbs(native) {
+		if real := pathx.Real(native); real != filepath.Clean(native) {
+			return m.toRepoRelAs(filepath.ToSlash(real))
+		}
+	}
+	return "", false
+}
+
+func (m *Mapper) toRepoRelAs(p string) (string, bool) {
 	p = path.Clean(p)
 	for _, r := range m.roots {
 		if r == "" {
@@ -125,7 +141,7 @@ func (m *Mapper) toRepoRel(p string) (string, bool) {
 		}
 		root := strings.TrimSuffix(path.Clean(r), "/")
 		a, b := p, root
-		if runtime.GOOS == "windows" || hasDrive(root) || hasDrive(p) {
+		if runtime.GOOS == "windows" || HasDrive(root) || HasDrive(p) {
 			a, b = strings.ToLower(p), strings.ToLower(root)
 		}
 		if strings.HasPrefix(a, b+"/") {
@@ -143,10 +159,11 @@ func normSlashes(s string) string {
 	return s
 }
 
-func hasDrive(p string) bool {
+// HasDrive reports whether p starts with a Windows drive letter ("C:").
+func HasDrive(p string) bool {
 	return len(p) >= 2 && p[1] == ':' && (p[0] >= 'a' && p[0] <= 'z' || p[0] >= 'A' && p[0] <= 'Z')
 }
 
 func isAbs(p string) bool {
-	return strings.HasPrefix(p, "/") || hasDrive(p)
+	return strings.HasPrefix(p, "/") || HasDrive(p)
 }

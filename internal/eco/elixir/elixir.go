@@ -41,6 +41,7 @@ import (
 	"github.com/qxbao/bgraph/internal/glob"
 	"github.com/qxbao/bgraph/internal/model"
 	"github.com/qxbao/bgraph/internal/rules"
+	exscan "github.com/qxbao/bgraph/internal/scan/elixir"
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
@@ -387,16 +388,21 @@ func (b *builder) emitFileEdges(f, projDir, scopeDir string, visible []string, v
 		switch ref.Kind {
 		case model.ImportElixirAlias, model.ImportElixirImport, model.ImportElixirRequire, model.ImportElixirUse, model.ImportElixirRef:
 			if ref.Dynamic {
+				directive := directiveName(ref.Kind)
+				spec := ref.Spec
+				if spec == "" {
+					spec = directive
+				}
 				b.unresolved(model.Unresolved{
 					File:         f,
-					Spec:         "use",
+					Spec:         spec,
 					Class:        model.UnresolvedDynamic,
 					Line:         ref.Line,
 					ScopeTier:    model.TierModule,
 					ScopeDir:     scopeDir,
 					TriggerGlobs: elixirTriggers,
 					SkipTests:    true,
-					Detail:       "dynamic use macro expression",
+					Detail:       "dynamic " + directive + " expression",
 				})
 				continue
 			}
@@ -405,6 +411,11 @@ func (b *builder) emitFileEdges(f, projDir, scopeDir string, visible []string, v
 				// Pure namespace prefix aliases (`alias Demo.Core` when `Demo.Core.Math` exists) bind only a lexical
 				// prefix and do not require `Demo.Core` to be a module itself.
 				if ref.Kind == model.ImportElixirAlias && visPrefixes[ref.Spec] {
+					continue
+				}
+				// A module under a standard-library namespace (Mix.Project, ExUnit.Case, String.Chars) that no visible
+				// project defines is the standard library; one the repository defines (Mix.Tasks.MyApp.Seed) was linked.
+				if exscan.IsStdlibModule(ref.Spec) {
 					continue
 				}
 				root, _, _ := strings.Cut(ref.Spec, ".")
@@ -704,4 +715,20 @@ func appendUnique(in []string, s string) []string {
 		return in
 	}
 	return append(in, s)
+}
+
+// directiveName is the Elixir construct behind a module reference kind, for Unresolved specs and details.
+func directiveName(k model.ImportKind) string {
+	switch k {
+	case model.ImportElixirAlias:
+		return "alias"
+	case model.ImportElixirImport:
+		return "import"
+	case model.ImportElixirRequire:
+		return "require"
+	case model.ImportElixirUse:
+		return "use"
+	default:
+		return "module reference"
+	}
 }

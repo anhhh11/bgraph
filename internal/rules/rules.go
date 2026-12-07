@@ -821,8 +821,8 @@ func Parse(name string, data []byte) (*File, error) {
 	if strings.ContainsRune(dl.Elixir, 0) || dl.Elixir != strings.TrimSpace(dl.Elixir) {
 		return nil, fmt.Errorf("%s: dynamic_layer.elixir: invalid executable %q", name, dl.Elixir)
 	}
-	f.Dynamic.Python, f.Dynamic.Node, f.Dynamic.Ruby, f.Dynamic.PHP, f.Dynamic.Go, f.Dynamic.Cargo, f.Dynamic.Dart, f.Dynamic.Flutter, f.Dynamic.Elixir, f.Dynamic.TrustNativeEnv = dl.Python, dl.Node, dl.Ruby,
-		dl.PHP, dl.Go, dl.Cargo, dl.Dart, dl.Flutter, dl.Elixir, dl.TrustNativeEnv
+	f.Dynamic.Python, f.Dynamic.Node, f.Dynamic.Ruby, f.Dynamic.PHP, f.Dynamic.Go, f.Dynamic.Cargo, f.Dynamic.Dart, f.Dynamic.Flutter,
+		f.Dynamic.Elixir, f.Dynamic.TrustNativeEnv = dl.Python, dl.Node, dl.Ruby, dl.PHP, dl.Go, dl.Cargo, dl.Dart, dl.Flutter, dl.Elixir, dl.TrustNativeEnv
 	switch lv := raw.Lockfile.Level; lv {
 	case "", LockL0, LockL1, LockL2:
 		f.Lockfile.Level = lv

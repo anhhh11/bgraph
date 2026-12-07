@@ -193,8 +193,8 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 	}
 	groups := map[key]*nodeGroup{}
 	var keys []key
-	var cargoTests, pyTests, dotnetTests, jvmTests, goTests, rbTests, phpTests, swiftTests, dartTests, zigTests []model.SelectedTest
-	var cppTests, elixirTests []model.SelectedTest
+	var cargoTests, pyTests, dotnetTests, jvmTests, goTests, rbTests, phpTests, swiftTests, dartTests []model.SelectedTest
+	var cppTests, elixirTests, zigTests []model.SelectedTest
 	for _, t := range sel.Tests {
 		if t.Runner == "cargo" {
 			cargoTests = append(cargoTests, t) // units are virtual targets, not files: dedicated adapter
@@ -228,12 +228,12 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 			dartTests = append(dartTests, t) // one command per package, integration tests apart (dart.go)
 			continue
 		}
-		if t.Runner == zig.RunnerZigBuild || t.Runner == zig.RunnerZigTest {
-			zigTests = append(zigTests, t) // Zig test files and build.zig test steps (zig.go)
-			continue
-		}
 		if t.Runner == elixir.RunnerMix {
 			elixirTests = append(elixirTests, t) // one `mix test` per Mix project (elixir.go)
+			continue
+		}
+		if t.Runner == zig.RunnerZigBuild || t.Runner == zig.RunnerZigTest {
+			zigTests = append(zigTests, t) // Zig test files and build.zig test steps (zig.go)
 			continue
 		}
 		if t.Runner == "rspec" || t.Runner == "rails" || t.Runner == "minitest" || t.Runner == "rake" || t.Runner == ruby.RunnerCucumber {
@@ -361,13 +361,13 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 	if len(dartTests) > 0 {
 		plan.Commands = append(plan.Commands, dartCommands(dartTests, opt)...)
 	}
-	if len(zigTests) > 0 {
-		plan.Commands = append(plan.Commands, zigCommands(zigTests, opt)...)
-	}
 	if len(elixirTests) > 0 {
 		cmds, notes := elixirCommands(elixirTests, opt)
 		plan.Commands = append(plan.Commands, cmds...)
 		plan.Notes = append(plan.Notes, notes...)
+	}
+	if len(zigTests) > 0 {
+		plan.Commands = append(plan.Commands, zigCommands(zigTests, opt)...)
 	}
 	if preserve {
 		plan.Commands = orderCommandsFailFast(plan.Commands, sel.Tests)
@@ -627,13 +627,29 @@ func mergeEnv(base []string, extra ...string) []string {
 	return out
 }
 
-func splitAtToken(args []string, sep string) (before, after []string) {
+// splitAtToken splits args at the first token equal to one of seps; after starts with that token.
+func splitAtToken(args []string, seps ...string) (before, after []string) {
 	for i, a := range args {
-		if a == sep {
+		if slices.Contains(seps, a) {
 			return args[:i], args[i:]
 		}
 	}
 	return args, nil
+}
+
+// posixQuoteJoin joins args into one string that a POSIX shell lexer (Python's shlex.split) splits back into args.
+func posixQuoteJoin(args []string) string {
+	parts := make([]string, len(args))
+	for i, s := range args {
+		if s != "" && strings.IndexFunc(s, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_./:=@+,", r))
+		}) < 0 {
+			parts[i] = s
+			continue
+		}
+		parts[i] = "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+	}
+	return strings.Join(parts, " ")
 }
 
 func cleanProject(p string) string {

@@ -14,7 +14,9 @@ type ToolSpec struct {
 	Description  string          `json:"description"`
 	InputSchema  json.RawMessage `json:"inputSchema"`
 	OutputSchema json.RawMessage `json:"outputSchema"`
-	// ReadOnly: the tool changes nothing (MCP annotations readOnlyHint and idempotentHint, openWorldHint false).
+	// ReadOnly: the tool changes nothing (MCP annotations readOnlyHint and idempotentHint, openWorldHint false). A tool that is
+	// not read-only may write files (test_commands writes runner list files into list_dir) but never deletes or edits
+	// anything else: it is served as readOnlyHint false, destructiveHint false, idempotentHint true, openWorldHint false.
 	ReadOnly bool `json:"readOnly"`
 }
 
@@ -22,7 +24,7 @@ type ToolSpec struct {
 const (
 	descAffected = "Select the tests affected by the change between base and head (default: merge-base with the default branch → working tree). " +
 		"Returns scope (none|graph|package|module|full), fail-closed risk, the tests (with reasons unless compact=true), and the widening/warnings sections that explain why " +
-		"the scope was widened. Pass compact=true, text_only=true, or budget_tokens (fair waterFill cap) to cut token usage while keeping fail-closed scope, widening, warnings and counts. " +
+		"the scope was widened. Pass compact=true (nulls the verbose per-test reasons/files arrays while keeping runner_paths and test_modules), text_only=true, or budget_tokens (fair waterFill cap) to cut token usage while keeping fail-closed scope, widening, warnings and counts. " +
 		"scope=full means run everything. To get runnable shell commands, use test_commands. " +
 		`Example: {"compact":true,"order":"fail_fast","text_only":true}`
 	descTestCommands = "After editing code: the commands that run only the tests affected by the change (default: merge-base with the " +
@@ -32,7 +34,7 @@ const (
 		"The widening section says why the scope was widened. " +
 		`Example: {"order":"fail_fast","previously_failed":["go:pkg/auth"],"text_only":true}`
 	descDependents = "List the files that depend (transitively) on the given files, tests first, each with the dependency chain (unless compact=true), " +
-		"plus the test units reached. Pass compact=true, text_only=true or budget_tokens (fair per-file waterFill cap) on large fan-out queries while keeping unresolved imports and counts. " +
+		"plus the test units reached. Pass compact=true (nulls the chain and reasons/files arrays while keeping runner_paths and test_modules), text_only=true or budget_tokens (fair per-file waterFill cap) on large fan-out queries while keeping unresolved imports and counts. " +
 		"Note: dependents_of walks direct file graph nodes only; before editing manifests, configs, lockfiles or bgraph.toml [[rule]] targets, call impact_preview instead. " +
 		`Example: {"files":["src/core.ts","src/util.ts"],"compact":true,"budget_tokens":600}`
 	descExplain = "Explain why a test unit is selected, or where a changed file leads, for the change between base and head. " +
@@ -57,6 +59,8 @@ const (
 func Specs() ([]ToolSpec, error) {
 	var specs []ToolSpec
 	add := func(name, desc string, in, out *jsonschema.Schema, err error) error {
+		// test_commands writes runner list files when list_dir is given (runner.Commands), so it is not read-only.
+		readOnly := name != ToolTestCommands
 		if err != nil {
 			return fmt.Errorf("%s schema: %w", name, err)
 		}
@@ -68,7 +72,7 @@ func Specs() ([]ToolSpec, error) {
 		if err != nil {
 			return err
 		}
-		specs = append(specs, ToolSpec{Name: name, Description: desc, InputSchema: ib, OutputSchema: ob, ReadOnly: true})
+		specs = append(specs, ToolSpec{Name: name, Description: desc, InputSchema: ib, OutputSchema: ob, ReadOnly: readOnly})
 		return nil
 	}
 	for _, f := range []func() error{

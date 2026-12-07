@@ -49,10 +49,27 @@ and the in-repository targets linked into it. The selector also accounts for inp
 ## Unresolved and uncertain imports
 
 C and C++ headers can be selected by compiler flags, generated on demand, and referenced through macros. When bgraph
-cannot establish the dependency from its static inputs, it widens the selection. Literal include names depend on
-matching repository headers across search paths: multi-segment includes (`#include "a/b.h"`) match by path suffix, while
-bare includes (`#include "b.h"`) match by basename. Macro includes, assembly, and recognized native file or
-process APIs can make repository-wide changes reach the source and its dependent tests.
+cannot establish the dependency from its static inputs, it widens the selection.
+
+A literal include depends on the repository files it can resolve to under some search path:
+
+- Inside a contained project, a multi-segment include such as `"foo/config.h"` matches only files whose path ends
+  with `foo/config.h`. The directory part is compared case-insensitively. An Apple framework layout
+  (`Foo.framework/Headers/config.h` for `<Foo/config.h>`) also matches. A quoted include that starts with `./` or
+  `../` resolves to the file next to the includer when that file exists.
+- Everywhere else, an include matches every repository file with the same basename. This covers files outside
+  any CMake or Meson project (Xcode header maps, Bazel include prefixes) and projects that are not contained.
+
+A project is contained when bgraph can read its whole build graph and every declared source, include directory and
+symlink in it stays inside the project directory. A project with `CMakePresets.json`, `CMakeUserPresets.json`, a
+`.cmake` file, or a Meson native or cross file (`.ini`, or a `.txt` file named for cross or native) is not
+contained, because these can add search paths that the build scripts do not show.
+
+Assembly sources (`.s`, `.S`) and nonstandard includes (`.def`, `.td`, `.tbl` and similar) are not scanned. Their
+`.include`, `.incbin` and `#include` directives, and the flags and environment variables that set their search paths,
+can reach any repository file. A change anywhere in the repository therefore selects their dependent tests, even in a
+contained project. Macro includes and recognized native file or process APIs widen the same way. An include with no
+literal file name widens to its contained project, or to the whole repository otherwise.
 
 ## Running the selection
 

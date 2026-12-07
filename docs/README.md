@@ -32,5 +32,5 @@
 | Swift | SwiftPM test target or package | [ecosystems/swift.md](ecosystems/swift.md) |
 | C and C++ | registered test or build project | [ecosystems/cpp.md](ecosystems/cpp.md) |
 | Dart / Flutter | test file | [ecosystems/dart.md](ecosystems/dart.md) |
-| Zig | test root or Zig project | [ecosystems/zig.md](ecosystems/zig.md) |
 | Elixir | test file | [ecosystems/elixir.md](ecosystems/elixir.md) |
+| Zig | test root or Zig project | [ecosystems/zig.md](ecosystems/zig.md) |

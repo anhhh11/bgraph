@@ -8,28 +8,30 @@ import (
 	"github.com/qxbao/bgraph/internal/model"
 )
 
-// zigCommands turns selected Zig units into runnable commands, grouped by project directory and runner setup:
-//   - opaque project units (`zig:<dir>::all`) or build-wired units on the default `test` step emit one `zig build test`;
-//   - build-wired units with a dedicated named step emit `zig build <step>`;
-//   - standalone test root units (`zig-test`) emit `zig test <rel-file>` (skipped when `zig build test` already covers the project's build tests).
+// zigCommands turns selected Zig units into runnable commands, grouped by project directory (and runner arguments):
+//   - an opaque project unit (`zig:<dir>::all`) emits one `zig build test` and nothing else for the project;
+//   - build-wired units emit one `zig build <step>` per distinct step (`test` for the default step; a unit whose root is
+//     declared by several addTest targets lists every step it needs, separated by spaces, in Package);
+//   - standalone or build-free test roots (`zig-test`) emit `zig test <rel-file>`. They are not dropped when the project
+//     also runs `zig build test`: bgraph does not know whether that step runs them, so such a file may run twice.
+//
+// [runner_args] go after the step or the file (`zig build test <args>`, `zig test <file> <args>`), [runner_env] into Env.
 func zigCommands(tests []model.SelectedTest, opt Options) []Command {
-	type grpKey struct{ dir, setup string }
+	type groupKey struct{ dir, setup string }
 	type group struct {
-		whole      bool
-		buildTest  bool
-		buildSteps map[string]bool
-		testFiles  []string
-		rArgs      []string
-		rEnv       []string
+		whole       bool
+		buildSteps  []string
+		testFiles   []string
+		rArgs, rEnv []string
 	}
-	groups := map[grpKey]*group{}
-	var keys []grpKey
+	groups := map[groupKey]*group{}
+	var keys []groupKey
 	for _, t := range tests {
 		dir := cleanProject(t.Project)
-		k := grpKey{dir, setupKey(t)}
+		k := groupKey{dir, setupKey(t)}
 		g := groups[k]
 		if g == nil {
-			g = &group{buildSteps: map[string]bool{}, rArgs: t.RunnerArgs, rEnv: t.RunnerEnv}
+			g = &group{rArgs: t.RunnerArgs, rEnv: t.RunnerEnv}
 			groups[k] = g
 			keys = append(keys, k)
 		}
@@ -40,12 +42,11 @@ func zigCommands(tests []model.SelectedTest, opt Options) []Command {
 		}
 		switch t.Runner {
 		case zig.RunnerZigBuild:
-			step := t.Package
-			if step == "" || step == "test" {
-				g.buildTest = true
-			} else {
-				g.buildSteps[step] = true
+			steps := strings.Fields(t.Package)
+			if len(steps) == 0 {
+				steps = []string{"test"}
 			}
+			g.buildSteps = append(g.buildSteps, steps...)
 		case zig.RunnerZigTest:
 			file := target
 			if t.Package != "" {
@@ -57,7 +58,7 @@ func zigCommands(tests []model.SelectedTest, opt Options) []Command {
 		}
 	}
 	if !opt.failFast() {
-		slices.SortFunc(keys, func(a, b grpKey) int {
+		slices.SortFunc(keys, func(a, b groupKey) int {
 			if a.dir != b.dir {
 				return strings.Compare(a.dir, b.dir)
 			}
@@ -68,48 +69,33 @@ func zigCommands(tests []model.SelectedTest, opt Options) []Command {
 	for _, k := range keys {
 		g := groups[k]
 		env := mergeEnv(g.rEnv)
+		cmd := func(runner string, note string, argv ...string) Command {
+			return Command{Runner: runner, Project: k.dir, Argv: append(argv, g.rArgs...), Env: slices.Clone(env), Note: note}
+		}
 		if g.whole {
-			cmds = append(cmds, Command{
-				Runner:  zig.RunnerZigBuild,
-				Project: k.dir,
-				Argv:    append([]string{"zig", "build", "test"}, g.rArgs...),
-				Env:     slices.Clone(env),
-				Note:    "build.zig test targets could not be determined statically: running the whole project test step",
-			})
+			cmds = append(cmds, cmd(zig.RunnerZigBuild,
+				"build.zig test targets could not be determined statically: running the whole project test step",
+				"zig", "build", "test"))
 			continue
 		}
-		if g.buildTest {
-			cmds = append(cmds, Command{
-				Runner:  zig.RunnerZigBuild,
-				Project: k.dir,
-				Argv:    append([]string{"zig", "build", "test"}, g.rArgs...),
-				Env:     slices.Clone(env),
-			})
-		}
-		if len(g.buildSteps) > 0 {
-			steps := make([]string, 0, len(g.buildSteps))
-			for s := range g.buildSteps {
-				steps = append(steps, s)
+		// `test` first, then the named steps in order.
+		steps := dedupe(g.buildSteps)
+		slices.SortStableFunc(steps, func(a, b string) int {
+			switch {
+			case a == b:
+				return 0
+			case a == "test":
+				return -1
+			case b == "test":
+				return 1
 			}
-			slices.Sort(steps)
-			for _, s := range steps {
-				cmds = append(cmds, Command{
-					Runner:  zig.RunnerZigBuild,
-					Project: k.dir,
-					Argv:    append([]string{"zig", "build", s}, g.rArgs...),
-					Env:     slices.Clone(env),
-				})
-			}
+			return strings.Compare(a, b)
+		})
+		for _, s := range steps {
+			cmds = append(cmds, cmd(zig.RunnerZigBuild, "", "zig", "build", s))
 		}
-		preDash, postDash := splitAtToken(g.rArgs, "--")
 		for _, f := range dedupeOrder(g.testFiles, opt.failFast()) {
-			argv := append(append(append([]string{"zig", "test"}, preDash...), f), postDash...)
-			cmds = append(cmds, Command{
-				Runner:  zig.RunnerZigTest,
-				Project: k.dir,
-				Argv:    argv,
-				Env:     slices.Clone(env),
-			})
+			cmds = append(cmds, cmd(zig.RunnerZigTest, "", "zig", "test", f))
 		}
 	}
 	return cmds

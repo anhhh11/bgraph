@@ -71,7 +71,9 @@ func (e *Eco) ClassifyChange(f string, base, head tree.Tree, a *eco.Analysis) ([
 		}
 	}
 
-	// Propagate to in-repository consumers depending on any affected Zig project via local build.zig.zon paths.
+	// Propagate to in-repository consumers depending on any affected Zig project via local build.zig.zon paths. An opaque
+	// project is a consumer like any other: what its build.zig reads outside its directory is in the graph (helper imports,
+	// local dependencies), so a manifest change elsewhere does not widen it.
 	for changed := true; changed; {
 		changed = false
 		for _, side := range []map[string]*project{before, after} {
@@ -80,7 +82,7 @@ func (e *Eco) ClassifyChange(f string, base, head tree.Tree, a *eco.Analysis) ([
 					continue
 				}
 				for target := range dirs {
-					if p.opaque != "" || slices.Contains(p.deps, target) || matchesMissing(target, p.missing) {
+					if slices.Contains(p.deps, target) || matchesMissing(target, p.missing) {
 						dirs[d], changed = true, true
 						break
 					}

@@ -112,6 +112,7 @@ func runMCPWithCallerOptions(ctx context.Context, args []string, stderr io.Write
 		fmt.Fprintf(stderr, "mcp: extra arguments: %v\n", fs.Args())
 		return 2
 	}
+	// bgraph.Open makes the state dir absolute and refuses one inside the repository; make it absolute here too for daemon.Connect.
 	if opt.StateDir != "" {
 		abs, err := filepath.Abs(opt.StateDir)
 		if err != nil {
@@ -170,6 +171,8 @@ func runMCPWithCallerOptions(ctx context.Context, args []string, stderr io.Write
 		return 1
 	}
 	defer ix.Close()
+	// The server runs until the client leaves: report a degraded cache now (stderr goes to the MCP host log).
+	printCacheWarnings(stderr, ix)
 	if err := serveLocal(ctx, ix, buildVersion(), mcpOpt); err != nil && ctx.Err() == nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1

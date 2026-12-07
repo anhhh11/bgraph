@@ -7,14 +7,18 @@ package dartdyn
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -142,7 +146,8 @@ func runProbe(ctx context.Context, exe string, flutter bool) (Probe, error) {
 	defer cancel()
 	args := []string{"--version"}
 	if flutter {
-		args = append(args, "--suppress-analytics")
+		// --machine prints JSON with stable fields; the human output has a relative age ("(3 weeks ago)") that changes daily.
+		args = append(args, "--machine", "--suppress-analytics")
 	}
 	cmd := exec.CommandContext(pctx, exe, args...)
 	if tmp, err := os.MkdirTemp("", "bgraph-dartprobe-"); err == nil {
@@ -154,12 +159,43 @@ func runProbe(ctx context.Context, exe string, flutter bool) (Probe, error) {
 	if err := cmd.Run(); err != nil {
 		return Probe{}, fmt.Errorf("probe %s %s: %w (%s)", exe, strings.Join(args, " "), err, strings.TrimSpace(out.String()))
 	}
-	ver := parseVersionOutput(out.String(), flutter)
+	ver := ""
+	if flutter {
+		ver = parseFlutterMachine(out.String())
+	}
+	if ver == "" {
+		ver = parseVersionOutput(out.String(), flutter)
+	}
 	if ver == "" {
 		return Probe{}, fmt.Errorf("probe %s: empty version output", exe)
 	}
 	return Probe{Exe: exe, Version: ver, OS: runtime.GOOS, Arch: runtime.GOARCH}, nil
 }
+
+// parseFlutterMachine describes the toolchain from `flutter --version --machine` output by its stable fields only (framework
+// version and revision, engine revision, channel, Dart SDK version), or returns "" when no JSON object with them is found.
+func parseFlutterMachine(raw string) string {
+	i := strings.Index(raw, "{")
+	j := strings.LastIndex(raw, "}")
+	if i < 0 || j < i {
+		return ""
+	}
+	var v struct {
+		FrameworkVersion  string `json:"frameworkVersion"`
+		Channel           string `json:"channel"`
+		FrameworkRevision string `json:"frameworkRevision"`
+		EngineRevision    string `json:"engineRevision"`
+		DartSdkVersion    string `json:"dartSdkVersion"`
+	}
+	if err := json.Unmarshal([]byte(raw[i:j+1]), &v); err != nil || v.FrameworkRevision == "" {
+		return ""
+	}
+	return fmt.Sprintf("Flutter %s channel %s framework %s engine %s dart %s",
+		v.FrameworkVersion, v.Channel, v.FrameworkRevision, v.EngineRevision, v.DartSdkVersion)
+}
+
+// relativeAge matches the relative age Flutter prints after a revision ("(3 weeks ago)"), which changes as time passes.
+var relativeAge = regexp.MustCompile(`\s*\([^()]*\bago\)`)
 
 func parseVersionOutput(raw string, flutter bool) string {
 	var lines []string
@@ -175,6 +211,7 @@ func parseVersionOutput(raw string, flutter bool) string {
 			lines = append(lines, l)
 			continue
 		}
+		l = relativeAge.ReplaceAllString(l, "")
 		if strings.HasPrefix(l, "Flutter ") || strings.HasPrefix(l, "Framework ") ||
 			strings.HasPrefix(l, "Engine ") || strings.HasPrefix(l, "Tools ") {
 			lines = append(lines, l)
@@ -333,10 +370,12 @@ func (pc *PackageConfig) ResolvePackageURI(uri string) (string, bool) {
 	return filepath.Clean(filepath.Join(e.libDir, filepath.FromSlash(u))), true
 }
 
-// FingerprintLines returns deterministic lines describing every installed package in pc.
-func (pc *PackageConfig) FingerprintLines(root string) []string {
+// FingerprintLines returns deterministic lines describing every installed package in pc. A package outside the repository
+// and outside the pub cache and the Flutter SDK (a path dependency such as ../shared) is described by a digest of its
+// contents: coverage records only repository files, so without it an edit there would leave every record current.
+func (pc *PackageConfig) FingerprintLines(root string) ([]string, error) {
 	if pc == nil {
-		return nil
+		return nil, nil
 	}
 	absRoot, _ := filepath.Abs(root)
 	if ev, err := filepath.EvalSymlinks(absRoot); err == nil {
@@ -344,34 +383,118 @@ func (pc *PackageConfig) FingerprintLines(root string) []string {
 	}
 	lines := make([]string, 0, len(pc.Packages))
 	for _, e := range pc.Packages {
-		loc := normalizePkgRoot(absRoot, e.rootDir)
+		loc, err := normalizePkgRoot(absRoot, e.Name, e.rootDir)
+		if err != nil {
+			return nil, fmt.Errorf("package %s: %w", e.Name, err)
+		}
 		lines = append(lines, fmt.Sprintf("pkg:%s=%s@%s", e.Name, loc, e.LanguageVersion))
 	}
 	slices.Sort(lines)
-	return lines
+	return lines, nil
 }
 
-func normalizePkgRoot(absRoot, dir string) string {
+func normalizePkgRoot(absRoot, name, dir string) (string, error) {
 	cand := dir
 	if ev, err := filepath.EvalSymlinks(dir); err == nil {
 		cand = ev
 	}
 	if absRoot != "" {
 		if rel, err := filepath.Rel(absRoot, cand); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return "repo:" + filepath.ToSlash(rel)
+			return "repo:" + filepath.ToSlash(rel), nil
 		}
 	}
-	// External packages (e.g. pub cache): include the parent/versioned dir so version changes always change the fingerprint.
 	s := filepath.ToSlash(cand)
 	parts := strings.Split(strings.Trim(s, "/"), "/")
-	if len(parts) >= 2 {
-		return "ext:" + parts[len(parts)-2] + "/" + parts[len(parts)-1]
+	if immutablePackageDir(name, parts) {
+		// Pub cache entries are immutable per version (hosted/<host>/<name>-<version>, git/<repo>-<sha>) and Flutter SDK
+		// packages follow the Flutter revision: the versioned directory names them.
+		if len(parts) >= 2 {
+			return "ext:" + parts[len(parts)-2] + "/" + parts[len(parts)-1], nil
+		}
+		return "ext:" + s, nil
 	}
-	return "ext:" + s
+	sum, err := dirDigest(cand)
+	if err != nil {
+		return "", fmt.Errorf("path dependency outside the repository %s: %w", s, err)
+	}
+	return "path:" + sum, nil
+}
+
+// flutterSDKPackages are the packages the Flutter SDK ships (packages/<name>, bin/cache/pkg/<name>).
+var flutterSDKPackages = map[string]bool{
+	"flutter": true, "flutter_test": true, "flutter_driver": true, "flutter_localizations": true, "flutter_web_plugins": true,
+	"flutter_goldens": true, "integration_test": true, "fuchsia_remote_debug_protocol": true, "sky_engine": true,
+}
+
+var gitCacheEntry = regexp.MustCompile(`-[0-9a-f]{40}$`)
+
+// immutablePackageDir reports whether the package directory (path segments) is a pub cache entry or a Flutter SDK package.
+func immutablePackageDir(name string, parts []string) bool {
+	n := len(parts)
+	if n >= 3 && parts[n-3] == "hosted" && strings.HasPrefix(parts[n-1], name+"-") {
+		return true
+	}
+	for i := 0; i+1 < n; i++ {
+		if parts[i] == "git" && gitCacheEntry.MatchString(parts[i+1]) {
+			return true
+		}
+	}
+	if flutterSDKPackages[name] && n >= 2 && parts[n-1] == name &&
+		(parts[n-2] == "packages" || n >= 4 && parts[n-4] == "bin" && parts[n-3] == "cache" && parts[n-2] == "pkg") {
+		return true
+	}
+	return false
+}
+
+// Limits of dirDigest: a path dependency larger than this is refused rather than hashed on every selection.
+const (
+	maxDigestFiles = 20000
+	maxDigestBytes = 256 << 20
+)
+
+// dirDigest hashes the relative path and contents of every regular file under dir, skipping .dart_tool, .git and build.
+// A symbolic link, an unreadable entry or a tree over the limits is an error.
+func dirDigest(dir string) (string, error) {
+	h := sha256.New()
+	files, total := 0, int64(0)
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p != dir && (d.Name() == ".dart_tool" || d.Name() == ".git" || d.Name() == "build") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%s is not a regular file", p)
+		}
+		files++
+		if files > maxDigestFiles {
+			return fmt.Errorf("more than %d files", maxDigestFiles)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		total += int64(len(b))
+		if total > maxDigestBytes {
+			return fmt.Errorf("more than %d bytes", maxDigestBytes)
+		}
+		rel, _ := filepath.Rel(dir, p)
+		sum := sha256.Sum256(b)
+		fmt.Fprintf(h, "%s\x00%x\n", filepath.ToSlash(rel), sum)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // EnvParts builds the interpreter/package lines and runner-config file digests for package pkgDir.
-func EnvParts(dartProbe Probe, flutterProbe *Probe, root, pkgDir string, pc *PackageConfig, t tree.Tree) ([]string, map[string]string) {
+func EnvParts(dartProbe Probe, flutterProbe *Probe, root, pkgDir string, pc *PackageConfig, t tree.Tree) ([]string, map[string]string, error) {
 	interp := []string{
 		"os=" + dartProbe.OS,
 		"arch=" + dartProbe.Arch,
@@ -383,7 +506,11 @@ func EnvParts(dartProbe Probe, flutterProbe *Probe, root, pkgDir string, pc *Pac
 	if opts := os.Getenv("DART_VM_OPTIONS"); opts != "" {
 		interp = append(interp, "env:DART_VM_OPTIONS="+opts)
 	}
-	interp = append(interp, pc.FingerprintLines(root)...)
+	pkgs, err := pc.FingerprintLines(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	interp = append(interp, pkgs...)
 
 	files := map[string]string{}
 	if t != nil {
@@ -428,7 +555,7 @@ func EnvParts(dartProbe Probe, flutterProbe *Probe, root, pkgDir string, pc *Pac
 			}
 		}
 	}
-	return interp, files
+	return interp, files, nil
 }
 
 // Fingerprint computes the environment fingerprint for Dart/Flutter package pkgDir at tree t (docs/dynamic-layer.md §14.5).
@@ -440,6 +567,9 @@ func Fingerprint(dartProbe Probe, flutterProbe *Probe, root, pkgDir string, t tr
 	if err != nil {
 		return "", nil, err
 	}
-	interp, files := EnvParts(dartProbe, flutterProbe, root, pkgDir, pc, t)
+	interp, files, err := EnvParts(dartProbe, flutterProbe, root, pkgDir, pc, t)
+	if err != nil {
+		return "", nil, err
+	}
 	return dynamic.Fingerprint(CollectorID, interp, files), pc, nil
 }

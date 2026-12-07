@@ -91,11 +91,10 @@ See [C and C++](ecosystems/cpp.md#addressing-units-in-bgraphtoml).
 For Dart, use a test file, a glob over test files, a package directory, or a whole-package ID such as
 `<dart-all-tests:packages/core>`. See [Dart](ecosystems/dart.md#addressing-units-in-bgraphtoml).
 
-For Zig, use a project directory, a test root's directory, or an exact ID such as `zig:packages/core::test:src/math_test.zig`
-(`zig:packages/core::all` for an opaque project). See [Zig](ecosystems/zig.md#addressing-units-in-bgraphtoml).
-
 For Elixir, use a test file, a glob over test files, a Mix project directory, or a whole-project ID such as
 `<elixir-all-tests:apps/core>`. See [Elixir](ecosystems/elixir.md#addressing-units-in-bgraphtoml).
+For Zig, use a project directory, a test root's directory, or an exact ID such as `zig:packages/core::test:src/math_test.zig`
+(`zig:packages/core::all` for an opaque project). See [Zig](ecosystems/zig.md#addressing-units-in-bgraphtoml).
 
 A target that matches no test unit of the current tree (a mistyped or stale directory, a package without tests, a glob
 that matches no unit's file) is a configuration error: when the rule matches a changed file, the selection is `full`
@@ -388,3 +387,21 @@ runs a tag-only file.
 argument placement as `bgraph record`, and merge `[runner_env]` into `Command.Env` (and `ShellLine`). Pass `--no-runner-args`
 (`CommandOptions.NoRunnerArgs` in Go, `no_runner_args: true` in MCP `test_commands`) when a caller injects its own flags and
 wants raw runner commands without them.
+
+Placement details:
+
+- `go`: arguments from `-args`, `--args` or `--` on go to the test binary, so they come after the package list.
+- `dotnet`: a `--filter` is combined with the class layer's filter (`(yours)&(classes)`). A narrowed project with no
+  affected class is only built, and that `dotnet build` keeps only the switches build accepts (`-c`, `-f`, `-r`,
+  `-a`/`--arch`, `--os`, `-v`, `-p:`, `--no-restore`, MSBuild switches...).
+- `maven`: with a `-Dtest` of your own (in `[runner_args]` or `MAVEN_ARGS`), the class layer does not add its class list;
+  narrowed modules run with your `-Dtest`.
+- `gradle`: `--tests` is an option of the test task, so it is repeated after every `:<project>:test` task (not after the
+  `testClasses` task of a project with no affected class). Gradle requires both the command-line `--tests` patterns and
+  the class layer's build-script filter to match a test, so both narrowings apply.
+- `cargo`: target selectors (`--lib`, `--bins`, `--all-targets`...) are left out of the separate `cargo test --doc` command.
+- `ctest`: arguments after `--` go to the test executables (CTest 4.4 or later). `meson`: they are passed as
+  `--test-args`.
+- `dart`, `flutter`: all arguments go before the test paths (these runners have no pass-through).
+- `mix`: all arguments go before the test paths (`mix test` has no pass-through), on whole-project commands too.
+- `zig-build`, `zig-test`: arguments go after the build step or the test file (`zig build test <args>`, `zig test <file> <args>`).

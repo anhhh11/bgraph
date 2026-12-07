@@ -3,9 +3,12 @@ package selector_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/eco/cpp"
@@ -184,7 +187,7 @@ func TestOrphanConfigUnresolvedFallback(t *testing.T) {
 			},
 			Unresolved: []model.Unresolved{{
 				File: "app/broken.cfg", Spec: "broken.cfg", Class: model.UnresolvedUnknown,
-				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable",
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable", WidenOrphan: true, Eco: "stub",
 			}},
 		})
 		if res.Selection.Scope != model.TierModule {
@@ -215,7 +218,7 @@ func TestOrphanConfigUnresolvedFallback(t *testing.T) {
 			},
 			Unresolved: []model.Unresolved{{
 				File: "app/broken.cfg", Spec: "manifest", Class: model.UnresolvedUnknown,
-				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "manifest unreadable",
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "manifest unreadable", WidenOrphan: true, Eco: "stub",
 			}},
 		})
 		if res.Selection.Scope != model.TierModule || len(res.Selection.Tests) != 2 {
@@ -237,7 +240,7 @@ func TestOrphanConfigUnresolvedFallback(t *testing.T) {
 			},
 			Unresolved: []model.Unresolved{{
 				File: "<untagged:app>", Spec: "manifest", Class: model.UnresolvedUnknown,
-				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "untagged module error",
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "untagged module error", WidenOrphan: true, Eco: "stub",
 			}},
 		})
 		if res.Selection.Scope != model.TierModule {
@@ -294,7 +297,7 @@ func TestOrphanConfigUnresolvedFallback(t *testing.T) {
 			},
 			Unresolved: []model.Unresolved{{
 				File: "app/broken.cfg", Spec: "broken.cfg", Class: model.UnresolvedUnknown,
-				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable",
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable", WidenOrphan: true, Eco: "stub",
 			}},
 		})
 		if res.Selection.Scope != model.TierGraph {
@@ -302,6 +305,60 @@ func TestOrphanConfigUnresolvedFallback(t *testing.T) {
 		}
 		if len(res.Selection.Tests) != 1 || res.Selection.Tests[0].Unit != "app/a.test" {
 			t.Fatalf("tests = %+v, want only [app/a.test]", res.Selection.Tests)
+		}
+	})
+
+	// A Python noxfile.py/setup.py with a dynamic import (RoleConfig, nothing depends on it, ScopeDir ".") must not widen to
+	// the whole repo: only Unresolveds that opt in (WidenOrphan) use the fallback.
+	t.Run("orphan config without WidenOrphan does not widen", func(t *testing.T) {
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    baseUnits,
+			Edges:    []model.Edge{refEdge},
+			Roles: map[string]model.Role{
+				"app/broken.cfg":   model.RoleConfig,
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Unresolved: []model.Unresolved{{
+				File: "app/broken.cfg", Spec: "importlib", Class: model.UnresolvedDynamic,
+				ScopeTier: model.TierModule, ScopeDir: ".", Detail: "dynamic import",
+			}},
+		})
+		if res.Selection.Scope != model.TierNone || len(res.Selection.Tests) != 0 {
+			t.Fatalf("scope = %s, tests = %+v; want none with 0 tests", res.Selection.Scope, res.Selection.Tests)
+		}
+	})
+
+	// The fallback widens to the reporting ecosystem's units only: another ecosystem's unit in the same directory stays out.
+	t.Run("orphan fallback is restricted to its ecosystem", func(t *testing.T) {
+		units := append(slices.Clone(baseUnits), model.TestUnit{Eco: "py", ID: "app/test_x.py", Project: "app", Files: []string{"app/test_x.py"}})
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    units,
+			Edges:    []model.Edge{refEdge},
+			Roles: map[string]model.Role{
+				"app/broken.cfg":   model.RoleConfig,
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Unresolved: []model.Unresolved{{
+				File: "app/broken.cfg", Spec: "broken.cfg", Class: model.UnresolvedUnknown,
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable", WidenOrphan: true, Eco: "stub",
+			}},
+		})
+		var got []string
+		for _, st := range res.Selection.Tests {
+			got = append(got, st.Unit)
+		}
+		if !slices.Equal(got, []string{"app/a.test", "app/b.test"}) {
+			t.Fatalf("tests = %v, want [app/a.test app/b.test] (no py unit)", got)
 		}
 	})
 }
@@ -395,9 +452,11 @@ func TestParallelAnalyzeDeterminism(t *testing.T) {
 }
 
 type errEco struct {
-	name string
-	err  error
-	wait bool
+	name  string
+	err   error
+	wait  bool          // block until the context is cancelled
+	delay time.Duration // sleep before returning
+	panic string        // panic with this value
 }
 
 func (e errEco) Name() string    { return e.name }
@@ -407,28 +466,78 @@ func (e errEco) Analyze(ctx context.Context, _ tree.Tree, _ eco.Scanner) (*eco.A
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
+	if e.delay > 0 {
+		time.Sleep(e.delay)
+	}
+	if e.panic != "" {
+		panic(e.panic)
+	}
 	return &eco.Analysis{Roles: map[string]model.Role{}}, e.err
 }
 func (e errEco) ClassifyChange(string, tree.Tree, tree.Tree, *eco.Analysis) ([]model.Widening, bool) {
 	return nil, false
 }
 
-func TestParallelAnalyzeErrorPrecedence(t *testing.T) {
+func runErrEcos(t *testing.T, ecos ...eco.Ecosystem) model.Selection {
+	t.Helper()
 	tr := tree.NewMapTree(map[string]string{"a.txt": "1"})
 	res := selector.Run(context.Background(), selector.Input{
 		Base: "b", Head: "h", BaseTree: tr, HeadTree: tr,
 		Changed: []selector.Changed{{Path: "a.txt", Status: 'M', OldMode: "100644", NewMode: "100644"}},
-		Ecos: []eco.Ecosystem{
-			errEco{name: "slow", wait: true},
-			errEco{name: "boom", err: errors.New("broken analyzer")},
-		},
+		Ecos:    ecos,
 		Scanner: scancache.New(),
 	})
 	if res.Selection.Scope != model.TierFull || len(res.Selection.Widening) == 0 {
 		t.Fatalf("expected TierFull error widening, got %+v", res.Selection)
 	}
-	if !strings.Contains(res.Selection.Widening[0].Detail, "broken analyzer") {
-		t.Fatalf("expected non-cancel root error, got %q", res.Selection.Widening[0].Detail)
+	return res.Selection
+}
+
+// TestParallelAnalyzeErrorPrecedence: a failing analyzer cancels the jobs after it, whatever the worker count (a slow
+// analyzer that only returns once cancelled must not hang the selection even with one or two workers).
+func TestParallelAnalyzeErrorPrecedence(t *testing.T) {
+	for _, workers := range []int{1, 2, 4} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			defer selector.SetAnalyzeWorkers(workers)()
+			sel := runErrEcos(t,
+				errEco{name: "boom", err: errors.New("broken analyzer")},
+				errEco{name: "slow", wait: true},
+			)
+			if got := sel.Widening[0].Detail; got != "boom (base): broken analyzer" {
+				t.Fatalf("detail = %q, want the first failing job", got)
+			}
+		})
+	}
+}
+
+// TestParallelAnalyzeFirstFailureInOrder: when several analyzers fail, the reported error is the first in sequential
+// order (ecosystem order, base before head), even when a later one fails first.
+func TestParallelAnalyzeFirstFailureInOrder(t *testing.T) {
+	for _, workers := range []int{1, 2, 4} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			defer selector.SetAnalyzeWorkers(workers)()
+			for range 5 {
+				sel := runErrEcos(t,
+					errEco{name: "late", err: errors.New("late failure"), delay: 20 * time.Millisecond},
+					errEco{name: "early", err: errors.New("early failure")},
+				)
+				if got := sel.Widening[0].Detail; got != "late (base): late failure" {
+					t.Fatalf("detail = %q, want the failure of the first ecosystem", got)
+				}
+			}
+		})
+	}
+}
+
+// TestParallelAnalyzePanicIsAnError: a panicking analyzer is that job's error (full scope), not a crash of the process.
+func TestParallelAnalyzePanicIsAnError(t *testing.T) {
+	sel := runErrEcos(t,
+		errEco{name: "ok"},
+		errEco{name: "crash", panic: "nil map write"},
+	)
+	got := sel.Widening[0].Detail
+	if !strings.HasPrefix(got, "crash (base): panic: nil map write") || !strings.Contains(got, "goroutine") {
+		t.Fatalf("detail = %q, want the panic with its stack", got)
 	}
 }
 

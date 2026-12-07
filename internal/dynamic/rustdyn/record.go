@@ -34,7 +34,7 @@ func newMapper(root string, t tree.Tree) *mapper {
 }
 
 func (m *mapper) rel(abs string) string {
-	abs = filepath.ToSlash(abs)
+	abs = repoRoots{root: m.root, real: m.real}.canon(abs) // a path through another spelling of the root
 	for _, r := range []string{m.root, m.real} {
 		if r == "" {
 			continue

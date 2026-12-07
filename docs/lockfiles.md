@@ -48,7 +48,10 @@ project (workspace member). The **closure** of a project is everything reachable
 dependencies, through workspace links and path dependencies, including dev, build, optional and target-specific ones
 (Cargo records the union of every kind, target and feature; for uv and poetry every extra and dependency group is
 included and markers are not evaluated). Two closures are equal when the same packages, compared by their full lockfile
-entry (version, integrity, source, resolution...), are reached through the same edges.
+entry (version, integrity, source, resolution...), are reached through the same edges. The comparison is structural:
+two copies of one package (npm installs a package once per nested `node_modules` that needs it) are compared with
+their own dependencies, so swapping which copy depends on which version is a change even though the set of packages
+and edges is the same.
 
 Effect of a changed closure:
 

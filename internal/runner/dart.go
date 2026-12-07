@@ -68,7 +68,10 @@ func dartCommands(tests []model.SelectedTest, opt Options) []Command {
 	var cmds []Command
 	for _, k := range keys {
 		g := groups[k]
-		preDash, postDash := splitAtToken(g.rArgs, "--")
+		// dart test and flutter test have no pass-through: every argument after `--` is a test path (package:args rest).
+		// runner_args therefore all go before the test paths; a `--` among them only ends option parsing, and the paths
+		// that follow stay paths.
+		preDash, postDash := g.rArgs, []string(nil)
 		env := mergeEnv(g.rEnv)
 		prefix := append([]string{g.runner, "test"}, preDash...)
 		wholeArgv := append(slices.Clone(prefix), postDash...)

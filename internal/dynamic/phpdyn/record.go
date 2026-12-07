@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/qxbao/bgraph/internal/dynamic"
+	"github.com/qxbao/bgraph/internal/pathx"
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
@@ -51,7 +52,8 @@ func (m *mapper) rel(abs string) string {
 			return path.Clean(abs[len(r)+1:])
 		}
 	}
-	if ev, err := filepath.EvalSymlinks(filepath.FromSlash(abs)); err == nil && filepath.ToSlash(ev) != abs {
+	// Another spelling of the root (a symlinked directory, a Windows 8.3 short name), also for a file gone since.
+	if ev := filepath.ToSlash(pathx.Real(filepath.FromSlash(abs))); ev != abs && filepath.IsAbs(filepath.FromSlash(abs)) {
 		return m.rel(filepath.ToSlash(ev))
 	}
 	return ""
@@ -512,4 +514,34 @@ func MultiOperand(r string) string {
 		return "the runner's version is unknown"
 	}
 	return fmt.Sprintf("%s accepts one test operand", r)
+}
+
+// InterruptedReason prefixes the incomplete reason of a test-file record whose shared-state check (SharedStateTaint) could not
+// be done: the recording was interrupted before every test file ran, and the record read files outside the repository that a
+// test file which did not run may write, or the record was kept by a resumed recording and not checked again against a file
+// written in it. A resumed recording runs such a test file again.
+const InterruptedReason = "shared state not checked (recording interrupted): "
+
+// InterruptedTaint marks incomplete the file records of an interrupted recording whose processes read files outside the
+// repository: a test file that did not run may write one of them (SharedStateTaint only sees writers that ran). outs and recs
+// are parallel.
+func InterruptedTaint(outs []Outcome, recs []dynamic.Record) []dynamic.Record {
+	for i, o := range outs {
+		if i >= len(recs) || len(o.OutsideRead) == 0 {
+			continue
+		}
+		recs[i] = Unchecked(recs[i], "reads "+filepath.ToSlash(o.OutsideRead[0])+" outside the repository", recs[i].Recorded)
+	}
+	return recs
+}
+
+// Unchecked returns r marked incomplete with InterruptedReason + why, recorded at t (a stored record a resumed recording kept
+// but could not check again: re-stored with a newer time, it replaces the old one).
+func Unchecked(r dynamic.Record, why string, t time.Time) dynamic.Record {
+	why = InterruptedReason + why
+	if r.Incomplete != "" {
+		why = r.Incomplete + "; " + why
+	}
+	r.Complete, r.Incomplete, r.Recorded = false, why, t
+	return r
 }

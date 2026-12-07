@@ -2,6 +2,8 @@ package bgraph
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -48,17 +50,20 @@ type RecordOptions struct {
 	// Out: write the records to this JSONL file (to import elsewhere with ImportRecords) instead of the state directory.
 	Out string
 	// Env: extra environment variables for the test processes (e.g. PYTHONPATH=<checkout>/src so that a worktree's sources
-	// shadow an editable install of another checkout). They are not part of the environment fingerprint.
+	// shadow an editable install of another checkout). They are not part of the environment fingerprint; records carry a hash
+	// of them (RunEnv) so that Resume keeps only records made with the same Env.
 	Env []string
 	// BuildArgs: extra Maven/Gradle arguments of the JVM recording build (e.g. -Dmaven.repo.local=...), or extra arguments of
 	// `dotnet build` / `dotnet test` of the .NET recording (e.g. -c Release).
 	BuildArgs []string
 	// KeepLogs keeps the JVM collector logs (for debugging; they are removed by default).
 	KeepLogs bool
-	// Resume (Python, Node, Ruby, PHP, Go, Rust, Dart, Elixir): do not run again the units or test functions whose stored record (in the state
-	// directory, or Out) is still current at the recorded tree: same environment and collector, passed, dependencies unchanged.
-	// Their records stay as they are. With a recording cancelled midway (whose finished records are stored), the next Resume run
-	// only runs what is left.
+	// Resume (Python, Node, Ruby, PHP, Go, Rust, Dart, Elixir): do not run again the units or test functions whose stored
+	// record (in the state directory, or Out) is still current at the recorded tree: same environment and collector, passed,
+	// dependencies unchanged; for Python, Node, Ruby and PHP also the same Env and a recorded tree with exactly the file
+	// paths of the working tree (a file added since could be picked up by a new run; Go and Rust check the source files of
+	// the recorded package directories and put Env in their environment fingerprint). Their records stay as they are. With a
+	// recording cancelled midway (whose finished records are stored), the next Resume run only runs what is left.
 	Resume bool
 	// ShardIndex and ShardTotal partition candidate test units deterministically across parallel CI recorders (1-based: 1 <= ShardIndex <= ShardTotal;
 	// both 0 means no sharding). Every matching unit belongs to exactly one shard.
@@ -186,16 +191,21 @@ func (ix *Index) nodeRecordUnits(an *analyzed) ([]nodedyn.Unit, []string) {
 	return out, skipped
 }
 
-// recordEcos returns the ecosystems Record records.
-func recordEcos(opt RecordOptions, rf *rules.File, an *analyzed) ([]string, error) {
+// errEcoUnavailable marks a recording error of an ecosystem whose toolchain cannot record (missing tool or component): an
+// ecosystem picked only because the repository has its test units is then skipped with a warning instead of failing Record.
+var errEcoUnavailable = errors.New("cannot record here")
+
+// recordEcos returns the ecosystems Record records, and whether they were requested (--eco or [dynamic_layer] ecosystems)
+// rather than picked from the test units of the working tree.
+func recordEcos(opt RecordOptions, rf *rules.File, an *analyzed) ([]string, bool, error) {
 	if opt.Eco != "" {
 		if !dynamic.Supported(opt.Eco) {
-			return nil, fmt.Errorf("ecosystem %q has no dynamic layer", opt.Eco)
+			return nil, true, fmt.Errorf("ecosystem %q has no dynamic layer", opt.Eco)
 		}
-		return []string{opt.Eco}, nil
+		return []string{opt.Eco}, true, nil
 	}
 	if rf != nil && len(rf.Dynamic.Ecosystems) > 0 {
-		return rf.Dynamic.Ecosystems, nil
+		return rf.Dynamic.Ecosystems, true, nil
 	}
 	var ecos []string
 	for _, e := range rules.DynamicEcosystems {
@@ -206,7 +216,7 @@ func recordEcos(opt RecordOptions, rf *rules.File, an *analyzed) ([]string, erro
 			}
 		}
 	}
-	return ecos, nil
+	return ecos, false, nil
 }
 
 // Record runs every test unit of the working tree in its own process (tree) with the collector of its ecosystem and stores the
@@ -259,18 +269,20 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 		}
 		keep = pat.Match
 	}
-	ecos, err := recordEcos(opt, rf, an)
+	ecos, requested, err := recordEcos(opt, rf, an)
 	if err != nil {
 		return sum, err
 	}
 	sum.Commit = head
 	now := time.Now()
 	stores := map[string][]dynamic.Record{}
+	runEnv, paths := opt.callerEnvKey(), pathsKey(wt)
 	var all []dynamic.Record
 	totalMatched := 0
-	// stopped: ctx was cancelled; the records made so far (an ecosystem may hand back those of the units that finished) are
-	// stored and the cancellation is returned.
+	// stopped: ctx was cancelled or an ecosystem failed; the records made so far are stored and the error is returned (a
+	// cancelled ecosystem may hand back the records of the units that finished; a failed one hands back none).
 	var stopped error
+	var unavailable error // the first ecosystem skipped for its toolchain (not requested)
 	for _, e := range ecos {
 		ecoKeep := keep
 		if opt.ShardTotal > 0 {
@@ -291,12 +303,26 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 		}
 		var recs []dynamic.Record
 		var skipped []string
+		reused := sum.Reused
 		recs, skipped, err = ix.recordWithRunners(ctx, e, opt, rf, an, wt, head, now, ecoKeep, &sum)
 		sum.Skipped = append(sum.Skipped, skipped...)
 		if err != nil && ctx.Err() == nil {
-			return sum, err
+			if !requested && errors.Is(err, errEcoUnavailable) {
+				// Picked only because the repository has its test units: a missing toolchain skips it, as if not asked for.
+				sum.Warnings = append(sum.Warnings, fmt.Sprintf("%s skipped (not requested; record it with --eco %s or [dynamic_layer] ecosystems): %v", e, e, err))
+				if unavailable == nil {
+					unavailable = err
+				}
+				continue
+			}
+			// A failed ecosystem stores nothing of its own; the records of the ecosystems before it are stored below.
+			recs = nil
 		}
-		if len(recs) > 0 {
+		for i := range recs {
+			recs[i].RunEnv, recs[i].Paths = runEnv, paths
+		}
+		// An ecosystem whose every unit Resume kept has no new record but is still recorded (its store holds them).
+		if len(recs) > 0 || sum.Reused > reused {
 			sum.Ecos = append(sum.Ecos, e)
 			stores[e] = recs
 			all = append(all, recs...)
@@ -323,6 +349,9 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 			}
 			sum.Elapsed = time.Since(t0)
 			return sum, nil
+		}
+		if unavailable != nil {
+			return sum, unavailable // nothing else was recorded: the skip is the answer
 		}
 		return sum, errors.New("no test unit to record")
 	}
@@ -359,6 +388,9 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 		for _, e := range sum.Ecos {
 			p := dynamic.StorePath(ix.stateDir, e)
 			paths = append(paths, p)
+			if len(stores[e]) == 0 {
+				continue // every unit kept by Resume: the store is already current
+			}
 			w, aerr := dynamic.Add(p, stores[e])
 			sum.Warnings = append(sum.Warnings, w...)
 			if aerr != nil && err == nil {
@@ -387,6 +419,47 @@ func (ix *Index) resumeRecords(opt RecordOptions, eco string) []dynamic.Record {
 	return old
 }
 
+// resumable returns the units of current (dynamic.Current's records of one environment) whose record a resumed recording may
+// keep without running the unit again (Python, Node, Ruby, PHP):
+//   - made under the same caller environment (RecordOptions.Env, RunEnv), which the environment fingerprint leaves out;
+//   - made in a tree with exactly the paths of wt (Paths). dynamic.Current only checks the files a record lists; a file added
+//     since (a conftest.py on a test's path, a Jest __mocks__ file, a file in a directory a Ruby unit lists, a PHP file found
+//     by a glob) could be picked up by a new run and become a dependency the old record lacks. With the same paths no such
+//     file exists, and a changed or removed dependency fails dynamic.Current.
+func resumable(opt RecordOptions, wt tree.Tree, current map[string]dynamic.Record) map[string]dynamic.Record {
+	if len(current) == 0 {
+		return current
+	}
+	runEnv, paths := opt.callerEnvKey(), pathsKey(wt)
+	out := map[string]dynamic.Record{}
+	for unit, r := range current {
+		if r.RunEnv == runEnv && r.Paths == paths {
+			out[unit] = r
+		}
+	}
+	return out
+}
+
+// pathsKey is a digest of the paths of t (files, sorted), stored in records as Paths.
+func pathsKey(t tree.Tree) string {
+	h := sha256.New()
+	for _, p := range t.Files() {
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// callerEnvKey identifies the caller's extra environment (Env) of the unit processes: "" for none, else a hash of the
+// variables in order (a later duplicate overrides an earlier one).
+func (o RecordOptions) callerEnvKey() string {
+	if len(o.Env) == 0 {
+		return ""
+	}
+	h := sha256.Sum256([]byte(strings.Join(o.Env, "\x00")))
+	return hex.EncodeToString(h[:])
+}
+
 // recordPython records the Python units (docs/dynamic-layer.md §4).
 func (ix *Index) recordPython(ctx context.Context, opt RecordOptions, rf *rules.File, an *analyzed, wt tree.Tree, head string,
 	now time.Time, keep func(string) bool, sum *RecordSummary) ([]dynamic.Record, []string, error) {
@@ -408,7 +481,7 @@ func (ix *Index) recordPython(ctx context.Context, opt RecordOptions, rf *rules.
 	env := mixEnv(pydyn.Fingerprint(collector, in.Lines, wt), opt.runnerKey)
 	sum.Env = env
 	if opt.Resume {
-		current := dynamic.Current(ix.resumeRecords(opt, python.Name), python.Name, env, collector, wt)
+		current := resumable(opt, wt, dynamic.Current(ix.resumeRecords(opt, python.Name), python.Name, env, collector, wt))
 		var todo []pydyn.Unit
 		for _, u := range units {
 			if _, ok := current[u.ID]; ok {
@@ -503,7 +576,7 @@ func (ix *Index) recordNode(ctx context.Context, opt RecordOptions, rf *rules.Fi
 	env := mixEnv(nodedyn.Fingerprint(collector, probe, installed, wt), opt.runnerKey)
 	sum.Env = env
 	if opt.Resume {
-		current := dynamic.Current(ix.resumeRecords(opt, node.Name), node.Name, env, collector, wt)
+		current := resumable(opt, wt, dynamic.Current(ix.resumeRecords(opt, node.Name), node.Name, env, collector, wt))
 		var todo []nodedyn.Unit
 		for _, u := range units {
 			if _, ok := current[u.ID]; ok {
@@ -571,6 +644,8 @@ func reasonKey(why string) string {
 		"reads Flutter assets or goldens (unobserved by Dart VM coverage): ", "executed untracked repository file ",
 		"missing coverage canary for ", "missing test suite canary for ", "empty LCOV coverage report for ",
 		"non-VM test platform ", "uncertain scan of ", "escaped import URI (unobserved by Dart VM coverage): ",
+		"reads sources or goldens through package:", "coverage:ignore markers hide lines from coverage: ", "prepare package ",
+		"cannot read dependency ", "missing coverage report ", "malformed LCOV ", "parse VM coverage JSON", "malformed VM coverage ",
 		"unverified external package ",
 		"uses unobserved I/O (", "uses unobserved native/port I/O (", "uses dynamic code loading (", "uses dynamic code/priv loading (",
 		"opened external port or OS command: ", "unmapped BEAM module ", "loaded untracked repository file ",
@@ -677,18 +752,21 @@ type DynamicStatus struct {
 	Eco string `json:"eco"`
 	// Enabled: eco is in bgraph.toml [dynamic_layer] ecosystems (the configuration in effect, local file included): selections
 	// narrow it by default, so missing or stale records cost narrowing.
-	Enabled    bool           `json:"enabled"`
-	Store      string         `json:"store"`
-	Records    int            `json:"records"`
-	Units      int            `json:"units"`       // distinct units with a record
-	TestUnits  int            `json:"test_units"`  // units of the ecosystem in the working tree
-	CurrentEnv int            `json:"current_env"` // records made in the current environment
-	Usable     int            `json:"usable"`      // usable at HEAD (complete, passed, current env and collector, deps equal at HEAD)
-	Unusable   map[string]int `json:"unusable"`    // why the current-environment records are not usable at HEAD
-	Reasons    map[string]int `json:"reasons"`     // incomplete reasons over all records
-	Env        string         `json:"env,omitempty"`
-	EnvError   string         `json:"env_error,omitempty"`
-	Warnings   []string       `json:"warnings,omitempty"`
+	Enabled    bool   `json:"enabled"`
+	Store      string `json:"store"`
+	Records    int    `json:"records"`
+	Units      int    `json:"units"`       // distinct units with a record
+	TestUnits  int    `json:"test_units"`  // units of the ecosystem in the working tree
+	CurrentEnv int    `json:"current_env"` // records made in the current environment
+	Usable     int    `json:"usable"`      // usable at HEAD (complete, passed, current env and collector, deps equal at HEAD)
+	// UsableUnknown: the records were not checked against HEAD (RepoStatus could not analyze HEAD or probe the environment in
+	// time, see EnvError), so Usable and CurrentEnv are not counted: 0 does not mean the records are unusable.
+	UsableUnknown bool           `json:"usable_unknown,omitempty"`
+	Unusable      map[string]int `json:"unusable"` // why the current-environment records are not usable at HEAD
+	Reasons       map[string]int `json:"reasons"`  // incomplete reasons over all records
+	Env           string         `json:"env,omitempty"`
+	EnvError      string         `json:"env_error,omitempty"`
+	Warnings      []string       `json:"warnings,omitempty"`
 }
 
 // DynamicStatus reports the Python record store (see DynamicStatusOf).
@@ -698,6 +776,15 @@ func (ix *Index) DynamicStatus(ctx context.Context) (DynamicStatus, error) {
 
 // DynamicStatusOf reports the record store of ecosystem eco: records, how many are usable at HEAD, incomplete reasons.
 func (ix *Index) DynamicStatusOf(ctx context.Context, eco string) (DynamicStatus, error) {
+	return ix.dynamicStatusOf(ctx, eco, statusHint{})
+}
+
+// statusHint carries probe results the caller already has, so dynamicStatusOf does not run the toolchain again.
+type statusHint struct {
+	dotnetSDK []string // dotnetdyn.SDK output (no environment overrides)
+}
+
+func (ix *Index) dynamicStatusOf(ctx context.Context, eco string, hint statusHint) (DynamicStatus, error) {
 	st := DynamicStatus{Eco: eco, Unusable: map[string]int{}, Reasons: map[string]int{}}
 	if !dynamic.Supported(eco) {
 		return st, fmt.Errorf("ecosystem %q has no dynamic layer", eco)
@@ -728,6 +815,11 @@ func (ix *Index) DynamicStatusOf(ctx context.Context, eco string) (DynamicStatus
 				st.TestUnits++
 			}
 		}
+	}
+	if len(recs) == 0 && st.TestUnits == 0 && !st.Enabled {
+		// Nothing recorded, nothing to record, not enabled: the environment would not be reported, so do not probe for it
+		// (`dynamic status` without --eco asks every ecosystem; a slow or hung toolchain must not cost it anything).
+		return st, nil
 	}
 	// envOf returns the current environment of a record's unit: one per ecosystem, except PHP (one per project's vendor directory).
 	var envOf func(unit string) string
@@ -760,7 +852,13 @@ func (ix *Index) DynamicStatusOf(ctx context.Context, eco string) (DynamicStatus
 		st.EnvError = envErr
 		envOf = func(unit string) string { return envs[unit] }
 	} else {
-		env, c, err := ix.ecoEnv(ctx, eco, an.Rules, ht)
+		var env, c string
+		var err error
+		if eco == dotnetdyn.Eco && hint.dotnetSDK != nil {
+			env, c = dotnetdyn.Fingerprint(hint.dotnetSDK, nil, ht), dotnetdyn.CollectorID // as dotnetEnv, without rerunning dotnet
+		} else {
+			env, c, err = ix.ecoEnv(ctx, eco, an.Rules, ht)
+		}
 		if err != nil {
 			st.EnvError = err.Error()
 		}

@@ -85,7 +85,7 @@ func runImpact(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	defer ix.Close()
+	defer closeIndex(ix, stderr)
 
 	res, err := ix.ImpactPreview(ctx, bgraph.ImpactOptions{
 		Files:   fs.Args(),

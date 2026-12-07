@@ -44,7 +44,8 @@ func waitChildDead(t *testing.T, pidFile string) {
 func TestKillTreeKillsChildProcessesOnTimeoutAndCancel(t *testing.T) {
 	root := t.TempDir()
 	script := filepath.Join(t.TempDir(), "fake-dart.sh")
-	body := "#!/bin/sh\nsleep 60 &\necho $! > \"$BGRAPH_TEST_CHILD_PID\"\nwait\n"
+	// The prepare step (`dart run test --version`) succeeds at once; the test run hangs with a child process.
+	body := "#!/bin/sh\n[ \"$1\" = run ] && exit 0\nsleep 60 &\necho $! > \"$BGRAPH_TEST_CHILD_PID\"\nwait\n"
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}

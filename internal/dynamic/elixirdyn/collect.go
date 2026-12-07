@@ -204,6 +204,9 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 		go func() {
 			defer wg.Done()
 			for i := range idx {
+				if ctx.Err() != nil {
+					continue
+				}
 				u := units[i]
 				var o Outcome
 				if cerr := compileErrByProj[cleanProject(u.Project)]; cerr != "" {
@@ -211,27 +214,29 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 				} else {
 					o = runOne(ctx, opt, u, scriptPath, filepath.Join(dir, "u"+strconv.Itoa(i)))
 				}
-				if ctx.Err() != nil && o.Err == "" && o.Report == nil {
-					continue
-				}
 				mu.Lock()
 				out[i] = o
-				finished[i] = true
+				// A run that ends after ctx is done may have been killed by the cancellation: do not store it as finished.
+				finished[i] = ctx.Err() == nil
 				done++
-				d := done
-				mu.Unlock()
-				if opt.Progress != nil {
-					opt.Progress(d, len(units), o)
+				// Report only finished runs: a unit cut short by the cancellation is not stored, so it is not reported as failed.
+				if opt.Progress != nil && finished[i] {
+					opt.Progress(done, len(units), o)
 				}
+				mu.Unlock()
 			}
 		}()
 	}
-send:
 	for i := range units {
+		if ctx.Err() != nil {
+			break
+		}
 		select {
 		case idx <- i:
 		case <-ctx.Done():
-			break send
+		}
+		if ctx.Err() != nil {
+			break
 		}
 	}
 	close(idx)

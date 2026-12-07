@@ -50,8 +50,8 @@ net: a unit the static graph reaches through ordinary edges is never removed.
 Selected = S_precise ∪ { t ∈ S_widened \ S_precise : not (record(t) usable AND Dep(t) ∩ Changed = ∅) }
 ```
 
-(The JVM and .NET class layers, the Ruby method layer, the PHP test-file layer, the Go test-function layer, the Rust
-test-function layer, the Dart/Flutter test-file layer and the Elixir test-file layer are the exceptions: they narrow precise units, see
+(The JVM and .NET class layers, the Ruby method layer, the PHP test-file layer, the Go and Rust test-function layers,
+the Dart/Flutter test-file layer and the Elixir test-file layer are the exceptions: they narrow precise units, see
 [9.1](#91-what-is-narrowed), [10.1](#101-what-is-narrowed), [11.1](#111-what-is-narrowed), [12.1](#121-what-is-narrowed),
 [13.1](#131-what-is-narrowed), [14.1](#141-what-is-narrowed) and [15.1](#151-what-is-narrowed).)
 
@@ -482,7 +482,11 @@ refused by [2](#2-when-narrowing-is-allowed).
 ecosystems (collector ID `node-hook-1` / `node-hook-1+trust-native`). `--node` and `Options.Node` override the
 executable. `bgraph record` records the ecosystems of `[dynamic_layer] ecosystems`, else every ecosystem with test units
 (`--eco` to pick one; Node default `--jobs` is a quarter of the CPUs). Records of each ecosystem go to their own store
-(`dynamic/node.jsonl`).
+(`dynamic/node.jsonl`). An ecosystem picked only for its test units whose toolchain cannot record (Rust without cargo,
+rustc or `llvm-tools`, or with rustflags bgraph cannot reproduce; Dart/Flutter without `dart` or `flutter`; Elixir
+without `elixir` or `mix`) is skipped with a warning; requested (`--eco` or
+`ecosystems`), it fails the recording after the records of the ecosystems before it are stored. Any other failure also
+stores those records first.
 
 The runner's JS entry point is the `bin` of `vitest` / `jest` / `mocha` / `ava` found in `node_modules` from the unit's
 project up to the repository root; `node --test` needs none. Vitest ≥ 4.1 gets `--update=none` and the fs module cache
@@ -995,6 +999,11 @@ Per selection; any refusal keeps the static selection with a `dynamic_skipped` w
    a different number of base and head lines — or the diff is approximate (edit distance over 1,000) — every unit that
    executed a method of that file ending at or after the first such hunk (`m.End >= first && m.Count > 0`) is kept
    (`__LINE__`, `caller` / backtrace line numbers and `Method#source_location` of executed methods would differ).
+   When the base file has code that runs at load time at or after the first such hunk (class- or module-level
+   statements, constants, `attr_*`, macros and the blocks given to them; lines that only close a block, open a class
+   or module, or hold a bare `private` / `protected` / `public` / `module_function` do not count), every unit that
+   loaded the file is kept: that code ran for each of them and its line numbers moved. A shift below every method and
+   every such line needs no method table (a trailing comment narrows a unit whose record has none for the file).
 
 ### 10.3 Records
 
@@ -1066,7 +1075,8 @@ why. A lockfile change in the diff is refused by [10.2](#102-guards) anyway.
 
 ### 10.6 Residual risks (accepted)
 
-- `Method#source_location` of uncalled methods below a line shift (the line-shift rule looks at executed methods only),
+- `Method#source_location` of uncalled methods below a line shift (the line-shift rule looks at executed methods and
+  load-time code only), and `Module#const_source_location` of a class or module whose opening line moved,
   and reading a method's source through `RubyVM::AbstractSyntaxTree` without a hooked file read.
 - Global state shared by test files that run in the same process (as for the static layer).
 - Code reached through `TracePoint`, `ObjectSpace`, `method_missing` or `send` is covered as long as it runs a method
@@ -1296,7 +1306,9 @@ monitor call by the tests); a file is read by `php_strip_whitespace`, `highlight
 proxy was replaced or removed; the collector could not install itself; a process wrote no output (a crash, `exit` in a
 destructor); an untracked repository file that existed before the run was included, read or stat'ed; the process wrote a
 file outside the repository (or into a vendor directory) and its own temporary directory; it read or included a file
-outside the repository that another test file wrote during the same recording; it read or included a file of a vendor
+outside the repository that another test file wrote during the same recording, or the recording was interrupted (a test
+file that did not run may write it; a record kept by `--resume` while a test file of the recording wrote such a file and
+not run again is stored with the same reason, and `--resume` runs it again); it read or included a file of a vendor
 directory modified after that directory's `composer/installed.json` (a cache written there, outside Composer's own
 `composer/` metadata); the test file was not included (canary); the runner's summary is missing or reports no test; the
 run timed out.
@@ -1688,7 +1700,7 @@ narrowable Rust unit.
 
 ### 13.3 Records
 
-Collector ID `rust-llvm-cov-1`. Two record kinds, in `<state dir>/dynamic/rust.jsonl`:
+Collector ID `rust-llvm-cov-2`. Two record kinds, in `<state dir>/dynamic/rust.jsonl`:
 
 - **Target list** (`<pkgdir>::<kind>[:<name>]`): `classes` = the test names from `--list --format=terse`; `deps` = compiled
   repository files, every tracked `.rs` file under the package directory, ancestor manifests/lockfiles/Cargo configs and
@@ -1703,15 +1715,29 @@ Collector ID `rust-llvm-cov-1`. Two record kinds, in `<state dir>/dynamic/rust.j
 
 `bgraph record --eco rust [--units GLOB] [--jobs N] [--timeout D] [--cargo EXE] [--resume]` builds one coverage-instrumented
 test binary per narrowable target into a temporary `--target-dir` (leaving the repository's `target/` untouched) with
-`-C instrument-coverage` merged into `CARGO_ENCODED_RUSTFLAGS`:
+the project's own rustflags plus `-C instrument-coverage` in `CARGO_ENCODED_RUSTFLAGS`. The project's rustflags are the
+ones Cargo would use for the same `cargo test`: `CARGO_ENCODED_RUSTFLAGS`, else `RUSTFLAGS`, else every matching
+`target.<triple>.rustflags` (joined), else `build.rustflags`, from the `.cargo/config.toml` files of the package directory
+and its ancestors and of `CARGO_HOME`, the `CARGO_BUILD_RUSTFLAGS` and `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` variables and
+`--config KEY=VALUE` build arguments (arrays joined in Cargo's precedence order). The recording refuses, with the reason,
+when they cannot be determined exactly: a `target.'cfg(...)'.rustflags` entry (whether it matches needs the target's
+cfg values), a string value merged with other sources, a `--config FILE`, a `build.target` list, or an unreadable
+configuration file. Without it, a `--cfg` from `.cargo/config.toml` would be missing from the recording build, and a test
+would be recorded taking a different branch than in the project's own runs:
 
 ```text
 cargo test --no-run --message-format=json-render-diagnostics --target-dir <tmp>/target -p <pkg> <target-flag>
 ```
 
-lists tests via `<binary> --list --format=terse` (refusing custom harnesses and benchmark items), then runs each kept test
-function alone in an isolated process tree with `LLVM_PROFILE_FILE=<tmp>/bgraph-%p-%m.profraw`, `CARGO_MANIFEST_DIR`,
-`CARGO_PKG_NAME` and `<binary> --exact --test-threads=1 <name>`. Profiles are merged with `llvm-profdata merge -sparse` and
+lists tests with `cargo test <same selection> -- --list --format=terse` (refusing custom harnesses and benchmark items),
+then runs each kept test function alone in an isolated process tree with
+`LLVM_PROFILE_FILE=<tmp>/bgraph-%p-%m.profraw cargo test <same selection> -- --exact --test-threads=1 <name>`, with the
+build's environment so that Cargo finds the binary fresh and runs it as is. Running through Cargo gives the test process
+what `cargo test` gives it — the variables Cargo sets for crates (`CARGO`, `CARGO_MANIFEST_DIR`, `CARGO_PKG_*`...) and
+build scripts' `rustc-env`, the dynamic library search path (`target/*/deps`, build-script `rustc-link-search` directories,
+the sysroot) and `target.<triple>.runner` — which bgraph would otherwise have to reproduce. A run in which Cargo reports a rebuilt
+artifact (`"fresh": false`) is not used: the binary that ran would not be the one whose coverage mapping is exported.
+Profiles are merged with `llvm-profdata merge -sparse` and
 exported with `llvm-cov export --format=text --summary-only=false`. Recording requires `llvm-profdata` and `llvm-cov`
 (`rustup component add llvm-tools-preview`); selection time with imported records needs only `cargo` and `rustc`.
 
@@ -1726,7 +1752,7 @@ covered an unmapped/uncompiled file, or failed the canary (target root missing f
 
 ### 13.5 Environment fingerprint
 
-`sha256` of: the collector ID (`rust-llvm-cov-1`); `cargo --version` and `rustc --version --verbose` (`host`, `release`,
+`sha256` of: the collector ID (`rust-llvm-cov-2`); `cargo --version` and `rustc --version --verbose` (`host`, `release`,
 `commit-hash`, `LLVM version`; sysroot path is excluded so CI and developer checkouts share fingerprints) of the configured
 `cargo` (`[dynamic_layer] cargo`, `--cargo`, `Options.Cargo`, default `cargo` on PATH); build-affecting environment variables
 (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_*`, `CARGO_PROFILE_*`, `CARGO_CFG_*`, `CARGO_UNSTABLE_*`,
@@ -1786,7 +1812,8 @@ Per selection; any refusal keeps the static selection with a `dynamic_skipped` w
 3. Each changed file is one of:
    - **Dart library code** (`.dart`, role source at base and head, excluding generated names `*.g.dart`, `*.freezed.dart`,
      `*.mocks.dart`, `*.gr.dart`, `*.config.dart`, `*.pb*.dart`…, `hook/build.dart`, `hook/link.dart` and
-     `flutter_test_config.dart`): must pass the **body guard** (below); otherwise the selection is refused;
+     `flutter_test_config.dart`): must pass the **body guard** (below); otherwise the selection is refused. A `.dart` file
+     under a `test/` directory that no file imports refuses (analyzer and code-generator tests read such fixtures as text);
    - **a Dart test file** (`.dart`, role test at base and head): judged at file level (`KindFile`) — the changed test file
      itself and any unit that loaded it are kept, while unaffected widened units may be narrowed;
    - **documentation**: an unreferenced documentation or harmless file with no role (`KindDoc`).
@@ -1794,6 +1821,8 @@ Per selection; any refusal keeps the static selection with a `dynamic_skipped` w
    Non-`.dart` files (Flutter assets, goldens, JSON/YAML fixtures, native Android/iOS/desktop sources), additions, deletions
    and renames always refuse.
 4. **Body guard** (lexical, fail-closed, using `internal/scan/dart`'s lexer at base and head):
+   - Always refuses a change that adds, removes or edits a `// @dart=` language-version comment or a `coverage:ignore-*`
+     marker (the lexer drops comments, but these change the language rules or the coverage report).
    - Always refuses generated Dart files, `part` / `part of` / `import augment` / `augment` directives, unbalanced brackets
      or braces, and any file the lexer marks uncertain.
    - Accepts edits strictly inside multi-line `{ ... }` bodies (lines strictly between the opening `{` line and closing `}`
@@ -1806,7 +1835,10 @@ Per selection; any refusal keeps the static selection with a `dynamic_skipped` w
      annotated functions, and the opening `{` and closing `}` lines themselves.
 5. **Compile check** (`dart analyze --format=machine --no-fatal-warnings`): every changed library file
    accepted by the body guard is verified byte-for-byte against the working tree and checked with the configured `dart`
-   executable. Dart compiles and type-checks an entire library before executing any importing test, so any `ERROR|`
+   executable — or, for a file of a Flutter package (its nearest `pubspec.yaml` depends on the Flutter SDK), with the Dart
+   SDK bundled with the configured `flutter` (`bin/cache/dart-sdk/bin/dart`, else `bin/dart`), the SDK its tests run on and
+   the only one that knows `dart:ui`; a file without a readable enclosing `pubspec.yaml`, or a Flutter file without that
+   SDK, refuses. Dart compiles and type-checks an entire library before executing any importing test, so any `ERROR|`
    diagnostic (syntax error, undefined identifier, type error — even in an unexecuted function body), disk/head mismatch, or
    analyzer failure refuses narrowing.
 6. **Instrumented check**, per unit: when a unit's record lists a changed library file in `Deps` without a `line_cov` table
@@ -1840,6 +1872,11 @@ narrowable test file in its own isolated process tree (`Setpgid` + negative-PID 
 - **Flutter packages**: `<flutter> test --coverage --coverage-path=<tmp>/lcov.info --coverage-package=.* --reporter json [runner_args...] <file>`,
   parsing LCOV and the JSONL test reporter.
 
+Before the parallel phase, each Dart package is resolved and its test runner precompiled once (`<dart> run test --version`,
+what the first `dart test` does implicitly), so parallel runs do not race on `.dart_tool`; when that fails, every unit of the
+package gets the error and an incomplete record. The `flutter test` runs of one package run one at a time (they share its
+`build/` and `.dart_tool` directories); different packages still run in parallel.
+
 Because Dart VM coverage observes executed Dart source lines and does not intercept filesystem, process, native, isolate, or
 Flutter asset I/O, **every recorded dependency is audited statically** and the record is marked **incomplete** whenever any
 recorded `.dart` file in `deps`:
@@ -1847,6 +1884,11 @@ recorded `.dart` file in `deps`:
 - imports `dart:io`, `dart:cli`, or filesystem/process/golden wrapper packages (`package:file/`, `package:io/`,
   `package:process/`, `package:test_process/`, `package:cli_util/`, `package:universal_io/`, `package:cross_file/`,
   `package:flutter_goldens/`), uses an escaped import URI, or calls `Process.run` / `runSync` / `start` / `TestProcess.start`;
+- imports a package that reads sources, generated outputs or golden images from disk (`package:analyzer/`,
+  `package:analyzer_plugin/`, `package:analyzer_testing/`, `package:build/`, `package:build_runner/`,
+  `package:build_runner_core/`, `package:build_test/`, `package:source_gen/`, `package:source_gen_test/`,
+  `package:golden_toolkit/`, `package:alchemist/`);
+- contains a `coverage:ignore` marker (`package:coverage` drops those lines from the report);
 - imports `dart:ffi`, `dart:nativewrappers`, or `package:ffi/`;
 - imports `dart:isolate` or invokes `Isolate.spawnUri`, `loadUri`, `spawnHybridUri`, or `spawnHybridCode`;
 - imports `dart:mirrors`;
@@ -1869,8 +1911,11 @@ and never narrows.
 ### 14.5 Environment fingerprint
 
 Per package directory and runner, `sha256` of: the collector ID (`dart-vm-cov-2`), OS and architecture, `dart --version`
-(and `flutter --version --suppress-analytics` for Flutter packages, cached by executable path, modification time and size),
-`DART_VM_OPTIONS` when set, every installed package from `.dart_tool/package_config.json` (walking up to workspace roots),
+(and the framework version and revision, engine revision, channel and Dart SDK version from `flutter --version --machine` for Flutter packages, cached by executable path, modification time and size),
+`DART_VM_OPTIONS` when set, every installed package from `.dart_tool/package_config.json` (walking up to workspace roots;
+a repository package by its path, a pub cache or Flutter SDK package by its versioned directory, and any other package —
+a path dependency outside the repository — by a digest of its files, skipping `.dart_tool`, `.git` and `build`: one that
+cannot be read, contains a symbolic link or exceeds 20,000 files or 256 MiB has no fingerprint),
 and the content keys of `dart_test.yaml`, `l10n.yaml`, `melos.yaml`, `pubspec_overrides.yaml`, `build.yaml` and
 `build.<name>.yaml` in the tree. Packages without `.dart_tool/package_config.json` on disk have no fingerprint and are not
 narrowed.

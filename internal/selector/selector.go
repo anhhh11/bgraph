@@ -4,13 +4,10 @@ package selector
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/qxbao/bgraph/internal/classify"
 	"github.com/qxbao/bgraph/internal/contract"
@@ -176,87 +173,19 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 			Detail: fmt.Sprintf("%d changed files > threshold %d", len(changed), maxChanged)})
 	}
 
-	// Analyze both trees with every ecosystem in parallel, merging in deterministic ecosystem order.
-	baseRes := make([]*eco.Analysis, len(in.Ecos))
-	headRes := make([]*eco.Analysis, len(in.Ecos))
-	baseErr := make([]error, len(in.Ecos))
-	headErr := make([]error, len(in.Ecos))
-	if len(in.Ecos) > 0 {
-		if err := ctx.Err(); err != nil {
-			return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: err.Error()})
-		}
-		type analyzeJob struct {
-			idx  int
-			head bool
-		}
-		jobs := make([]analyzeJob, 0, len(in.Ecos)*2)
-		for i := range in.Ecos {
-			jobs = append(jobs, analyzeJob{idx: i, head: false}, analyzeJob{idx: i, head: true})
-		}
-		workers := min(len(jobs), max(2, runtime.NumCPU()))
-		actx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		ch := make(chan analyzeJob, len(jobs))
-		for _, j := range jobs {
-			ch <- j
-		}
-		close(ch)
-		var wg sync.WaitGroup
-		for range workers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for j := range ch {
-					if actx.Err() != nil {
-						return
-					}
-					e := in.Ecos[j.idx]
-					if j.head {
-						a, err := e.Analyze(actx, in.HeadTree, in.Scanner)
-						headRes[j.idx], headErr[j.idx] = a, err
-						if err != nil {
-							cancel()
-						}
-					} else {
-						a, err := e.Analyze(actx, in.BaseTree, in.Scanner)
-						baseRes[j.idx], baseErr[j.idx] = a, err
-						if err != nil {
-							cancel()
-						}
-					}
-				}
-			}()
-		}
-		wg.Wait()
-	}
-	if err := ctx.Err(); err != nil {
+	// Analyze both trees with every ecosystem in parallel. The result is the one the sequential order (each ecosystem
+	// in turn, base then head) gives: analyzeAll reports the first failing job in that order.
+	baseRes, headRes, failKey, failErr := analyzeAll(ctx, in)
+	if err := ctx.Err(); err != nil && len(in.Ecos) > 0 {
 		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: err.Error()})
 	}
-	// Report the first non-cancellation error in deterministic ecosystem order (base before head),
-	// falling back to any error if all failing jobs returned context.Canceled.
-	firstCancelDetail := ""
-	for i, e := range in.Ecos {
-		if err := baseErr[i]; err != nil {
-			detail := e.Name() + " (base): " + err.Error()
-			if !errors.Is(err, context.Canceled) {
-				return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: detail})
-			}
-			if firstCancelDetail == "" {
-				firstCancelDetail = detail
-			}
+	if failErr != nil {
+		e := in.Ecos[failKey/2]
+		detail := e.Name() + " (base): " + failErr.Error()
+		if failKey%2 == 1 {
+			detail = e.Name() + ": " + failErr.Error()
 		}
-		if err := headErr[i]; err != nil {
-			detail := e.Name() + ": " + err.Error()
-			if !errors.Is(err, context.Canceled) {
-				return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: detail})
-			}
-			if firstCancelDetail == "" {
-				firstCancelDetail = detail
-			}
-		}
-	}
-	if firstCancelDetail != "" {
-		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: firstCancelDetail})
+		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: detail})
 	}
 	all := make([]*eco.Analysis, 0, len(in.Ecos)*2)
 	headA := make(map[string]*eco.Analysis, len(in.Ecos))
@@ -586,6 +515,9 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		if u.Detail != "" {
 			w.Detail += " (" + u.Detail + ")"
 		}
+		if u.WidenOrphan {
+			w.OrphanFallback, w.Eco = true, u.Eco
+		}
 		s.widen(w)
 		seeds = append(seeds, graph.Seed{Path: u.File, Reason: string(u.Class) + " import, " + hit + " changed in " + scopeName(u.ScopeDir)})
 	}
@@ -667,11 +599,13 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		}
 		if isUnresolvedReason(w.Reason) {
 			// Unresolved imports are handled via seeds: only the dependents of the file containing the import are affected.
-			// Fail-closed guard: if a module/package-scoped Unresolved is attached to a config, manifest, lock, or
-			// untagged/virtual node (not a source/data/test file) with no dependents in the graph (and not itself a test
-			// unit), fall back to widening its scope so an unattached config/module error can never fail open.
+			// Fail-closed guard, only for Unresolveds that ask for it (WidenOrphan: a broken config whose dependents the
+			// ecosystem cannot know): if it is attached to a config, manifest, lock, or untagged/virtual node (not a
+			// source/data/test file) with no dependents in the graph (and not itself a test unit), widen to its ecosystem's
+			// units in scope so an unattached config error can never fail open.
 			role := g.Role(w.Path)
-			if role == model.RoleSource || role == model.RoleData || role == model.RoleTest || g.HasDependents(w.Path) || unitFiles[w.Path] {
+			if !w.OrphanFallback || role == model.RoleSource || role == model.RoleData || role == model.RoleTest ||
+				g.HasDependents(w.Path) || unitFiles[w.Path] {
 				continue
 			}
 			orphanWidened[i] = true
@@ -690,7 +624,7 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	for _, rt := range ruleTargets {
 		matched := false
 		for _, u := range units {
-			if ruleTargetMatches(u, rt.target) {
+			if RuleTargetMatches(u, rt.target) {
 				matched = true
 				choose(u, rt.reason, true)
 			}
@@ -962,9 +896,9 @@ func unitWithin(u model.TestUnit, dir string) bool {
 	return false
 }
 
-// ruleTargetMatches: unit u is selected by the [[rule]] affects target t: its unit ID, a directory holding the unit's project,
+// RuleTargetMatches reports whether unit u is selected by the [[rule]] affects target t: its unit ID, a directory holding the unit's project,
 // one of its files or its directory (TestUnit.Dir), or a glob matching one of its files.
-func ruleTargetMatches(u model.TestUnit, t string) bool {
+func RuleTargetMatches(u model.TestUnit, t string) bool {
 	if t == u.ID {
 		return true
 	}

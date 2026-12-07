@@ -2,6 +2,7 @@ package elixir
 
 import (
 	"path"
+	"sync/atomic"
 
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/glob"
@@ -293,3 +294,6 @@ func (s *scopes) widenings(reason, path, detail string) []model.Widening {
 	}
 	return ws
 }
+
+// repoLoads counts Mix repository models built (tests check the ClassifyChange memo).
+var repoLoads atomic.Int64

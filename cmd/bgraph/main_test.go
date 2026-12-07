@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -141,14 +142,36 @@ func TestCLIVersion(t *testing.T) {
 	}
 }
 
+func TestCLIRustDynamicStatus(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	gitEnvFor(t)
+	root := t.TempDir()
+	isolateUserCache(t)
+	git(t, root, "init", "-q", "-b", "main")
+	git(t, root, "config", "core.autocrlf", "false")
+	write(t, root, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+	write(t, root, "src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n")
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-q", "-m", "init")
+
+	var out, errb bytes.Buffer
+	if code := run([]string{"dynamic", "status", "--root", root, "--eco", "rust", "--cargo", "no-such-cargo-bgraph", "--json"}, &out, &errb); code != 0 {
+		t.Fatalf("dynamic status --eco rust: exit %d stderr=%s", code, errb.String())
+	}
+	if !strings.Contains(out.String(), `"eco": "rust"`) || !strings.Contains(out.String(), `"env_error"`) {
+		t.Fatalf("unexpected dynamic status JSON: %s", out.String())
+	}
+}
+
 func TestCLIExplainCommandIndexUnresolvedDependentsParity(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")
 	}
 	gitEnvFor(t)
 	root := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	isolateUserCache(t)
 
 	git(t, root, "init", "-q", "-b", "main")
 	git(t, root, "config", "core.autocrlf", "false")
@@ -297,12 +320,86 @@ func gitRev(t *testing.T, dir, rev string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// From a subdirectory of the repository, `dependents` takes relative paths from the current directory, as git does.
+func TestCLIDependentsRelativeToCwd(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	gitEnvFor(t)
+	root := t.TempDir()
+	isolateUserCache(t)
+	git(t, root, "init", "-q", "-b", "main")
+	git(t, root, "config", "core.autocrlf", "false")
+	write(t, root, "package.json", `{"name":"p","devDependencies":{"vitest":"^1.0.0"}}`)
+	write(t, root, "src/a.ts", "export const a = 1\n")
+	write(t, root, "src/a.test.ts", "import { a } from './a'\nconsole.log(a)\n")
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-q", "-m", "init")
+
+	t.Chdir(filepath.Join(root, "src"))
+	code, out, errs := runCLI("dependents", "--json", "a.ts")
+	if code != 0 {
+		t.Fatalf("dependents: exit %d\n%s", code, errs)
+	}
+	var res bgraph.DependentsResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	if len(res.Missing) != 0 || !slices.Equal(res.Files, []string{"src/a.ts"}) || len(res.Tests) != 1 {
+		t.Errorf("dependents a.ts from src/ = files %v, missing %v, tests %v", res.Files, res.Missing, res.Tests)
+	}
+}
+
+// `index` and `doctor` report the same unit and unresolved counts: a stale [[dynamic]] declaration is not an unresolved
+// import for either.
+func TestCLIIndexDoctorCountsAgree(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	gitEnvFor(t)
+	root := t.TempDir()
+	isolateUserCache(t)
+	git(t, root, "init", "-q", "-b", "main")
+	git(t, root, "config", "core.autocrlf", "false")
+	write(t, root, "package.json", `{"name":"p","devDependencies":{"vitest":"^1.0.0"}}`)
+	write(t, root, "src/a.test.ts", "console.log(1)\n")
+	write(t, root, "pyproject.toml", "[tool.pytest.ini_options]\n")
+	write(t, root, "tests/test_ok.py", "def test_ok(): pass\n")
+	write(t, root, "bgraph.toml", "[[dynamic]]\nfile = \"gone.py\"\nnone = true\nreason = \"removed\"\n")
+	git(t, root, "add", "-A")
+	git(t, root, "commit", "-q", "-m", "init")
+
+	code, out, errs := runCLI("index", "--root", root, "--json")
+	if code != 0 {
+		t.Fatalf("index: exit %d\n%s", code, errs)
+	}
+	var idx indexJSON
+	if err := json.Unmarshal([]byte(out), &idx); err != nil {
+		t.Fatalf("index json: %v\n%s", err, out)
+	}
+	code, out, errs = runCLI("doctor", "--root", root, "--json")
+	if code != 0 {
+		t.Fatalf("doctor: exit %d\n%s", code, errs)
+	}
+	var rep bgraph.DoctorReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("doctor json: %v\n%s", err, out)
+	}
+	if rep.Index == nil || idx.TestUnits != rep.Index.TestUnits || idx.Unresolved != rep.Index.Unresolved || idx.Unresolved != 0 {
+		t.Errorf("index test_units=%d unresolved=%d, doctor index %+v", idx.TestUnits, idx.Unresolved, rep.Index)
+	}
+	if !strings.Contains(strings.Join(rep.Warnings, "\n"), "gone.py") {
+		t.Errorf("doctor should still warn about the stale declaration: %v", rep.Warnings)
+	}
+}
+
 func TestCLICommandRunnerArgsAndNoRunnerArgs(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")
 	}
 	gitEnvFor(t)
 	root := t.TempDir()
+	isolateUserCache(t)
 	git(t, root, "init", "-q", "-b", "main")
 	git(t, root, "config", "core.autocrlf", "false")
 	write(t, root, "pyproject.toml", "[tool.pytest.ini_options]\n")
@@ -345,34 +442,13 @@ pytest = ["-q"]
 	}
 }
 
-func TestCLIRustDynamicStatus(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("no git")
-	}
-	gitEnvFor(t)
-	root := t.TempDir()
-	git(t, root, "init", "-q", "-b", "main")
-	git(t, root, "config", "core.autocrlf", "false")
-	write(t, root, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
-	write(t, root, "src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n")
-	git(t, root, "add", "-A")
-	git(t, root, "commit", "-q", "-m", "init")
-
-	var out, errb bytes.Buffer
-	if code := run([]string{"dynamic", "status", "--root", root, "--eco", "rust", "--cargo", "no-such-cargo-bgraph", "--json"}, &out, &errb); code != 0 {
-		t.Fatalf("dynamic status --eco rust: exit %d stderr=%s", code, errb.String())
-	}
-	if !strings.Contains(out.String(), `"eco": "rust"`) || !strings.Contains(out.String(), `"env_error"`) {
-		t.Fatalf("unexpected dynamic status JSON: %s", out.String())
-	}
-}
-
 func TestCLISkipNoop(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")
 	}
 	gitEnvFor(t)
 	root := t.TempDir()
+	isolateUserCache(t)
 	git(t, root, "init", "-q", "-b", "main")
 	git(t, root, "config", "core.autocrlf", "false")
 	write(t, root, "go.mod", "module example.com/demo\n\ngo 1.22\n")

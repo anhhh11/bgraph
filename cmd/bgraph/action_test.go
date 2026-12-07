@@ -111,6 +111,29 @@ func TestCLICommandJSONShellAndStateDir(t *testing.T) {
 	if err != nil || len(ents) != 1 || len(ents[0].Name()) != 16 {
 		t.Fatalf("expected 16-hex repo dir inside BGRAPH_CACHE_DIR, got %v (err=%v)", ents, err)
 	}
+
+	// A state directory inside the repository is refused, from --state-dir or BGRAPH_CACHE_DIR: its files would be
+	// untracked changes of the working tree being diffed. Nothing is created there.
+	inRepo := filepath.Join(root, ".bgraph-state")
+	for _, tc := range []struct {
+		name string
+		argv []string
+		env  string
+	}{
+		{"flag", []string{"index", "--root", root, "--state-dir", inRepo}, envCache},
+		{"flag_root", []string{"dynamic", "import", "--root", root, "--state-dir", root, junitPath}, envCache},
+		{"env", []string{"index", "--root", root}, inRepo},
+	} {
+		t.Setenv("BGRAPH_CACHE_DIR", tc.env)
+		out.Reset()
+		errb.Reset()
+		if code := run(tc.argv, &out, &errb); code == 0 || !strings.Contains(errb.String(), "inside the repository") {
+			t.Errorf("%s: state dir in the repo must fail: exit %d stderr=%s", tc.name, code, errb.String())
+		}
+		if _, err := os.Stat(inRepo); err == nil {
+			t.Fatalf("%s: %s must not be created", tc.name, inRepo)
+		}
+	}
 }
 
 func TestActionRunSinglePassAndArgsParsing(t *testing.T) {
@@ -183,6 +206,12 @@ func TestActionRunSinglePassAndArgsParsing(t *testing.T) {
 			if err := os.MkdirAll(runnerTemp, 0o755); err != nil {
 				t.Fatal(err)
 			}
+			// GITHUB_WORKSPACE spelled through a symlink (as macOS /var → /private/var) is still the checkout git
+			// reports in its canonical form: the workspace state dir applies.
+			wsLink := filepath.Join(work, "workspace-link")
+			if err := os.Symlink(repo, wsLink); err != nil {
+				t.Fatal(err)
+			}
 
 			cmd := exec.Command(bash, runSh)
 			cmd.Env = append(os.Environ(),
@@ -192,7 +221,7 @@ func TestActionRunSinglePassAndArgsParsing(t *testing.T) {
 				"ROOT="+repo,
 				"BASE=HEAD~1",
 				"CACHE=true",
-				"GITHUB_WORKSPACE="+repo,
+				"GITHUB_WORKSPACE="+wsLink,
 				"RUNNER_TEMP="+runnerTemp,
 				"GITHUB_OUTPUT="+ghOut,
 				"GITHUB_STEP_SUMMARY="+ghSum,
@@ -207,7 +236,13 @@ func TestActionRunSinglePassAndArgsParsing(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read calls: %v", err)
 			}
-			callLines := strings.Split(strings.TrimSpace(string(callsBytes)), "\n")
+			// The --state-dir support probe (`command -h`, cache: true) runs no analysis; it is not counted.
+			var callLines []string
+			for _, l := range strings.Split(strings.TrimSpace(string(callsBytes)), "\n") {
+				if l != "command -h" {
+					callLines = append(callLines, l)
+				}
+			}
 			if len(callLines) != 1 {
 				t.Fatalf("expected 1 bgraph invocation in mode=command, got %d:\n%s", len(callLines), callsBytes)
 			}
@@ -263,8 +298,11 @@ printf '{\n  "scope": "none",\n  "commands": []\n}\n'
 			`--units 'tests/**/*.py'`,
 			`--results "D:\a\_temp\test results\out.trx"`,
 			`D:\a\_temp\raw.trx`,
-			`--define "-p:Name=\"A B\""`,
-			`--failed go:pkg#TestFoo`,
+			`--define '-p:Name="A B"'`,
+			`--failed go:pkg#TestFoo #42 --list-dir D:\a\_temp\ --jobs 2`,
+			`  # indented comment line`,
+			`--build-dir "C:\out dir\" \`,
+			`--timeout 5m`,
 			`'$(touch ` + pwnFile + `)'`,
 			`"$(touch ` + pwnFile + `)"`,
 		}, "\n")
@@ -313,12 +351,27 @@ printf '{\n  "scope": "none",\n  "commands": []\n}\n'
 			`ARG:-p:Name="A B"`,
 			`ARG:--failed`,
 			`ARG:go:pkg#TestFoo`,
+			`ARG:#42`,
+			`ARG:--list-dir`,
+			`ARG:D:\a\_temp\`,
+			`ARG:--jobs`,
+			`ARG:2`,
+			`ARG:--build-dir`,
+			`ARG:C:\out dir\`,
+			`ARG:--timeout`,
+			`ARG:5m`,
 			"ARG:$(touch " + pwnFile + ")",
 		}
 		gotLines := strings.Split(strings.TrimSpace(calls[2]), "\n")
 		for _, w := range wantArgs {
 			if !slices.Contains(gotLines, w) {
 				t.Errorf("missing parsed arg %q in:\n%s", w, calls[2])
+			}
+		}
+		// Comment lines and the line-continuation backslash are not arguments.
+		for _, l := range gotLines {
+			if strings.Contains(l, "comment") || l == `ARG:\` {
+				t.Errorf("unexpected arg %q in:\n%s", l, calls[2])
 			}
 		}
 
@@ -454,6 +507,82 @@ fi
 		})
 	}
 
+	// cache: true with a release that predates --state-dir must not pass the flag (it would fail with "flag provided but
+	// not defined"); cache: true whose state lands outside the cached directory warns instead of caching nothing silently.
+	t.Run("cache_probe_and_warnings", func(t *testing.T) {
+		work := t.TempDir()
+		argvLog := filepath.Join(work, "argv.log")
+		stubFor := func(name string, knowsStateDir bool) string {
+			help := `echo "  -root string" >&2`
+			if knowsStateDir {
+				help += `; echo "  -state-dir string" >&2`
+			}
+			src := fmt.Sprintf(`#!/usr/bin/env bash
+if [ "${2:-}" = "-h" ]; then %s; exit 0; fi
+for a in "$@"; do
+  case "$a" in -state-dir|--state-dir) echo "flag provided but not defined: -state-dir" >&2; [ %q = yes ] || exit 2 ;; esac
+done
+printf 'CALL %%s\n' "$*" >> %q
+printf '{\n  "scope": "none",\n  "commands": []\n}\n'
+`, help, map[bool]string{true: "yes", false: "no"}[knowsStateDir], argvLog)
+			p := filepath.Join(work, name)
+			if err := os.WriteFile(p, []byte(src), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		runWith := func(bin string, extraEnv ...string) string {
+			t.Helper()
+			_ = os.Remove(argvLog)
+			var env []string
+			for _, kv := range os.Environ() {
+				if !strings.HasPrefix(kv, "BGRAPH_CACHE_DIR=") {
+					env = append(env, kv)
+				}
+			}
+			cmd := exec.Command(bash, runSh)
+			cmd.Env = append(env, append([]string{
+				"BGRAPH=" + bin,
+				"MODE=command",
+				"ROOT=" + repo,
+				"BASE=HEAD~1",
+				"CACHE=true",
+				"GITHUB_WORKSPACE=" + repo,
+				"RUNNER_TEMP=" + work,
+				"GITHUB_OUTPUT=" + filepath.Join(work, "gh_output.txt"),
+			}, extraEnv...)...)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("run.sh failed: %v\n%s", err, out)
+			}
+			return string(out)
+		}
+
+		old := stubFor("old-bgraph.sh", false)
+		out := runWith(old)
+		if calls := string(mustRead(t, argvLog)); strings.Contains(calls, "state-dir") {
+			t.Errorf("an old release must not get --state-dir:\n%s", calls)
+		}
+		if !strings.Contains(out, "::warning title=bgraph::cache is on, but this bgraph release has no --state-dir") {
+			t.Errorf("expected a warning that nothing is cached, got:\n%s", out)
+		}
+
+		cur := stubFor("new-bgraph.sh", true)
+		out = runWith(cur, "ARGS=--state-dir "+filepath.Join(work, "elsewhere"))
+		if !strings.Contains(out, "--state-dir in args keeps bgraph's state in") {
+			t.Errorf("expected a warning for a --state-dir outside the cache, got:\n%s", out)
+		}
+		out = runWith(cur, "ARGS=--state-dir "+filepath.Join(work, "bgraph-cache", "mine"))
+		if strings.Contains(out, "::warning") {
+			t.Errorf("a --state-dir inside the cached directory needs no warning, got:\n%s", out)
+		}
+		// BGRAPH_CACHE_DIR set elsewhere and no workspace state dir (the repository is not the workspace).
+		out = runWith(cur, "BGRAPH_CACHE_DIR="+filepath.Join(work, "preset"), "GITHUB_WORKSPACE="+work)
+		if !strings.Contains(out, "BGRAPH_CACHE_DIR="+filepath.Join(work, "preset")+" keeps bgraph's state outside") {
+			t.Errorf("expected a warning for a preset BGRAPH_CACHE_DIR, got:\n%s", out)
+		}
+	})
+
 	// Verify RUNNER_OS=Windows + cygpath converts BGRAPH_CACHE_DIR and workspace --state-dir to native Windows paths.
 	t.Run("windows_native_cache_paths", func(t *testing.T) {
 		work := t.TempDir()
@@ -481,6 +610,7 @@ fi
 		envLog := filepath.Join(work, "win-env.log")
 		stub := filepath.Join(work, "stub-win.sh")
 		stubSrc := fmt.Sprintf(`#!/usr/bin/env bash
+if [ "${2:-}" = "-h" ]; then echo "  -state-dir string" >&2; exit 0; fi
 {
   printf 'CACHE_ENV=%%s\n' "${BGRAPH_CACHE_DIR:-}"
   for a in "$@"; do
@@ -579,7 +709,8 @@ func TestActionInstallToolCache(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fake curl on PATH that logs downloads and serves local archive/checksums.txt (or fails when FAIL_CURL=1).
+	// Fake curl on PATH that logs downloads and serves local archive/checksums.txt. FAIL_ASSET=1 makes the archive
+	// download fail (checksums.txt still works), to prove a cache hit does not download it.
 	fakeBin := filepath.Join(work, "fake-bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
 		t.Fatal(err)
@@ -589,7 +720,6 @@ func TestActionInstallToolCache(t *testing.T) {
 	curlScript := fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 echo "$*" >> %q
-if [ "${FAIL_CURL:-0}" = "1" ]; then exit 22; fi
 out=""
 url=""
 while [ $# -gt 0 ]; do
@@ -603,7 +733,7 @@ while [ $# -gt 0 ]; do
 done
 case "$url" in
   *checksums.txt) cp %q "$out" ;;
-  *%s) cp %q "$out" ;;
+  *%s) [ "${FAIL_ASSET:-0}" = "1" ] && exit 22; cp %q "$out" ;;
   *) exit 22 ;;
 esac
 `, curlCalls, checksumsPath, assetName, archivePath)
@@ -616,19 +746,21 @@ esac
 	ghOut := filepath.Join(work, "gh_out.txt")
 	runnerTemp := filepath.Join(work, "runner_temp")
 
-	runInstall := func(failCurl bool) (string, error) {
-		fc := "0"
-		if failCurl {
-			fc = "1"
+	runInstall := func(repo string, failAsset bool) (string, error) {
+		fa := "0"
+		if failAsset {
+			fa = "1"
 		}
+		_ = os.Remove(curlCalls)
+		_ = os.Remove(ghOut)
 		cmd := exec.Command(bash, installSh)
 		cmd.Env = append(os.Environ(),
 			"PATH="+fakeBin+":"+os.Getenv("PATH"),
-			"FAIL_CURL="+fc,
+			"FAIL_ASSET="+fa,
 			"RUNNER_OS=Linux",
 			"RUNNER_ARCH=X64",
 			"BGRAPH_VERSION=v1.2.3",
-			"BGRAPH_REPO=qxbao/bgraph",
+			"BGRAPH_REPO="+repo,
 			"RUNNER_TOOL_CACHE="+toolCache,
 			"RUNNER_TEMP="+runnerTemp,
 			"GITHUB_PATH="+ghPath,
@@ -637,38 +769,84 @@ esac
 		b, err := cmd.CombinedOutput()
 		return string(b), err
 	}
+	assetDownloads := func() int {
+		b, _ := os.ReadFile(curlCalls)
+		return strings.Count(string(b), "/releases/download/v1.2.3/"+assetName)
+	}
+	installedBin := func() string {
+		for _, ln := range strings.Split(string(mustRead(t, ghOut)), "\n") {
+			if p, ok := strings.CutPrefix(ln, "path="); ok {
+				return p
+			}
+		}
+		t.Fatalf("no path= in GITHUB_OUTPUT: %s", mustRead(t, ghOut))
+		return ""
+	}
 
-	// 1. Cold install: downloads, verifies checksum, populates $RUNNER_TOOL_CACHE/bgraph/1.2.3/amd64/bgraph.
-	out1, err := runInstall(false)
+	// 1. Cold install: downloads, verifies the checksum, keeps the verified archive in
+	// $RUNNER_TOOL_CACHE/bgraph/<owner>/<name>/<version>/<arch>/.
+	out1, err := runInstall("qxbao/bgraph", false)
 	if err != nil {
 		t.Fatalf("cold install failed: %v\n%s", err, out1)
 	}
-	cachedBin := filepath.Join(toolCache, "bgraph", "1.2.3", "amd64", "bgraph")
-	if _, err := os.Stat(cachedBin); err != nil {
-		t.Fatalf("expected cached binary at %s: %v", cachedBin, err)
+	cachedArchive := filepath.Join(toolCache, "bgraph", "qxbao", "bgraph", "1.2.3", "amd64", assetName)
+	if _, err := os.Stat(cachedArchive); err != nil {
+		t.Fatalf("expected the verified archive at %s: %v", cachedArchive, err)
 	}
-	if !strings.Contains(string(mustRead(t, ghOut)), "path="+cachedBin+"\n") {
-		t.Fatalf("unexpected GITHUB_OUTPUT: %s", mustRead(t, ghOut))
+	if !strings.Contains(out1, "Installing bgraph from github.com/qxbao/bgraph") || assetDownloads() != 1 {
+		t.Fatalf("cold install must name the repository and download once:\n%s", out1)
+	}
+	if b := installedBin(); strings.HasPrefix(b, toolCache) {
+		t.Fatalf("the binary must be extracted outside the tool cache, got %s", b)
 	}
 
-	// 2. Warm install with FAIL_CURL=1: must hit RUNNER_TOOL_CACHE with zero curl invocations!
-	_ = os.Remove(curlCalls)
-	out2, err := runInstall(true)
+	// 2. Warm install: the archive is not downloaded again (the download would fail), but checksums.txt is, and the
+	// cached archive is verified against it.
+	out2, err := runInstall("qxbao/bgraph", true)
 	if err != nil {
 		t.Fatalf("warm install from RUNNER_TOOL_CACHE failed: %v\n%s", err, out2)
 	}
-	if !strings.Contains(out2, "Using cached bgraph v1.2.3") {
-		t.Errorf("expected cached notice, got:\n%s", out2)
+	if !strings.Contains(out2, "Using cached "+assetName) || assetDownloads() != 0 {
+		t.Errorf("expected a verified cache hit without downloading the archive, got:\n%s", out2)
 	}
-	if _, err := os.Stat(curlCalls); err == nil {
-		t.Fatalf("expected 0 curl calls on warm tool-cache hit, got:\n%s", mustRead(t, curlCalls))
+	if !strings.Contains(string(mustRead(t, curlCalls)), "checksums.txt") {
+		t.Errorf("a cache hit must still fetch checksums.txt")
+	}
+	if b, err := exec.Command(installedBin(), "version").Output(); err != nil || !strings.Contains(string(b), "bgraph 1.2.3") {
+		t.Errorf("installed binary does not run: %v %s", err, b)
 	}
 
-	// 3. Incomplete cache entry (missing .complete marker) must re-download instead of trusting partial directory.
-	_ = os.Remove(filepath.Join(toolCache, "bgraph", "1.2.3", "amd64", ".complete"))
-	out3, err := runInstall(false)
-	if err != nil || !strings.Contains(out3, "Checksum OK") {
-		t.Fatalf("expected re-download when .complete is missing: err=%v\n%s", err, out3)
+	// 3. A replaced (or truncated) cached archive fails verification: warn, download again, and fix the cache.
+	if err := os.WriteFile(cachedArchive, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out3, err := runInstall("qxbao/bgraph", false)
+	if err != nil || !strings.Contains(out3, "does not match checksums.txt") || !strings.Contains(out3, "Checksum OK") || assetDownloads() != 1 {
+		t.Fatalf("expected a re-download when the cached archive does not verify: err=%v\n%s", err, out3)
+	}
+	if b := mustRead(t, cachedArchive); !bytes.Equal(b, tgz.Bytes()) {
+		t.Fatal("the tool cache must hold the verified archive again")
+	}
+	// ...and with the download failing, a bad cached archive is an error, never run.
+	if err := os.WriteFile(cachedArchive, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runInstall("qxbao/bgraph", true); err == nil {
+		t.Fatalf("a cached archive that does not verify must not be used:\n%s", out)
+	}
+
+	// 4. Another repository's release with the same tag does not reuse the cache entry.
+	out4, err := runInstall("someone/bgraph", false)
+	if err != nil || strings.Contains(out4, "Using cached") || assetDownloads() != 1 {
+		t.Fatalf("a different repository must download its own release: err=%v\n%s", err, out4)
+	}
+	if _, err := os.Stat(filepath.Join(toolCache, "bgraph", "someone", "bgraph", "1.2.3", "amd64", assetName)); err != nil {
+		t.Fatalf("expected a separate cache entry per repository: %v", err)
+	}
+
+	// 5. An invalid repository is refused before any download.
+	if out, err := runInstall("../../etc", false); err == nil || !strings.Contains(out, "invalid repository") {
+		t.Fatalf("expected an invalid repository error, got err=%v\n%s", err, out)
 	}
 }
 

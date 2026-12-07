@@ -154,7 +154,7 @@ func (ix *Index) recordRuby(ctx context.Context, opt RecordOptions, rf *rules.Fi
 	env = mixEnv(env, opt.runnerKey)
 	sum.Env = env
 	if opt.Resume {
-		current := dynamic.Current(ix.resumeRecords(opt, rbdyn.Eco), rbdyn.Eco, env, rbdyn.CollectorID, wt)
+		current := resumable(opt, wt, dynamic.Current(ix.resumeRecords(opt, rbdyn.Eco), rbdyn.Eco, env, rbdyn.CollectorID, wt))
 		var kept []rbdyn.Unit
 		for _, u := range todo {
 			if _, ok := current[u.ID]; ok {

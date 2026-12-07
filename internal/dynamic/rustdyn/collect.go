@@ -3,6 +3,7 @@ package rustdyn
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/qxbao/bgraph/internal/eco/rust"
+	"github.com/qxbao/bgraph/internal/pathx"
 )
 
 // Unit is one narrowable Cargo test target (lib, bin or integration test).
@@ -55,6 +57,8 @@ type Target struct {
 	Outside    []string // path dependencies outside the repository
 	Incomplete []string // target-level incomplete reasons (e.g. missing .d dep-info for compiled repo artifacts)
 	bin        string
+	cargoArgs  []string // `test <selection>` of the build (without --no-run), to run the binary through cargo
+	cargoEnv   []string // environment of the build
 	Elapsed    time.Duration
 }
 
@@ -94,6 +98,38 @@ func within(p, dir string) bool {
 	}
 	dir = strings.TrimSuffix(dir, "/")
 	return p == dir || strings.HasPrefix(p, dir+"/")
+}
+
+// repoRoots are the spellings of the repository root that cargo, dep-info and llvm-cov paths are compared with: the root
+// as given and, when different, its symlink-resolved form.
+type repoRoots struct{ root, real string }
+
+func newRepoRoots(root string) repoRoots {
+	r := repoRoots{root: slash(root)}
+	if ev, err := filepath.EvalSymlinks(root); err == nil && slash(ev) != r.root {
+		r.real = slash(ev)
+	}
+	return r
+}
+
+// has reports whether the absolute slash path p lies in the repository under one of its root spellings.
+func (r repoRoots) has(p string) bool { return within(p, r.root) || within(p, r.real) }
+
+// canon returns the absolute path p in forward slashes, rewritten to its real form (symlinks resolved, Windows 8.3 short
+// names expanded) when only that form lies in the repository: cargo reports paths as its working directory spelled them
+// (macOS /var/... for a root git reports as /private/var/..., C:/Users/RUNNER~1/... on Windows runners). "" stays "".
+func (r repoRoots) canon(p string) string {
+	if p == "" {
+		return ""
+	}
+	p = slash(p)
+	if r.has(p) || !filepath.IsAbs(filepath.FromSlash(p)) {
+		return p
+	}
+	if q := slash(pathx.Real(filepath.FromSlash(p))); r.has(q) {
+		return q
+	}
+	return p
 }
 
 func sameAbsPath(a, b string) bool {
@@ -204,21 +240,30 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 		tg.Err = "unsupported target kind " + u.Kind
 		return
 	}
-	args := []string{"test", "--no-run", "--message-format=json-render-diagnostics", "--target-dir", targetDir}
+	sel := []string{"--message-format=json-render-diagnostics", "--target-dir", targetDir}
 	if u.Package != "" {
-		args = append(args, "-p", u.Package)
+		sel = append(sel, "-p", u.Package)
 	} else {
-		args = append(args, "--manifest-path", "Cargo.toml")
+		sel = append(sel, "--manifest-path", "Cargo.toml")
 	}
-	args = append(args, tf...)
-	args = append(args, opt.BuildArgs...)
+	sel = append(sel, tf...)
+	sel = append(sel, opt.BuildArgs...)
+	args := append([]string{"test", "--no-run"}, sel...)
 
 	pkgAbs := opt.abs(u.Dir)
 	cmd := exec.CommandContext(ctx, opt.Cargo, args...)
 	cmd.Dir = pkgAbs
 	// Redirect LLVM_PROFILE_FILE into a temporary scratch dir so instrumented build scripts and proc-macros run during
 	// `cargo test --no-run` never drop default_*.profraw files into the repository working tree.
-	cmd.Env = append(withCoverageRustflags(rustEnv(opt.Env)), "LLVM_PROFILE_FILE="+discardProfile)
+	buildEnv, why := coverageEnv(rustEnv(opt.Env), pkgAbs, opt.BuildArgs, opt.Probe.Host)
+	if why != "" {
+		tg.Err = why
+		return
+	}
+	cmd.Env = append(buildEnv, "LLVM_PROFILE_FILE="+discardProfile)
+	// Cargo passes --quiet on to libtest, whose terse output names no test: the runs leave it out (it changes no artifact).
+	tg.cargoArgs = append([]string{"test"}, slices.DeleteFunc(slices.Clone(sel), func(a string) bool { return a == "-q" || a == "--quiet" })...)
+	tg.cargoEnv = buildEnv
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	setProcessGroup(cmd)
@@ -234,15 +279,13 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 		return
 	}
 
-	root := slash(opt.Root)
-	realRoot := ""
-	if ev, err := filepath.EvalSymlinks(opt.Root); err == nil && slash(ev) != root {
-		realRoot = slash(ev)
+	roots := newRepoRoots(opt.Root)
+	for i := range arts {
+		// Paths cargo reports as it spelled its working directory are compared and recorded in the root's spelling.
+		arts[i].ManifestPath = roots.canon(arts[i].ManifestPath)
+		arts[i].TargetSrc = roots.canon(arts[i].TargetSrc)
 	}
-	inRepo := func(a string) bool {
-		a = slash(a)
-		return within(a, root) || (realRoot != "" && within(a, realRoot))
-	}
+	inRepo := func(a string) bool { return roots.has(slash(a)) }
 	wantManifest := slash(filepath.Join(pkgAbs, "Cargo.toml"))
 	realManifest := ""
 	if ev, err := filepath.EvalSymlinks(filepath.Join(pkgAbs, "Cargo.toml")); err == nil {
@@ -252,12 +295,12 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 	files := map[string]bool{}
 	dirs := map[string]bool{}
 	addFile := func(p string) {
-		p = slash(p)
+		p = roots.canon(p)
 		if !inRepo(p) {
 			return
 		}
 		files[p] = true
-		if strings.HasSuffix(p, ".rs") && !strings.Contains("/"+p+"/", "/vendor/") && !strings.Contains("/"+p+"/", "/target/") {
+		if repoSourceFile(p, roots.root, roots.real) {
 			dirs[slash(filepath.Dir(filepath.FromSlash(p)))] = true
 		}
 	}
@@ -316,7 +359,7 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 				deps := ParseDepInfo(b)
 				base := inferDepBase(a.TargetSrc, deps)
 				for _, d := range deps {
-					abs := resolveDepPath(d, base, manifestDir, opt.Root)
+					abs := roots.canon(resolveDepPath(d, base, manifestDir, opt.Root))
 					if inRepo(abs) {
 						addFile(abs)
 					}
@@ -356,19 +399,19 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 	// binary's atexit profile dump never writes default_*.profraw into pkgAbs).
 	lctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	lcmd := exec.CommandContext(lctx, tg.bin, "--list", "--format=terse")
-	lcmd.Dir = pkgAbs
-	lcmd.Env = testProcessEnv(opt.Env, pkgAbs, u.Package, discardProfile)
+	lcmd := tg.cargoRun(lctx, opt, discardProfile, "--list", "--format=terse")
 	var lout, lerr bytes.Buffer
 	lcmd.Stdout, lcmd.Stderr = &lout, &lerr
-	setProcessGroup(lcmd)
-	lcmd.Cancel = func() error { return killTree(lcmd) }
-	lcmd.WaitDelay = 10 * time.Second
 	if err := lcmd.Run(); err != nil {
 		tg.Err = fmt.Sprintf("--list: %v %s", err, firstN(strings.TrimSpace(lerr.String()+" "+lout.String()), 300))
 		return
 	}
-	names, err := ParseTestList(lout.String())
+	listed, rebuilt := cargoRunOutput(lout.String())
+	if rebuilt != "" {
+		tg.Err = "--list: " + rebuilt
+		return
+	}
+	names, err := ParseTestList(listed)
 	if err != nil {
 		tg.Err = "--list: " + err.Error()
 		return
@@ -376,26 +419,52 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 	tg.Names = names
 }
 
-func testProcessEnv(extra []string, manifestDir, pkgName, profPattern string) []string {
-	env := rustEnv(extra)
-	set := func(k, v string) {
-		if v == "" {
-			return
+// cargoRun returns the command running the target's test binary through `cargo test <the build's selection> -- <libtest>`,
+// with the build's environment (so that Cargo finds the binary fresh and runs it as is) and LLVM_PROFILE_FILE. Cargo, not
+// bgraph, gives the test process what `cargo test` gives it: the variables Cargo sets for crates (CARGO, CARGO_MANIFEST_DIR,
+// CARGO_PKG_*...) and build scripts' rustc-env, the dynamic library search path (target/*/deps, build-script link-search
+// directories, the sysroot) and target.<triple>.runner. Reproducing those by hand would miss some, and a test reading one
+// would be recorded on another path than in the project's runs. The cost is Cargo's start-up and freshness check per run.
+func (tg *Target) cargoRun(ctx context.Context, opt RunOptions, profile string, libtest ...string) *exec.Cmd {
+	args := append(slices.Clone(tg.cargoArgs), "--")
+	args = append(args, libtest...)
+	cmd := exec.CommandContext(ctx, opt.Cargo, args...)
+	cmd.Dir = opt.abs(tg.Unit.Dir)
+	cmd.Env = append(slices.Clone(tg.cargoEnv), "LLVM_PROFILE_FILE="+profile)
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error { return killTree(cmd) }
+	cmd.WaitDelay = 10 * time.Second
+	return cmd
+}
+
+// cargoRunOutput splits the stdout of a cargoRun into the test binary's output (Cargo's JSON messages removed) and why
+// the run cannot be used ("" when it can): Cargo rebuilt an artifact, so the binary that ran is not the one whose
+// coverage mapping llvm-cov reads.
+func cargoRunOutput(out string) (string, string) {
+	var b strings.Builder
+	rebuilt := ""
+	for _, line := range strings.SplitAfter(out, "\n") {
+		t := strings.TrimSpace(line)
+		if !strings.HasPrefix(t, "{\"reason\":") {
+			b.WriteString(line)
+			continue
 		}
-		out := env[:0]
-		for _, kv := range env {
-			n, _, _ := strings.Cut(kv, "=")
-			if n == k || runtime.GOOS == "windows" && strings.EqualFold(n, k) {
-				continue
-			}
-			out = append(out, kv)
+		var msg struct {
+			Reason string `json:"reason"`
+			Fresh  *bool  `json:"fresh"`
+			Target struct {
+				Name string `json:"name"`
+			} `json:"target"`
 		}
-		env = append(out, k+"="+v)
+		if json.Unmarshal([]byte(t), &msg) != nil {
+			b.WriteString(line)
+			continue
+		}
+		if msg.Reason == "compiler-artifact" && msg.Fresh != nil && !*msg.Fresh && rebuilt == "" {
+			rebuilt = "cargo rebuilt " + msg.Target.Name + " between the build and the run: the binary that ran is not the one recorded"
+		}
 	}
-	set("CARGO_MANIFEST_DIR", manifestDir)
-	set("CARGO_PKG_NAME", pkgName)
-	set("LLVM_PROFILE_FILE", profPattern)
-	return env
+	return b.String(), rebuilt
 }
 
 // Collect builds every target's instrumented test binary, lists its test functions, then runs each kept test function alone in
@@ -462,9 +531,10 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]*Target, []Ou
 		mu.Lock()
 		defer mu.Unlock()
 		outs[i] = o
+		// A run that ends after ctx is done may have been killed by the cancellation: its outcome says nothing about the test.
 		finished[i] = ctx.Err() == nil
 		done++
-		if opt.Progress != nil {
+		if opt.Progress != nil && finished[i] { // a run cut short by cancellation is not reported (it is not stored)
 			opt.Progress(done, len(jobsList), o)
 		}
 	})
@@ -514,22 +584,22 @@ func runTest(ctx context.Context, opt RunOptions, profDir string, tg *Target, na
 	defer cancel()
 	runArgs := append([]string{"--exact", "--test-threads=1"}, opt.TestArgs...)
 	runArgs = append(runArgs, name)
-	pkgAbs := opt.abs(tg.Unit.Dir)
 	profPattern := filepath.Join(profDir, "bgraph-%p-%m.profraw")
-	cmd := exec.CommandContext(rctx, tg.bin, runArgs...)
-	cmd.Dir = pkgAbs
-	cmd.Env = testProcessEnv(opt.Env, pkgAbs, tg.Unit.Package, profPattern)
+	cmd := tg.cargoRun(rctx, opt, profPattern, runArgs...)
 	var tb tailBuffer
 	var fullOut bytes.Buffer
 	mw := &multiLimitedWriter{tail: &tb, buf: &fullOut, max: 256 * 1024}
 	cmd.Stdout, cmd.Stderr = mw, mw
-	setProcessGroup(cmd)
-	cmd.Cancel = func() error { return killTree(cmd) }
-	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()
 	o.Tail = tb.String()
 	// Include o.Tail so tests printing >256 KiB (e.g. under --nocapture) do not lose libtest's trailing verdict line.
-	v := ParseTestOutput(fullOut.String()+"\n"+o.Tail, name)
+	full, rebuilt := cargoRunOutput(fullOut.String())
+	tail, _ := cargoRunOutput(o.Tail)
+	if rebuilt != "" {
+		o.Err = rebuilt
+		return o
+	}
+	v := ParseTestOutput(full+"\n"+tail, name)
 	o.Ran, o.Ignored, o.NoTests = v.Ran, v.Ignored, v.NoTests
 	if rctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 		o.TimedOut = true
@@ -592,15 +662,7 @@ func runTest(ctx context.Context, opt RunOptions, profDir string, tg *Target, na
 		o.Incomplete = append(o.Incomplete, "llvm-cov export: "+err.Error())
 		return o
 	}
-	root := slash(opt.Root)
-	realRoot := ""
-	if ev, err := filepath.EvalSymlinks(opt.Root); err == nil && slash(ev) != root {
-		realRoot = slash(ev)
-	}
-	inRepo := func(a string) bool {
-		a = slash(a)
-		return within(a, root) || (realRoot != "" && within(a, realRoot))
-	}
+	roots := newRepoRoots(opt.Root)
 	o.Lines = map[string]LineSet{}
 	unmapped := map[string]bool{}
 	for fn, ls := range cov {
@@ -608,7 +670,7 @@ func runTest(ctx context.Context, opt RunOptions, profDir string, tg *Target, na
 		if !filepath.IsAbs(fn) {
 			abs = slash(filepath.Join(opt.Root, filepath.FromSlash(fn)))
 		}
-		if !inRepo(abs) {
+		if abs = roots.canon(abs); !roots.has(abs) {
 			continue
 		}
 		if st, err := os.Stat(filepath.FromSlash(abs)); err != nil || st.IsDir() {
@@ -670,4 +732,22 @@ func (t *tailBuffer) String() string {
 		b = b[len(b)-8192:]
 	}
 	return string(bytes.ToValidUTF8(b, []byte("?")))
+}
+
+// repoSourceFile reports whether p (a compiled file inside the repository, absolute, forward slashes) is a `.rs` source of
+// the repository's own: not under a vendor/ or target/ directory of the repository. Only the part of p inside the repository
+// (roots: its root and real root) counts, so a repository checked out under a directory named target or vendor keeps its
+// sources.
+func repoSourceFile(p string, roots ...string) bool {
+	if !strings.HasSuffix(p, ".rs") {
+		return false
+	}
+	for _, r := range roots {
+		if r == "" || !within(p, r) {
+			continue
+		}
+		rel := "/" + strings.TrimPrefix(p[len(strings.TrimSuffix(r, "/")):], "/")
+		return !strings.Contains(rel, "/vendor/") && !strings.Contains(rel, "/target/")
+	}
+	return false
 }

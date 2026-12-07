@@ -46,7 +46,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	defer ix.Close()
+	defer closeIndex(ix, stderr)
 
 	rep, err := ix.Init(ctx, bgraph.InitOptions{Write: *write, Force: *force})
 	if err != nil {

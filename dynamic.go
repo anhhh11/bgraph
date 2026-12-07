@@ -169,7 +169,7 @@ func (ix *Index) applyDynamic(ctx context.Context, ch Change, in selector.Input,
 			continue
 		}
 		if eco == rustdyn.Eco {
-			sel = ix.applyRustTests(ctx, in, res, sel) // per-test-function layer inside Cargo targets (docs/dynamic-layer.md §13)
+			sel = ix.applyRustTests(ctx, in, res, sel) // per-test-function layer inside Cargo targets
 			continue
 		}
 		if eco == dartdyn.Eco {

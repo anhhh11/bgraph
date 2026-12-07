@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/qxbao/bgraph/internal/audit"
-	"github.com/qxbao/bgraph/internal/model"
 )
 
 func initAuditTestRepo(t *testing.T, files map[string]string) string {
@@ -580,20 +579,15 @@ func TestAuditGradleRootAndJVMTypeStemCollision(t *testing.T) {
 	}
 }
 
-func TestAuditRustClassFilter(t *testing.T) {
+// A failure of a test function the Rust layer removed from a narrowed Cargo target is missed (with the narrowing reason); a
+// kept one is covered; a name the narrowing does not know is unmapped.
+func TestAuditRustNarrowedTarget(t *testing.T) {
 	root := initAuditTestRepo(t, map[string]string{
-		"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-		"src/lib.rs": `pub fn add(a: i32, b: i32) -> i32 { a + b }
-#[cfg(test)]
-mod tests {
-	#[test]
-	fn kept_fn() {}
-	#[test]
-	fn dropped_fn() {}
-}
-`,
+		"Cargo.toml":   "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"src/lib.rs":   "pub fn one() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept() {}\n    #[test]\n    fn gone() {}\n}\n",
+		"tests/api.rs": "#[test]\nfn api_kept() {}\n",
 	})
-
+	editRepoFile(t, root, "src/lib.rs", "pub fn one() -> i32 { 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept() {}\n    #[test]\n    fn gone() {}\n}\n")
 	ctx := context.Background()
 	ix, err := Open(ctx, root, Options{MemoryOnly: true})
 	if err != nil {
@@ -604,39 +598,37 @@ mod tests {
 	if err != nil {
 		t.Fatal(err)
 	}
-
 	sel := Selection{
 		Scope:   TierGraph,
 		Changed: []string{"src/lib.rs"},
 		Tests: []SelectedTest{
-			{Unit: ".::lib", Project: ".", Runner: "cargo", Package: "demo", ClassFilter: true, Classes: []string{"tests::kept_fn"}},
+			{Unit: ".::lib", Project: ".", Runner: "cargo", ClassFilter: true, Classes: []string{"tests::kept"}},
+			{Unit: ".::test:api", Project: ".", Runner: "cargo"},
 		},
-		Narrowed: []NarrowedTest{
-			{Unit: ".::lib#tests::dropped_fn", Reason: "none of the changed functions were executed"},
-		},
+		Narrowed: []NarrowedTest{{Unit: ".::lib#tests::gone", Reason: "executed no changed function"}},
 	}
-	junit := `<?xml version="1.0" encoding="UTF-8"?>
-<testsuites>
-  <testsuite name="demo">
-    <testcase classname="demo" name="tests::kept_fn"><failure/></testcase>
-    <testcase classname="demo" name="tests::dropped_fn"><failure/></testcase>
-  </testsuite>
-</testsuites>`
-	rep := ix.auditSelection(sel, false, 1, an, []AuditResult{mustParseAudit(t, junit, "junit")})
-	if rep.Clean || len(rep.Missed) != 1 || len(rep.Unmapped) != 0 {
-		t.Fatalf("expected 1 Missed (tests::dropped_fn), got %+v", rep)
-	}
-	if rep.Missed[0].Unit != ".::lib" || !strings.Contains(rep.Missed[0].Reason, "tests::dropped_fn") ||
-		!strings.Contains(rep.Missed[0].Reason, "none of the changed functions were executed") {
-		t.Errorf("unexpected missed entry: %+v", rep.Missed[0])
-	}
-	dedup := dedupMatches([]unitMatch{
-		{unit: model.TestUnit{Eco: "rust", ID: ".::lib"}, class: "tests::kept_fn"},
-		{unit: model.TestUnit{Eco: "rust", ID: ".::lib"}, class: "tests::dropped_fn"},
-		{unit: model.TestUnit{Eco: "rust", ID: ".::lib"}, class: "tests::kept_fn"},
-	})
-	if len(dedup) != 2 {
-		t.Errorf("dedupMatches collapsed distinct Rust test functions: got %+v", dedup)
+	for _, tc := range []struct {
+		name, junit      string
+		missed, unmapped int
+		reason           string
+	}{
+		// nextest: classname is the binary ID, name the full test path.
+		{name: "nextest removed", junit: `<testsuite name="fx"><testcase classname="fx" name="tests::gone"><failure/></testcase></testsuite>`, missed: 1, reason: "tests::gone was removed by the dynamic layer: executed no changed function"},
+		{name: "nextest kept", junit: `<testsuite name="fx"><testcase classname="fx" name="tests::kept"><failure/></testcase></testsuite>`},
+		// libtest JUnit: classname is the module path, name the function.
+		{name: "libtest removed", junit: `<testsuite name="test"><testcase classname="tests" name="gone"><failure/></testcase></testsuite>`, missed: 1, reason: "tests::gone"},
+		{name: "libtest kept", junit: `<testsuite name="test"><testcase classname="tests" name="kept"><failure/></testcase></testsuite>`},
+		{name: "unknown name", junit: `<testsuite name="fx"><testcase classname="fx" name="tests::other::gone"><failure/></testcase></testsuite>`, unmapped: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := ix.auditSelection(sel, false, 1, an, []AuditResult{mustParseAudit(t, tc.junit, "junit")})
+			if len(rep.Missed) != tc.missed || len(rep.Unmapped) != tc.unmapped {
+				t.Fatalf("report %+v", rep)
+			}
+			if tc.missed > 0 && (rep.Missed[0].Unit != ".::lib" || !strings.Contains(rep.Missed[0].Reason, tc.reason)) {
+				t.Fatalf("missed %+v", rep.Missed[0])
+			}
+		})
 	}
 }
 
@@ -991,7 +983,7 @@ test "shared root check" {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if repZig.Clean || len(repZig.Missed) != 1 || repZig.Missed[0].Unit != "zig:pkgs/app::test:pkgs/shared/shared_test.zig" {
+	if repZig.Clean || len(repZig.Missed) != 1 || repZig.Missed[0].Unit != "zig:pkgs/app::test:../shared/shared_test.zig" {
 		t.Fatalf("cross-dir Zig addTest attribution failed: %+v", repZig)
 	}
 

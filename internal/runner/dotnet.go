@@ -41,22 +41,37 @@ func dotnetCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 		env := mergeEnv(t.RunnerEnv)
 		if t.ClassFilter {
 			if len(t.Classes) == 0 {
-				cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: append([]string{"dotnet", "build", proj}, dotnetBuildArgs(t.RunnerArgs)...), Env: env,
-					Note: "class layer: no test class of this project is affected; it is only built"})
+				bArgs, dropped := dotnetBuildArgs(t.RunnerArgs, t.Config != "")
+				note := "class layer: no test class of this project is affected; it is only built"
+				if dropped {
+					note += " (runner_args that dotnet build does not accept are left out)"
+				}
+				cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: append([]string{"dotnet", "build", proj}, bArgs...), Env: env, Note: note})
 				continue
 			}
-			if f := dotnetClassFilter(t.Classes); len(f)+argLen(t.RunnerArgs) <= maxArgs(opt) {
+			// A --filter in runner_args is combined with the class filter (both must match): two --filter options would
+			// make dotnet test fail or keep only one of them.
+			userFilter, rArgs := dotnetUserFilter(t.RunnerArgs)
+			f := dotnetClassFilter(t.Classes)
+			if userFilter != "" {
+				f = "(" + userFilter + ")&(" + f + ")"
+			}
+			if len(f)+argLen(rArgs) <= maxArgs(opt) {
 				argv := []string{"dotnet", "test", proj, "--filter", f}
 				if t.Config != "" {
 					argv = []string{"dotnet", "test", "--project", proj, "--filter", f}
 					mtp = true
 				}
-				argv = append(argv, t.RunnerArgs...)
+				argv = append(argv, rArgs...)
 				cmds = append(cmds, Command{Runner: "dotnet", Project: ".", Argv: argv, Env: env,
 					Note: fmt.Sprintf("class layer: %d test classes", len(t.Classes))})
 				continue
 			}
-			notes = append(notes, fmt.Sprintf("dotnet: the class filter of %s is longer than %d characters: the whole project runs", proj, maxArgs(opt)))
+			if len(rArgs) > 0 {
+				notes = append(notes, fmt.Sprintf("dotnet: the class filter of %s and its runner_args are longer than %d characters: the whole project runs", proj, maxArgs(opt)))
+			} else {
+				notes = append(notes, fmt.Sprintf("dotnet: the class filter of %s is longer than %d characters: the whole project runs", proj, maxArgs(opt)))
+			}
 		}
 		argv := []string{"dotnet", "test"}
 		if t.Config != "" {
@@ -89,33 +104,6 @@ func dotnetClassFilter(classes []string) string {
 		parts = append(parts, "FullyQualifiedName~"+b.String())
 	}
 	return strings.Join(parts, "|")
-}
-
-// dotnetBuildArgs filters `dotnet test` runner_args down to switches accepted by `dotnet build` when a narrowed project
-// has 0 affected test classes (dropping `--` RunSettings arguments and test-only switches that fail with MSB1001).
-func dotnetBuildArgs(args []string) []string {
-	var out []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			break
-		}
-		name, hasVal := splitDotnetSwitch(a)
-		switch name {
-		case "--no-build", "--blame", "--blame-crash", "--blame-crash-collect-always", "--blame-hang", "--list-tests", "-t", "--report-trx":
-			continue
-		case "--logger", "-l", "--results-directory", "--filter", "--collect", "--settings", "-s",
-			"--diag", "-d", "--test-adapter-path", "-a", "--environment", "-e",
-			"--blame-crash-dump-type", "--blame-hang-dump-type", "--blame-hang-timeout",
-			"--report-trx-filename", "--max-parallel-test-modules", "--minimum-expected-tests":
-			if !hasVal && i+1 < len(args) && args[i+1] != "--" {
-				i++
-			}
-			continue
-		}
-		out = append(out, a)
-	}
-	return out
 }
 
 func splitDotnetSwitch(a string) (name string, hasInlineValue bool) {

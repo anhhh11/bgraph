@@ -38,10 +38,9 @@ instructions, and because it then works without the server.
 `SKILL.md` that bgraph did not write is never overwritten or removed.
 
 **The hook** runs `bgraph agent hook` after every shell command (Claude Code's `Bash` and, on Windows, `PowerShell`
-tools; Codex's `Bash`). When the command ran a whole test suite across any of bgraph's 13 ecosystems (`go test ./...`,
-`npm test`, `pytest` or `cargo test` without a filter, `mvn test`, `./gradlew test`, `sbt test`, `mill __.test`, `dotnet test`,
-`rspec`, `phpunit` or `composer test`, `swift test`, `ctest`, `meson test`, `dart test` or `flutter test`, `zig build test`,
-`mix test`, `make test` and similar), it adds
+tools; Codex's `Bash`). When the command ran a whole test suite across any of bgraph's 11 ecosystems (`go test ./...`,
+`npm test`, `pytest` or `cargo test` without a filter, `mvn test`, `./gradlew test`, `dotnet test`, `rspec`, `phpunit`
+or `composer test`, `swift test`, `ctest`, `meson test`, `dart test` or `flutter test`, `make test` and similar), it adds
 one sentence to the agent's context pointing at `bgraph command`, at most once per session. Targeted or filtered runs
 (`go test ./pkg`, `pytest -k ...`, `swift test --skip ...`, `ctest -R ...`, `meson test -C build foo`,
 `dart test test/a_test.dart`, `composer test -- --filter ...`) are left alone. It never blocks a command and never fails
@@ -76,13 +75,14 @@ replaces *which* tests, at a moment the agent has already chosen.
 bgraph mcp [--root DIR] [--state-dir DIR] [--remote[=ADDR]] [--local-fallback] [--text-only] [--ops-log FILE] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env]
 ```
 
-`bgraph mcp` serves seven read-only tools over stdio, keeping one `*bgraph.Index` open for the session so the scan cache,
-racy-safe working-tree analysis memo and dynamic-layer interpreter probes stay warm (or proxying to a shared cross-OS
-`bgraph serve` background daemon when `--remote` is passed, with automatic `--local-fallback` when the daemon is not
-running). Durable cache warnings (`ix.Warnings()`) are surfaced in
-`notes` across tool responses. The server instructions tell the agent to call `impact_preview` before editing manifests,
-configs or shared modules, to call `test_commands` after editing code and run what it returns, to treat `scope: full` as
-"run the whole suite", and to read the `widening` section.
+`bgraph mcp` serves seven tools over stdio (all read-only except `test_commands`, which writes runner list files into
+`list_dir`: a relative `list_dir` goes under the state directory, never the working tree, and a directory inside the
+repository is refused), keeping one `*bgraph.Index` open for the session so the scan cache, racy-safe working-tree
+analysis memo and dynamic-layer interpreter probes stay warm (or proxying to a shared cross-OS `bgraph serve` background
+daemon when `--remote` is passed, with automatic `--local-fallback` when the daemon is not running). Durable cache
+warnings (`ix.Warnings()`) are surfaced in `notes` across tool responses. The server instructions tell the agent to call
+`impact_preview` before editing manifests, configs or shared modules, to call `test_commands` after editing code and run
+what it returns, to treat `scope: full` as "run the whole suite", and to read the `widening` section.
 
 | Tool | Arguments | When an agent uses it |
 |---|---|---|
@@ -96,12 +96,13 @@ configs or shared modules, to call `test_commands` after editing code and run wh
 
 **Token-saving `compact`, `text_only` and `budget_tokens` modes.** On large repositories or high-fan-out files, per-item
 `reasons`, `files` and `chain` arrays dominate `affected_tests`, `dependents_of` and `impact_preview` payloads. Passing
-`"compact": true` omits those verbose arrays in JSON; passing `"text_only": true` (or `bgraph mcp --text-only`) omits
-duplicate `structuredContent` JSON on the MCP wire (saving another 40–65% of wire tokens); and passing `"budget_tokens": N`
-applies max-min fair `waterFill` truncation across queried files or projects so small buckets are never starved while
-every fail-closed section (`scope`, `risk`, `widening`, `warnings`, `unresolved`, `test_commands`, `truncated` and
-`*_total` counts) stays 100% intact. `--ops-log FILE` appends per-call JSONL latency and token telemetry. When an agent
-needs the exact dependency chain for a specific test or file, it can follow up with `explain_selection`.
+`"compact": true` sets those verbose arrays to null in JSON (`runner_paths` and `test_modules`, which a runner needs, are
+kept) and condenses preview lists in `Text()`; passing `"text_only": true` (or `bgraph mcp --text-only`) omits duplicate
+`structuredContent` JSON on the MCP wire (saving another 40–65% of wire tokens); and passing `"budget_tokens": N` applies
+max-min fair `waterFill` truncation across queried files or projects so small buckets are never starved while every
+fail-closed section (`scope`, `risk`, `widening`, `warnings`, `unresolved`, `test_commands`, `truncated` and `*_total`
+counts) stays 100% intact. `--ops-log FILE` appends per-call JSONL latency and token telemetry. When an agent needs the
+exact dependency chain for a specific test or file, it can follow up with `explain_selection`.
 
 ### Bare agent (without bgraph) vs. bgraph MCP
 

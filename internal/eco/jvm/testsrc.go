@@ -19,14 +19,12 @@ import (
 // testSourceExts are the Java/Kotlin source files prefetched directly for path literals (.scala and .groovy go through scancache).
 var testSourceExts = map[string]bool{".java": true, ".kt": true}
 
-// testSource: rel (relative to the unit directory) is a source file of a test source set: src/test*/**, src/*Test/** (Kotlin
-// Multiplatform jvmTest, commonTest, Android androidTest), src/it/**, src/testFixtures/**, or Mill's test/** / it/**.
+// testSource: rel (relative to the directory of a Maven, Gradle or sbt unit) is a source file of a test source set:
+// src/test*/**, src/*Test/** (Kotlin Multiplatform jvmTest, commonTest, Android androidTest), src/it/**, src/testFixtures/**.
+// Mill units go through unitTestSource: their test sources are in the module's test object directories.
 func testSource(rel string) bool {
-	if !testSourceExts[path.Ext(rel)] && path.Ext(rel) != ".scala" && path.Ext(rel) != ".groovy" {
+	if !isLiteralSourceExt(path.Ext(rel)) {
 		return false
-	}
-	if strings.HasPrefix(rel, "test/") || strings.HasPrefix(rel, "it/") {
-		return true
 	}
 	r, ok := strings.CutPrefix(rel, "src/")
 	if !ok {
@@ -159,4 +157,10 @@ func literalTarget(s, base string) (string, bool) {
 		return "", false
 	}
 	return tg, true
+}
+
+// isLiteralSourceExt: the path literals of test sources with this extension are dependencies (.java/.kt read directly,
+// .scala/.groovy through the scan cache).
+func isLiteralSourceExt(ext string) bool {
+	return testSourceExts[ext] || ext == ".scala" || ext == ".groovy"
 }

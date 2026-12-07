@@ -74,9 +74,6 @@ end
 	if !reflect.DeepEqual(got.Elixir.Impls, wantImpls) {
 		t.Fatalf("Impls = %+v, want %+v", got.Elixir.Impls, wantImpls)
 	}
-	if !got.Elixir.HasCompileEnv {
-		t.Error("expected HasCompileEnv = true")
-	}
 
 	hasRef := func(kind model.ImportKind, spec string, dyn bool) bool {
 		for _, r := range got.Imports {

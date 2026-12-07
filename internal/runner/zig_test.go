@@ -37,3 +37,30 @@ func TestZigCommands(t *testing.T) {
 		t.Fatalf("commands mismatch:\n got: %+v\nwant: %+v", plan.Commands, want)
 	}
 }
+
+// [runner_args] / [runner_env] apply per unit setup; a unit may list several build steps.
+func TestZigCommandsRunnerArgsAndSteps(t *testing.T) {
+	sel := model.Selection{
+		Scope: model.TierGraph,
+		Tests: []model.SelectedTest{
+			{Unit: zig.UnitID(".", "src/t.zig"), Project: ".", Package: "test-libc test", Runner: zig.RunnerZigBuild,
+				RunnerArgs: []string{"-Doptimize=ReleaseSafe"}, RunnerEnv: []string{"ZIG_DEBUG=1"}},
+			{Unit: zig.UnitID(".", "src/u.zig"), Project: ".", Package: "test-libc", Runner: zig.RunnerZigBuild,
+				RunnerArgs: []string{"-Doptimize=ReleaseSafe"}, RunnerEnv: []string{"ZIG_DEBUG=1"}},
+			{Unit: zig.UnitID(".", "src/m.zig"), Project: ".", Package: "src/m.zig", Runner: zig.RunnerZigTest,
+				RunnerArgs: []string{"-lc"}},
+		},
+	}
+	plan, err := Commands(sel, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Command{
+		{Runner: zig.RunnerZigBuild, Project: ".", Argv: []string{"zig", "build", "test", "-Doptimize=ReleaseSafe"}, Env: []string{"ZIG_DEBUG=1"}},
+		{Runner: zig.RunnerZigBuild, Project: ".", Argv: []string{"zig", "build", "test-libc", "-Doptimize=ReleaseSafe"}, Env: []string{"ZIG_DEBUG=1"}},
+		{Runner: zig.RunnerZigTest, Project: ".", Argv: []string{"zig", "test", "src/m.zig", "-lc"}},
+	}
+	if !reflect.DeepEqual(plan.Commands, want) {
+		t.Fatalf("commands mismatch:\n got: %+v\nwant: %+v", plan.Commands, want)
+	}
+}

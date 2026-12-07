@@ -37,13 +37,14 @@ import (
 )
 
 // ScannerVersion: bump this string whenever scanner behavior changes (lexer, import recognition rules) to invalidate the durable cache.
-const ScannerVersion = "js-2+sfc-1+rs-2+py-2+go-3+php-5+rb-9+swift-6+cpp-3+dart-4+zig-1+ex-1+jvm-3"
+const ScannerVersion = "js-2+sfc-1+rs-3+py-2+go-4+php-5+rb-9+swift-6+cpp-3+dart-4+zig-2+ex-2+jvm-3"
 
 // Cache is a caching eco.Scanner, safe for concurrent use.
 type Cache struct {
 	mu       sync.Mutex
 	m        map[string]model.ScanResult
 	dirty    map[string]struct{} // keys in m not yet written to the store
+	touched  map[string]struct{} // keys read from the store whose row was last used before today (Flush marks them used)
 	db       *sql.DB             // nil: memory-only
 	get      *sql.Stmt
 	getBatch *sql.Stmt
@@ -51,13 +52,14 @@ type Cache struct {
 	links    map[string]string   // blob OID of a symbolic link → its target (see LinkTarget)
 	newLinks map[string]struct{} // links not yet written to the store
 	warnings []string
+	getCalls int // single-key store queries run by lookup (tests)
 	Hits     int
 	Misses   int
 }
 
 // New creates an empty, memory-only cache.
 func New() *Cache {
-	return &Cache{m: map[string]model.ScanResult{}, dirty: map[string]struct{}{}, links: map[string]string{}, newLinks: map[string]struct{}{}}
+	return &Cache{m: map[string]model.ScanResult{}, dirty: map[string]struct{}{}, touched: map[string]struct{}{}, links: map[string]string{}, newLinks: map[string]struct{}{}}
 }
 
 // LinkTarget returns the target stored in the symbolic-link blob oid, if known (gitx.LinkCache). Blobs are content-addressed,
@@ -93,11 +95,57 @@ func (c *Cache) PutLinkTarget(oid, target string) {
 	c.newLinks[oid] = struct{}{}
 }
 
+// ErrStateInRepo: the state directory lies inside the repository. Its files (scan.sqlite, analysis/, dynamic/) would be
+// untracked changes of the working tree bgraph diffs, and `bgraph record` would refuse the dirty tree.
+var ErrStateInRepo = errors.New("the state directory is inside the repository")
+
+// CheckOutsideRepo returns an error wrapping ErrStateInRepo when dir is repoRoot or lies under it (symbolic links
+// resolved where the paths exist; case-insensitive where the OS is).
+func CheckOutsideRepo(dir, repoRoot string) error {
+	d, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	r, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return err
+	}
+	for _, dd := range realForms(d) {
+		for _, rr := range realForms(r) {
+			if rel, err := filepath.Rel(rr, dd); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("%w: %s is in %s; use a directory outside it", ErrStateInRepo, d, r)
+			}
+		}
+	}
+	return nil
+}
+
+// realForms returns p and, when it differs, p with symbolic links resolved in its longest existing prefix.
+func realForms(p string) []string {
+	out := []string{p}
+	rest := ""
+	for cur := p; ; {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			if r := filepath.Join(real, rest); r != p {
+				out = append(out, r)
+			}
+			return out
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return out
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
+}
+
 // DefaultDir returns the repo's cache directory: $BGRAPH_CACHE_DIR/<first 16 hex of sha256(canonical repo key)> when
 // BGRAPH_CACHE_DIR is set, else os.UserCacheDir()/bgraph/<first 16 hex of sha256(canonical repo key)>.
 // Linked git worktrees resolve to their shared git-common-dir so all worktrees reuse the same content-addressed
 // scan.sqlite and commit snapshots without spawning a git subprocess.
-// Never inside the repo unless BGRAPH_CACHE_DIR points there.
+// A BGRAPH_CACHE_DIR inside the repo is an error (ErrStateInRepo). The user cache directory is not checked: a repository
+// may hold the home directory (dotfiles), and the cache there is expected to be ignored.
 func DefaultDir(repoRoot string) (string, error) {
 	abs, err := filepath.Abs(repoRoot)
 	if err != nil {
@@ -108,6 +156,9 @@ func DefaultDir(repoRoot string) (string, error) {
 		base, err = filepath.Abs(env)
 		if err != nil {
 			return "", err
+		}
+		if err := CheckOutsideRepo(base, abs); err != nil {
+			return "", fmt.Errorf("BGRAPH_CACHE_DIR: %w", err)
 		}
 	} else {
 		u, err := os.UserCacheDir()
@@ -251,10 +302,6 @@ func lang(p string) string {
 		return "swift"
 	case ".dart":
 		return "dart"
-	case ".zig":
-		return "zig"
-	case ".ex", ".exs":
-		return "elixir"
 	case ".scala", ".sc":
 		return "scala"
 	case ".groovy":
@@ -263,6 +310,10 @@ func lang(p string) string {
 		if jvmscan.IsTestSourcePath(p) {
 			return "jvm_lit"
 		}
+	case ".ex", ".exs":
+		return "elixir"
+	case ".zig":
+		return "zig"
 	case ".rb", ".rake", ".ru", ".gemspec":
 		return "rb"
 	}
@@ -320,26 +371,33 @@ func phpInclude(b []byte) bool {
 // path-dependent scanner mode (Go _test.go files extract fixture/path literals), and the content key.
 func cacheKey(l, p, key string) string {
 	ext := strings.ToLower(path.Ext(p))
-	if l == "go" && strings.HasSuffix(path.Base(p), "_test.go") {
+	if l == "go" && goscan.IsTest(p) {
 		return ScannerVersion + ":" + l + ":" + ext + ":test:" + key
 	}
 	return ScannerVersion + ":" + l + ":" + ext + ":" + key
 }
 
-// lookup searches memory, then the durable store. Does not touch Hits/Misses.
-func (c *Cache) lookup(ck string) (model.ScanResult, bool) {
+// lookup searches memory, then (if store) the durable store. Does not touch Hits/Misses.
+func (c *Cache) lookup(ck string, store bool) (model.ScanResult, bool) {
 	c.mu.Lock()
 	if r, ok := c.m[ck]; ok {
 		c.mu.Unlock()
 		return r, true
 	}
 	stmt := c.get
+	if !store {
+		stmt = nil
+	}
+	if stmt != nil {
+		c.getCalls++
+	}
 	c.mu.Unlock()
 	if stmt == nil {
 		return model.ScanResult{}, false
 	}
 	var blob []byte
-	err := stmt.QueryRow(ck).Scan(&blob)
+	var used int64
+	err := stmt.QueryRow(ck).Scan(&blob, &used)
 	if err == nil {
 		r, derr := decode(blob)
 		c.mu.Lock()
@@ -349,6 +407,9 @@ func (c *Cache) lookup(ck string) (model.ScanResult, bool) {
 			return model.ScanResult{}, false
 		}
 		c.m[ck] = r
+		if used < today() {
+			c.touched[ck] = struct{}{}
+		}
 		return r, true
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -360,7 +421,10 @@ func (c *Cache) lookup(ck string) (model.ScanResult, bool) {
 }
 
 // Scan scans file p of tree t.
-func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) {
+func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) { return c.scan(t, p, true) }
+
+// scan is Scan; store=false skips the durable store lookup, for keys a batch lookup already found missing there.
+func (c *Cache) scan(t tree.Tree, p string, store bool) (model.ScanResult, error) {
 	l := lang(p)
 	if l == "" {
 		return model.ScanResult{}, fmt.Errorf("no scanner for %s", p)
@@ -369,7 +433,7 @@ func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) {
 	ck := ""
 	if key != "" {
 		ck = cacheKey(l, p, key)
-		if r, ok := c.lookup(ck); ok {
+		if r, ok := c.lookup(ck, store); ok {
 			c.mu.Lock()
 			c.Hits++
 			c.mu.Unlock()
@@ -406,16 +470,16 @@ func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) {
 		r = swiftscan.Scan(b)
 	case "dart":
 		r = dartscan.Scan(b)
-	case "zig":
-		r = zigscan.Scan(b)
-	case "elixir":
-		r = exscan.Scan(b)
 	case "scala":
 		r = jvmscan.ScanScala(b)
 	case "groovy":
 		r = jvmscan.ScanGroovy(b)
 	case "jvm_lit":
 		r = jvmscan.ScanPathLiterals(b)
+	case "elixir":
+		r = exscan.Scan(b)
+	case "zig":
+		r = zigscan.Scan(b)
 	default:
 		r = jsscan.Scan(p, b)
 	}
@@ -501,6 +565,7 @@ func (c *Cache) Prefetch(ctx context.Context, t tree.Tree, paths []string, worke
 				continue
 			}
 			if _, dup := seenMiss[it.ck]; dup {
+				hits++ // same content as a miss scanned below: served from the cache once that scan is done
 				continue
 			}
 			seenMiss[it.ck] = struct{}{}
@@ -526,7 +591,8 @@ func (c *Cache) Prefetch(ctx context.Context, t tree.Tree, paths []string, worke
 				if ctx.Err() != nil {
 					continue
 				}
-				_, _ = c.Scan(t, p) // read errors are left for a later Scan to report
+				// Every miss was looked up in the store by lookupBatch above (or there is no store): skip the per-key query.
+				_, _ = c.scan(t, p, false) // read errors are left for a later Scan to report
 			}
 		}()
 	}

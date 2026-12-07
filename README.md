@@ -5,7 +5,7 @@
 <h3 align="center">Your agent writes the code in minutes. Don't wait an hour for the tests.</h3>
 
 <p align="center">
-  <b>bgraph</b> runs only the tests a change can affect, across thirteen language ecosystems,<br>
+  <b>bgraph</b> runs only the tests a change can affect, across twelve language ecosystems,<br>
   and never silently skips one.
 </p>
 
@@ -17,7 +17,7 @@
   <a href="https://pkg.go.dev/github.com/qxbao/bgraph"><img src="https://img.shields.io/badge/API%20docs-pkg.go.dev-14B8A6?style=flat&labelColor=0F172A" alt="API docs on pkg.go.dev"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-F59E0B?style=flat&labelColor=0F172A" alt="License: Apache-2.0"></a>
   <br>
-  <a href="#supported-ecosystems"><img src="https://img.shields.io/badge/ecosystems-Node%20%C2%B7%20Python%20%C2%B7%20Rust%20%C2%B7%20JVM%20%C2%B7%20.NET%20%C2%B7%20Go%20%C2%B7%20Ruby%20%C2%B7%20PHP%20%C2%B7%20Swift%20%C2%B7%20C%2FC%2B%2B%20%C2%B7%20Dart%20%C2%B7%20Zig%20%C2%B7%20Elixir-white?style=flat&labelColor=0F172A" alt="Node, Python, Rust, JVM, .NET, Go, Ruby, PHP, Swift, C/C++, Dart, Zig, Elixir"></a>
+  <a href="#supported-ecosystems"><img src="https://img.shields.io/badge/ecosystems-Node%20%C2%B7%20Python%20%C2%B7%20Rust%20%C2%B7%20JVM%20%C2%B7%20.NET%20%C2%B7%20Go%20%C2%B7%20Ruby%20%C2%B7%20PHP%20%C2%B7%20Swift%20%C2%B7%20C%2FC%2B%2B%20%C2%B7%20Dart%20%C2%B7%20Elixir%20%C2%B7%20Zig-white?style=flat&labelColor=0F172A" alt="Node, Python, Rust, JVM, .NET, Go, Ruby, PHP, Swift, C/C++, Dart, Elixir, Zig"></a>
   <a href="#built-for-coding-agents"><img src="https://img.shields.io/badge/MCP-server%20included-white?style=flat&labelColor=0F172A" alt="MCP server included"></a>
   <a href="#github-action"><img src="https://img.shields.io/badge/GitHub%20Action-qxbao%2Fbgraph%40v0-white?style=flat&labelColor=0F172A&logo=githubactions&logoColor=white" alt="GitHub Action: qxbao/bgraph@v0"></a>
   <img src="https://img.shields.io/badge/tested%20on-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-white?style=flat&labelColor=0F172A" alt="Tested on Linux, macOS and Windows">
@@ -140,8 +140,8 @@ and per-task causes: [docs/benchmarks.md](docs/benchmarks.md).
 | <img src="https://cdn.simpleicons.org/swift" width="20" alt=""> | [**Swift**](docs/ecosystems/swift.md) | SwiftPM test target or package | `swift test`, XCTest, Swift Testing |
 | <img src="https://cdn.simpleicons.org/cplusplus" width="20" alt=""> | [**C / C++**](docs/ecosystems/cpp.md) | registered test or build project | CMake/CTest and Meson |
 | <img src="https://cdn.simpleicons.org/dart" width="20" alt=""> | [**Dart / Flutter**](docs/ecosystems/dart.md) | test file | `dart test`, `flutter test`, pub workspaces, melos, Flutter host-app inputs |
-| <img src="https://cdn.simpleicons.org/zig/F7A41D" width="20" alt=""> | [**Zig**](docs/ecosystems/zig.md) | test root or project | `zig test`, `zig build test`, `build.zig`, `build.zig.zon` |
 | <img src="https://cdn.simpleicons.org/elixir" width="20" alt=""> | [**Elixir**](docs/ecosystems/elixir.md) | test file | `mix test` (ExUnit), Mix umbrellas, path dependencies |
+| <img src="https://cdn.simpleicons.org/zig/F7A41D" width="20" alt=""> | [**Zig**](docs/ecosystems/zig.md) | test root or project | `zig test`, `zig build test`, `build.zig`, `build.zig.zon` |
 
 Polyglot repositories work out of the box: every ecosystem selects independently while cross-language contract specs
 (`.proto`, OpenAPI/Swagger, GraphQL `.graphql`/`.gql`, and SQL migrations/schemas) automatically link changed contract
@@ -158,7 +158,7 @@ symbols to generated stubs and consumer tests across languages.
 | 🔍 **Explainable & zero-mutation simulation** | `bgraph impact` simulates pre-edit blast radius and bottleneck hubs without touching disk; `bgraph explain`, `bgraph dependents`, `bgraph unresolved`, `bgraph doctor` and zero-placeholder `bgraph init` inspect and configure any repository. [CLI](docs/cli.md) |
 | ⚡ **Dynamic layer (10 ecosystems) & uRTS** | Optional per-test records narrow selections for Python, Node, JVM, .NET, Ruby, PHP, Go, Rust, Dart/Flutter and Elixir (with `--resume`, `--shard I/N`, `dynamic merge`, portable JVM/.NET fingerprints, and `uRTS` parameter-level config slicing), alongside opt-in verifying-trace result caching (`--reuse-passed`). [Dynamic layer](docs/dynamic-layer.md) |
 | 🧪 **3-state shadow audit & graduation gates** | Keep running the full suite while `bgraph audit` checks JUnit XML, VSTest `.trx`, Jest/Vitest JSON, Playwright JSON and `go test -json` across all 13 ecosystems, separating `clean`, `missed_regression` and `missed_flaky` (Git-Tree-SHA invariant) with `--summary --markdown` and `--gate`. [CLI](docs/cli.md#audit) |
-| 🤖 **Agent-first MCP v3 & warm daemon** | `bgraph agent install` configures Claude Code, Codex, Cursor and VS Code; `bgraph mcp` (and optional `bgraph serve` / `bgraph mcp --remote`) serves 7 read-only tools (`impact_preview`, `test_commands`, `affected_tests`, `dependents_of`, `explain_selection`, `unresolved_imports`, `repo_status`) with `compact`, `text_only` and fair `budget_tokens` water-filling. [Coding agents](docs/agents.md) |
+| 🤖 **Agent-first MCP v3 & warm daemon** | `bgraph agent install` configures Claude Code, Codex, Cursor and VS Code; `bgraph mcp` (and optional `bgraph serve` / `bgraph mcp --remote`) serves 7 tools (`impact_preview`, `test_commands`, `affected_tests`, `dependents_of`, `explain_selection`, `unresolved_imports`, `repo_status`) with `compact`, `text_only` and fair `budget_tokens` water-filling. [Coding agents](docs/agents.md) |
 | 🧩 **Go library** | Embed the selector, impact simulator and agent tools in your own tooling with `bgraph.Open`, `Index.Select` and `Index.ImpactPreview`. |
 
 ## Install
@@ -283,9 +283,10 @@ steps:
 | `base` | see below | base ref or commit |
 | `mode` | `command` | `command` (runner commands), `affected` (selection JSON), `audit` (shadow mode; pass `--results FILE` in `args`) or `record` (dynamic-layer records) |
 | `root` | `.` | directory inside the repository |
-| `args` | | extra flags for the bgraph command, split with shell-style single/double quotes and newlines (e.g. `'--matrix-json --max-shards 8'` or `'--strip-coverage'`) |
-| `cache` | `"false"` | `"true"` or `"false"`: persist bgraph's scan cache, commit-analysis snapshots and audit history across workflow runs via `actions/cache` |
+| `args` | | extra flags for the bgraph command: whitespace and newlines separate them, `'...'` or `"..."` group text with spaces (no escapes inside), backslashes are literal (Windows paths pass unchanged), a line starting with `#` is a comment (e.g. `'--matrix-json --max-shards 8'` or `'--strip-coverage'`) |
+| `cache` | `false` | `true` keeps bgraph's scan cache, commit-analysis snapshots and audit history across runs with `actions/cache` (needs a release with `--state-dir`; with an older one the action warns and caches nothing) |
 | `records` | | records file: mode `record` writes it, the other modes import it first when it exists |
+| `repository` | `qxbao/bgraph` | repository whose release is installed (checksum-verified against that release); change it only to install a fork's build |
 
 The default base is `origin/<base branch>` on `pull_request`, the merge group's base on `merge_group`, and the commit
 before the push on `push` (`HEAD~1` when that commit is unknown, e.g. for a new branch).

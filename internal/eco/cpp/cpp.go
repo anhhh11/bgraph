@@ -15,7 +15,7 @@ import (
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
-const AnalyzerVersion = "cpp-5"
+const AnalyzerVersion = "cpp-6"
 
 type Eco struct {
 	mu    sync.Mutex
@@ -180,6 +180,7 @@ type builder struct {
 	aliases      map[string]string
 	links        []tree.Link
 	includeFiles map[string][]string
+	suffixOK     map[string]bool
 }
 
 func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.Analysis, error) {
@@ -199,6 +200,7 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 		aliases:      tree.AliasesOf(t),
 		links:        tree.LinksOf(t),
 		includeFiles: map[string][]string{},
+		suffixOK:     map[string]bool{},
 	}
 	for _, p := range projects {
 		if err := ctx.Err(); err != nil {
@@ -206,6 +208,15 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 		}
 		b.roots[p.system][p.dir] = p
 		b.build(p)
+	}
+	var flagFiles []string
+	for _, f := range t.Files() {
+		if flagFileSystem(f) != "" {
+			flagFiles = append(flagFiles, f)
+		}
+	}
+	for _, p := range projects {
+		p.isContained = p.contained(b.links, flagFiles)
 	}
 	for _, f := range t.Files() {
 		key := strings.ToLower(path.Base(f))
@@ -278,13 +289,47 @@ func (b *builder) projectScope(f string) string {
 	return scope
 }
 
+// suffixResolved reports whether the literal include specs of f can be matched by path suffix and
+// resolved relative to f first: every C/C++ project owning or declaring f (and its real symlink
+// target) is contained, so its search paths are plain directories and its build scripts copy no
+// headers. Elsewhere (no build root, opaque builds, presets, Xcode header maps, Bazel include
+// prefixes) only the basename of a spec is trusted.
+func (b *builder) suffixResolved(f string) bool {
+	ok := b.suffixResolvedDirect(f)
+	if real := b.aliases[f]; ok && real != "" {
+		ok = b.suffixResolvedDirect(real)
+	}
+	return ok
+}
+
+func (b *builder) suffixResolvedDirect(f string) bool {
+	if v, ok := b.suffixOK[f]; ok {
+		return v
+	}
+	found, ok := false, true
+	check := func(p *project) {
+		if p != nil {
+			found = true
+			ok = ok && p.isContained
+		}
+	}
+	for _, system := range []string{CMake, Meson} {
+		check(b.owner(system, f))
+	}
+	for _, p := range b.declaredBy[f] {
+		check(p)
+	}
+	b.suffixOK[f] = found && ok
+	return found && ok
+}
+
 func (b *builder) projectScopeDirect(f string) string {
 	scope := ""
 	add := func(p *project) bool {
 		if p == nil {
 			return true
 		}
-		if !p.contained(b.links) || p.dir == "." {
+		if !p.isContained || p.dir == "." {
 			scope = "."
 			return false
 		}
@@ -479,36 +524,51 @@ func parseIncludeSpec(spec string) (tail, suffix string, relFirst, ok bool) {
 	return tail, clean, relFirst, true
 }
 
-func matchesInclude(matched, tail, suffix string, kind model.ImportKind) bool {
-	if scan.Native(matched) {
-		if !strings.Contains(suffix, "/") {
-			return true
+// matchesInclude reports whether matched (a repository file whose lowercased basename equals tail's)
+// can be what the include spec resolves to. With bySuffix, a multi-segment spec must be a path suffix
+// of matched, compared case-insensitively since macOS and Windows builds resolve either case; an
+// Apple framework layout (Foo/Bar.h in Foo.framework/Headers/Bar.h) also matches. Without bySuffix
+// only the basename is compared.
+func matchesInclude(matched, tail, suffix string, kind model.ImportKind, bySuffix bool) bool {
+	if !scan.Native(matched) {
+		// A case-insensitive match is only plausible for a C/C++ header.
+		// Another file must match its basename exactly, and an extensionless
+		// system include (<version>, <vector>) names a standard header.
+		if path.Base(matched) != tail || kind == model.ImportSystem && path.Ext(tail) == "" {
+			return false
 		}
-		return strings.HasSuffix("/"+strings.ToLower(matched), "/"+strings.ToLower(suffix))
 	}
-	// A case-insensitive match is only plausible for a C/C++ header.
-	// Another file must match exactly, and an extensionless system
-	// include (<version>, <vector>) names a standard header.
-	if kind == model.ImportSystem && path.Ext(tail) == "" {
-		return false
+	if !bySuffix || !strings.Contains(suffix, "/") {
+		return true
 	}
-	if !strings.Contains(suffix, "/") {
-		return path.Base(matched) == tail
+	lm, ls := "/"+strings.ToLower(matched), "/"+strings.ToLower(suffix)
+	if strings.HasSuffix(lm, ls) {
+		return true
 	}
-	return strings.HasSuffix("/"+matched, "/"+suffix)
+	if dir, file, ok := strings.Cut(ls[1:], "/"); ok && !strings.Contains(file, "/") {
+		for _, sub := range []string{"/headers/", "/privateheaders/"} {
+			if strings.HasSuffix(lm, "/"+dir+".framework"+sub+file) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (b *builder) linkInclude(f, matched string, ref model.ImportRef) {
 	b.edge(f, matched, model.EdgeImport, ref.Spec)
 	if !scan.Native(matched) && ref.Suffix != "embed" {
-		scope := commonDir(b.projectScope(f), b.projectScope(matched))
-		b.unresolved(matched, ref.Spec, "nonstandard C/C++ include can reference additional inputs", model.UnresolvedUncertainScan, scope)
+		// The included file is not scanned, so its own directives and the search paths they use
+		// (compiler flags, environment) are unknown: any repository change can reach it.
+		b.unresolved(matched, ref.Spec, "nonstandard C/C++ include can reference additional inputs", model.UnresolvedUncertainScan, ".")
 	}
 }
 
 func (b *builder) includes(sc eco.Scanner, f string) {
 	if strings.EqualFold(path.Ext(f), ".s") {
-		b.unresolved(f, "assembly source", "assembler directives can load build inputs", model.UnresolvedUncertainScan, b.projectScope(f))
+		// Assembler .include/.incbin and preprocessed #include directives are not scanned, and the
+		// search paths they use can come from flags bgraph cannot see.
+		b.unresolved(f, "assembly source", "assembler directives can load build inputs", model.UnresolvedUncertainScan, ".")
 		return
 	}
 	var r model.ScanResult
@@ -542,10 +602,13 @@ func (b *builder) includes(sc eco.Scanner, f string) {
 			continue
 		}
 		cands := b.includeFiles[strings.ToLower(tail)]
+		bySuffix := b.suffixResolved(f)
+		// The relative-first short-circuit assumes f's directory is searched first, which a contained
+		// build (no -iquote/-I-, no header copies) guarantees.
 		// Skip the relative-first short-circuit when f is a symlink alias: POSIX resolves symlinked
 		// directory components before "..", and compilers may also resolve relative to the real file,
 		// so fall through to suffix matching to cover both the alias-relative and real-relative targets.
-		if relFirst && b.aliases[f] == "" && ref.Kind == model.ImportStatic && ref.Suffix != "include_next" {
+		if bySuffix && relFirst && b.aliases[f] == "" && ref.Kind == model.ImportStatic && ref.Suffix != "include_next" {
 			rel := path.Join(path.Dir(f), spec)
 			if rel != ".." && !strings.HasPrefix(rel, "../") && b.t.Has(rel) {
 				var exact []string
@@ -565,7 +628,7 @@ func (b *builder) includes(sc eco.Scanner, f string) {
 		// Include paths can vary by target and platform. Any -I <root> search path
 		// prepends a directory prefix, so the resolved file must still end with suffix.
 		for _, matched := range cands {
-			if !matchesInclude(matched, tail, suffix, ref.Kind) {
+			if !matchesInclude(matched, tail, suffix, ref.Kind, bySuffix) {
 				continue
 			}
 			b.linkInclude(f, matched, ref)

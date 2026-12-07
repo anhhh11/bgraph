@@ -312,6 +312,13 @@ pub fn sub(a: i32, b: i32) -> i32 {
 	changed := []Changed{{Path: "src/lib.rs", Kind: KindLines, Spans: spans, Shift: shift, First: first}}
 
 	got := Narrow(sel, Params{Env: env, Records: recs, Base: base, Head: head, UnitEco: unitEco, Changed: changed})
+
+	// The package's sources are scanned once per tree, not once per target of the package (ReadsOwnSources).
+	cb, ch := &countingTree{Tree: base, reads: map[string]int{}}, &countingTree{Tree: head, reads: map[string]int{}}
+	Narrow(sel, Params{Env: env, Records: recs, Base: cb, Head: ch, UnitEco: unitEco, Changed: changed})
+	if cb.reads["tests/api.rs"] != 1 || ch.reads["tests/api.rs"] != 1 {
+		t.Fatalf("tests/api.rs read %d times in base, %d in head; want once each", cb.reads["tests/api.rs"], ch.reads["tests/api.rs"])
+	}
 	if !got.Tests[0].ClassFilter || !slices.Equal(got.Tests[0].Classes, []string{"t_add", "t_fail", "t_incomplete"}) {
 		t.Fatalf(".::lib got filter=%v classes=%v (%s)", got.Tests[0].ClassFilter, got.Tests[0].Classes, got.Tests[0].Dynamic)
 	}
@@ -381,4 +388,15 @@ pub fn sub(a: i32, b: i32) -> i32 {
 	if !cur[".::lib#t_add"] || !cur[".::lib#t_sub"] || !cur[".::lib#t_incomplete"] || cur[".::lib#t_fail"] || cur[".::lib"] {
 		t.Fatalf("unexpected Current: %+v", cur)
 	}
+}
+
+// countingTree counts the reads of each file.
+type countingTree struct {
+	tree.Tree
+	reads map[string]int
+}
+
+func (c *countingTree) Read(p string) ([]byte, error) {
+	c.reads[p]++
+	return c.Tree.Read(p)
 }

@@ -2,6 +2,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -20,7 +21,7 @@ import (
 const Name = "node"
 
 // AnalyzerVersion: bump whenever the analysis/resolution rules change to invalidate stored analysis snapshots.
-const AnalyzerVersion = "node-27"
+const AnalyzerVersion = "node-28"
 
 // Eco is the Node ecosystem.
 type Eco struct {
@@ -49,7 +50,8 @@ func readPkg(t tree.Tree, p string) (*pkgInfo, error) {
 		return nil, err
 	}
 	var pi pkgInfo
-	if err := json.Unmarshal(b, &pi); err != nil {
+	// A UTF-8 BOM (written by some Windows editors) is accepted by npm and by the resolver; encoding/json rejects it.
+	if err := json.Unmarshal(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")), &pi); err != nil {
 		return nil, err
 	}
 	return &pi, nil
@@ -77,7 +79,7 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 			// broken package.json: the project still exists; every file in it is treated as uncertain.
 			pi = &pkgInfo{}
 			a.Unresolved = append(a.Unresolved, model.Unresolved{File: p, Spec: "package.json", Class: model.UnresolvedUnknown,
-				ScopeTier: model.TierModule, ScopeDir: dir, Detail: "package.json unreadable: " + err.Error()})
+				ScopeTier: model.TierModule, ScopeDir: dir, Detail: "package.json unreadable: " + err.Error(), WidenOrphan: true, Eco: Name})
 			brokenConfigs = append(brokenConfigs, brokenConfig{path: p, dir: dir})
 			brokenPkg[p] = true
 		}
@@ -268,17 +270,28 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 		}
 	}
 	for _, ce := range r.ConfigErrors() {
-		dir := projectOf(ce.Path)
+		// A package.json scopes its directory; a tsconfig/jsconfig applies only to files at or below its own directory (the
+		// resolver walks up from the importing file to the nearest one), not to the whole enclosing project. Configs that extend
+		// it are recorded with their own error ("extends X: ...") and reach it through the extends edges below.
+		dir := path.Dir(ce.Path)
 		if _, ok := a.Roles[ce.Path]; !ok {
 			a.Roles[ce.Path] = model.RoleConfig
 		}
 		if !brokenPkg[ce.Path] {
 			a.Unresolved = append(a.Unresolved, model.Unresolved{File: ce.Path, Spec: path.Base(ce.Path), Class: model.UnresolvedUnknown,
-				ScopeTier: model.TierModule, ScopeDir: dir, Detail: "config unreadable: " + ce.Err.Error()})
+				ScopeTier: model.TierModule, ScopeDir: dir, Detail: "config unreadable: " + ce.Err.Error(), WidenOrphan: true, Eco: Name})
 		}
-		// Every file in the project (and any nested sub-project inheriting the config) may be mis-resolved:
+		// Every file in scope (and any nested sub-project inheriting the config) may be mis-resolved:
 		// attach the broken config file as a dependency of every test within its scope.
 		brokenConfigs = append(brokenConfigs, brokenConfig{path: ce.Path, dir: dir})
+	}
+	// extends: a tsconfig/jsconfig depends on the configs it extends (any file name, in this or another project). A broken
+	// extender is a dependency of its tests (above), so a change to the extended file reaches them through this edge.
+	for _, x := range r.Extends() {
+		if _, ok := a.Roles[x.To]; !ok {
+			a.Roles[x.To] = model.RoleConfig
+		}
+		a.Edges = append(a.Edges, model.Edge{From: x.From, To: x.To, Kind: model.EdgeImplicit, Provenance: model.ProvScan, Spec: "extends"})
 	}
 
 	// 4. Test units and implicit dependencies.

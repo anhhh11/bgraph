@@ -226,7 +226,7 @@ func detectArtifactExcludes(root string, wt tree.Tree, g *graph.Graph, analyses 
 			}
 		}
 		for _, u := range units {
-			if doctorRuleTargetMatches(u, dir) {
+			if selector.RuleTargetMatches(u, dir) {
 				return true
 			}
 			for _, f := range u.Files {
@@ -501,7 +501,7 @@ func rankInitHotspots(wt tree.Tree, g *graph.Graph, projects []eco.Project, unit
 		}
 		hit := map[string]bool{}
 		for _, tu := range units {
-			if doctorRuleTargetMatches(tu, a.scopeDir) {
+			if selector.RuleTargetMatches(tu, a.scopeDir) {
 				hit[tu.ID] = true
 			}
 		}
@@ -589,7 +589,7 @@ func realRuleTargetDir(projects []eco.Project, units []model.TestUnit, scopeDir,
 		if d == "" {
 			return false
 		}
-		return slices.ContainsFunc(units, func(u model.TestUnit) bool { return doctorRuleTargetMatches(u, d) })
+		return slices.ContainsFunc(units, func(u model.TestUnit) bool { return selector.RuleTargetMatches(u, d) })
 	}
 	for _, cand := range []string{scopeDir, nearestProjDir(projects, file), path.Dir(file), "."} {
 		c := path.Clean(strings.ReplaceAll(cand, "\\", "/"))

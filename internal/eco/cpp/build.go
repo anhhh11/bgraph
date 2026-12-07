@@ -38,12 +38,18 @@ type project struct {
 	tests       map[string]string
 	mesonValues map[string][]string
 	includeDirs []string
+	// isContained caches contained(), computed once all projects are built.
+	isContained bool
 	opaque      string
 }
 
 // contained reports whether p's build graph is statically proved and every declared target source,
-// include directory, and symlink under p.dir resolves within p.dir.
-func (p *project) contained(links []tree.Link) bool {
+// include directory, and symlink under p.dir resolves within p.dir. Search paths can also come from
+// inputs the build scripts do not name: CMake presets, toolchain files and Meson native or cross
+// files (flagFiles). A project with one of these under p.dir is not contained. Compiler flags from
+// the command line or the environment (CPATH, CFLAGS) are never visible, so contained only narrows
+// how literal include specs are matched; it never narrows the scope of an unscanned input.
+func (p *project) contained(links []tree.Link, flagFiles []string) bool {
 	if p.opaque != "" {
 		return false
 	}
@@ -64,7 +70,26 @@ func (p *project) contained(links []tree.Link) bool {
 			return false
 		}
 	}
+	for _, f := range flagFiles {
+		if eco.Within(f, p.dir) && flagFileSystem(f) == p.system {
+			return false
+		}
+	}
 	return true
+}
+
+// flagFileSystem reports the build system whose compiler flags and search paths f can set outside
+// the parsed build scripts, or "".
+func flagFileSystem(f string) string {
+	base := strings.ToLower(path.Base(f))
+	switch {
+	case base == "cmakepresets.json" || base == "cmakeuserpresets.json" || strings.HasSuffix(base, ".cmake"):
+		return CMake
+	case strings.HasSuffix(base, ".ini"),
+		strings.HasSuffix(base, ".txt") && (strings.Contains(base, "cross") || strings.Contains(base, "native")):
+		return Meson
+	}
+	return ""
 }
 
 func (p *project) fail(file string, line int, problem string) {

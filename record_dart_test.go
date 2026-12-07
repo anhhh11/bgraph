@@ -68,6 +68,10 @@ func main() {
 		fmt.Println("Dart SDK version: 3.13.2 (stable) on \"linux_x64\"")
 		return
 	}
+	if len(args) == 3 && args[0] == "run" && args[1] == "test" && args[2] == "--version" {
+		fmt.Println("package:test 1.25.0") // the collector's prepare step
+		return
+	}
 	if len(args) >= 1 && args[0] == "analyze" {
 		// Fail if any analyzed file contains the sentinel "COMPILE_ERROR_SENTINEL".
 		wd, _ := os.Getwd()
@@ -120,7 +124,7 @@ func main() {
 			_ = os.WriteFile(covPath, []byte(lcov.String()), 0o644)
 		} else if covDir != "" {
 			covEntries := []map[string]any{
-				{"source": "file://" + filepath.ToSlash(testAbs), "hits": []int{3, 1, 4, 1}},
+				{"source": "file:///" + strings.TrimPrefix(filepath.ToSlash(testAbs), "/"), "hits": []int{3, 1, 4, 1}},
 			}
 			switch {
 			case strings.Contains(testRel, "add_test.dart"):
@@ -341,6 +345,18 @@ func TestRecordDartHermeticEndToEnd(t *testing.T) {
 
 func TestRecordFlutterHermetic(t *testing.T) {
 	fake := buildFakeDartToolchain(t)
+	// The compile check of a Flutter package uses the Dart SDK bundled with flutter: <flutter dir>/cache/dart-sdk/bin/dart.
+	bundled := filepath.Join(filepath.Dir(fake), "cache", "dart-sdk", "bin", "dart")
+	if runtime.GOOS == "windows" {
+		bundled += ".exe"
+	}
+	if b, err := os.ReadFile(fake); err != nil {
+		t.Fatal(err)
+	} else if err := os.MkdirAll(filepath.Dir(bundled), 0o755); err != nil {
+		t.Fatal(err)
+	} else if err := os.WriteFile(bundled, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	widgetSrc := "String titleA() {\n  return 'A';\n}\n\nString titleB() {\n  return 'B';\n}\n"
 	helperSrc := "String helper() {\n  return 'H';\n}\n"
 	root := testRepo(t, map[string]string{
@@ -552,4 +568,86 @@ func TestRecordDartTaintedFixtureEdgeKeptEndToEnd(t *testing.T) {
 		!slices.Equal(narrowedUnits(sel), []string{"test/add_test.dart"}) {
 		t.Fatalf("tainted fixture edge test must be kept: kept=%v narrowed=%v warnings=%+v", selectedUnits(sel), narrowedUnits(sel), sel.Warnings)
 	}
+}
+
+// Per-file Dart reasons group under one histogram key each.
+func TestReasonKeyGroupsDartReasons(t *testing.T) {
+	for why, want := range map[string]string{
+		"cannot read dependency lib/a.dart":                                      "cannot read dependency",
+		"missing coverage report lcov.info: open x: no such file":                "missing coverage report",
+		`malformed LCOV DA line: "DA:x"`:                                         "malformed LCOV",
+		`malformed LCOV DA values: "DA:1,-1"`:                                    "malformed LCOV",
+		"parse VM coverage JSON: unexpected end of JSON input":                   "parse VM coverage JSON",
+		`malformed VM coverage hits for "package:a/a.dart": odd length 3`:        "malformed VM coverage",
+		"reads sources or goldens through package:analyzer (unobserved): t.dart": "reads sources or goldens through package:",
+		"coverage:ignore markers hide lines from coverage: lib/a.dart":           "coverage:ignore markers hide lines from coverage:",
+		"prepare package app (dart run test --version): exit status 1: x":        "prepare package",
+	} {
+		if got := reasonKey(why); got != want {
+			t.Errorf("reasonKey(%q) = %q, want %q", why, got, want)
+		}
+	}
+}
+
+// TestRecordSkipsUnrequestedDart: Dart picked by default (the repository has Dart test files) with no usable dart executable is
+// skipped with a warning and the other ecosystems are recorded; requested, it fails Record, after the ecosystems recorded
+// before it are stored.
+func TestRecordSkipsUnrequestedDart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("records Go tests")
+	}
+	goExe, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go")
+	}
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOTOOLCHAIN", "local")
+	files := map[string]string{
+		"go.mod":                 "module example.com/m\n\ngo 1.21\n",
+		"m/m.go":                 "package m\n\n// One returns 1.\nfunc One() int { return 1 }\n",
+		"m/m_test.go":            "package m\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {\n\tif One() != 1 {\n\t\tt.Fatal()\n\t}\n}\n",
+		"app/pubspec.yaml":       "name: app\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\ndev_dependencies:\n  test: any\n",
+		"app/lib/one.dart":       "int one() {\n  return 1;\n}\n",
+		"app/test/one_test.dart": "import 'package:app/one.dart';\nimport 'package:test/test.dart';\nvoid main() {\n  one();\n}\n",
+	}
+	ctx := context.Background()
+	missing := filepath.Join(t.TempDir(), "no-dart", "dart")
+	record := func(t *testing.T, files map[string]string) (RecordSummary, string, error) {
+		root := testRepo(t, files)
+		state := t.TempDir()
+		ix, err := Open(ctx, root, Options{MemoryOnly: true, StateDir: state, Go: goExe, Dart: missing})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ix.Close()
+		sum, err := ix.Record(ctx, RecordOptions{Jobs: 1, Timeout: 5 * time.Minute})
+		return sum, state, err
+	}
+
+	t.Run("not requested", func(t *testing.T) {
+		sum, state, err := record(t, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(sum.Ecos, []string{"go"}) || !slices.ContainsFunc(sum.Warnings, func(w string) bool { return strings.HasPrefix(w, "dart skipped (not requested") }) {
+			t.Fatalf("summary %+v", sum)
+		}
+		if recs, _ := dynamic.Load(dynamic.StorePath(state, "go")); len(recs) == 0 {
+			t.Fatal("go records not stored")
+		}
+	})
+	t.Run("requested", func(t *testing.T) {
+		withCfg := map[string]string{"bgraph.toml": "[dynamic_layer]\necosystems = [\"go\", \"dart\"]\n"}
+		for k, v := range files {
+			withCfg[k] = v
+		}
+		_, state, err := record(t, withCfg)
+		if err == nil || !strings.Contains(err.Error(), "dart") {
+			t.Fatalf("err = %v, want the dart failure", err)
+		}
+		if recs, _ := dynamic.Load(dynamic.StorePath(state, "go")); len(recs) == 0 {
+			t.Fatal("go records (recorded before dart failed) not stored")
+		}
+	})
 }

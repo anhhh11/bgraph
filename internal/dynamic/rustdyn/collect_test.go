@@ -32,6 +32,9 @@ type fakeTargetSpec struct {
 	ListFail   bool              `json:"list_fail"`
 	BuildFail  string            `json:"build_fail"`
 	DepFiles   map[string]string `json:"dep_files"` // relative to target-dir/debug/deps -> content
+	Rebuild    bool              `json:"rebuild"`   // the run (cargo test without --no-run) reports a rebuilt artifact
+	// RunEnv: KEY=VALUE pairs a run checks in the test process environment (cargo sets them for the test binary).
+	RunEnv []string `json:"run_env"`
 }
 
 type fakeArtifact struct {
@@ -61,7 +64,16 @@ func TestMain(m *testing.M) {
 	case "cargo", "rustc", "llvm-profdata", "llvm-cov", "fake-rust-testbin":
 		os.Exit(runFakeTool(role, os.Args[1:]))
 	}
-	os.Exit(m.Run())
+	// The recording reads Cargo's configuration (rustflags) from CARGO_HOME: the developer's ~/.cargo/config.toml must not
+	// change the tests.
+	home, err := os.MkdirTemp("", "bgraph-cargo-home-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("CARGO_HOME", home)
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
 }
 
 func runFakeTool(role string, args []string) int {
@@ -152,6 +164,13 @@ func runFakeTool(role string, args []string) int {
 			fmt.Print(tg.ListOutput)
 			return 0
 		}
+		for _, kv := range spec.Targets[targetKey].RunEnv {
+			k, v, _ := strings.Cut(kv, "=")
+			if os.Getenv(k) != v {
+				fmt.Printf("%s = %q, want %q\n", k, os.Getenv(k), v)
+				return 1
+			}
+		}
 		testName := args[len(args)-1]
 		ts, ok := spec.Tests[testName]
 		if !ok {
@@ -218,6 +237,9 @@ func runFakeCargoTest(spec fakeRustSpec, args []string) int {
 		return 101
 	}
 	depsDir := filepath.Join(targetDir, "debug", "deps")
+	if !slices.Contains(args, "--no-run") {
+		return runFakeCargoRun(key, tg, filepath.Join(depsDir, "fake-rust-testbin"+exeSuffix()), args)
+	}
 	_ = os.MkdirAll(depsDir, 0o755)
 	for rel, content := range tg.DepFiles {
 		_ = os.WriteFile(filepath.Join(depsDir, rel), []byte(content), 0o644)
@@ -258,6 +280,28 @@ func runFakeCargoTest(spec fakeRustSpec, args []string) int {
 		fmt.Println(string(b))
 	}
 	fmt.Println(`{"reason":"build-finished","success":true}`)
+	return 0
+}
+
+// runFakeCargoRun is `cargo test <selection> -- <libtest>`: like cargo, it reports the (fresh) artifact as JSON, sets the
+// runtime environment of the test binary and runs it with the arguments after `--`.
+func runFakeCargoRun(key string, tg fakeTargetSpec, exe string, args []string) int {
+	i := slices.Index(args, "--")
+	if i < 0 {
+		fmt.Fprintln(os.Stderr, "fake cargo: run without --")
+		return 2
+	}
+	fmt.Printf("{\"reason\":\"compiler-artifact\",\"fresh\":%v,\"target\":{\"name\":%q}}\n", !tg.Rebuild, key)
+	cmd := exec.Command(exe, args[i+1:]...)
+	cmd.Env = append(os.Environ(), "BGRAPH_FAKE_TARGET="+key, "CARGO_PKG_VERSION=0.1.0")
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			return ee.ExitCode()
+		}
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
 	return 0
 }
 
@@ -389,8 +433,11 @@ func TestProbeFingerprintAndFlags(t *testing.T) {
 		t.Errorf("valid flags refused: %s", why)
 	}
 
-	// withCoverageRustflags preserves prior flags and strips RUSTFLAGS.
-	merged := withCoverageRustflags([]string{"RUSTFLAGS=-D warnings", "LLVM_PROFILE_FILE=/old.profraw", "HOME=/h"})
+	// coverageEnv preserves prior flags and strips RUSTFLAGS.
+	merged, why := coverageEnv([]string{"RUSTFLAGS=-D warnings", "LLVM_PROFILE_FILE=/old.profraw", "HOME=/h", "CARGO_HOME=" + t.TempDir()}, t.TempDir(), nil, "x86_64-unknown-linux-gnu")
+	if why != "" {
+		t.Fatal(why)
+	}
 	var gotEnc string
 	for _, kv := range merged {
 		if strings.HasPrefix(kv, "RUSTFLAGS=") || strings.HasPrefix(kv, "LLVM_PROFILE_FILE=") {
@@ -661,7 +708,7 @@ func TestCollectMissingDepInfoLegacyPathIDAndLargeOutput(t *testing.T) {
 }
 
 // TestRealRustcInstrumentCoverageNoRepoPollution compiles a real `-C instrument-coverage` Rust test binary (skipped when rustc
-// is absent) and verifies that running `--list --format=terse` with testProcessEnv(..., discardProfile) writes zero .profraw
+// is absent) and verifies that running `--list --format=terse` with LLVM_PROFILE_FILE=<discard> writes zero .profraw
 // files into the repository working directory.
 func TestRealRustcInstrumentCoverageNoRepoPollution(t *testing.T) {
 	rustc, err := exec.LookPath("rustc")
@@ -688,7 +735,7 @@ func TestRealRustcInstrumentCoverageNoRepoPollution(t *testing.T) {
 	discard := filepath.Join(scratchDir, "discard-%p-%m.profraw")
 	list := exec.Command(bin, "--list", "--format=terse")
 	list.Dir = repoDir
-	list.Env = testProcessEnv(nil, repoDir, "demo", discard)
+	list.Env = append(rustEnv(nil), "LLVM_PROFILE_FILE="+discard)
 	out, err := list.CombinedOutput()
 	if err != nil {
 		t.Fatalf("--list failed: %v\n%s", err, out)
@@ -718,5 +765,88 @@ func TestRealRustcInstrumentCoverageNoRepoPollution(t *testing.T) {
 	}
 	if !foundScratch {
 		t.Fatalf("expected discard-*.profraw in scratch dir, found %v", scratchEnts)
+	}
+}
+
+// Test functions run through `cargo test <selection> -- --exact <name>`: the test process gets the environment Cargo gives it
+// (here CARGO_PKG_VERSION, which a bare run of the binary lacks), and a run in which Cargo rebuilt an artifact is not used.
+func TestCollectRunsThroughCargo(t *testing.T) {
+	root := t.TempDir()
+	toml := filepath.Join(root, "Cargo.toml")
+	lib := filepath.Join(root, "src", "lib.rs")
+	_ = os.MkdirAll(filepath.Dir(lib), 0o755)
+	_ = os.WriteFile(toml, []byte("[package]\nname = \"demo\"\n"), 0o644)
+	_ = os.WriteFile(lib, []byte("pub fn f() -> i32 {\n    1\n}\n"), 0o644)
+	covOK, _ := json.Marshal(map[string]any{
+		"type": "llvm.coverage.json.export",
+		"data": []any{map[string]any{"files": []any{
+			map[string]any{"filename": lib, "segments": [][]any{{1, 1, 1, true, true, false}, {3, 2, 0, false, false, false}}},
+		}}},
+	})
+	collect := func(t *testing.T, tg fakeTargetSpec) ([]*Target, []Outcome) {
+		tg.DepFiles = map[string]string{"demo-1.d": "demo-1.d: src/lib.rs\n"}
+		tg.Artifacts = []fakeArtifact{{PackageID: "path+file://" + root, ManifestPath: toml, TargetKind: []string{"lib"}, TargetName: "demo", TargetSrc: lib, ProfileTest: true, RelFilenames: []string{"demo-1"}, HasExe: true}}
+		tg.ListOutput = "t_env: test\n"
+		spec := fakeRustSpec{
+			Targets: map[string]fakeTargetSpec{"demo::lib": tg},
+			Tests:   map[string]fakeTestSpec{"t_env": {Output: "running 1 test\ntest t_env ... ok\n", WriteProfraw: true, CovJSON: string(covOK)}},
+		}
+		cargo, specFile := setupFakeToolchain(t, spec, true)
+		extra := []string{"BGRAPH_FAKE_RUST_SPEC=" + specFile}
+		probe, err := RunProbe(context.Background(), cargo, root, extra)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tgs, outs, err := Collect(context.Background(), RunOptions{
+			Cargo: cargo, Probe: probe, Root: root, TmpDir: t.TempDir(), Timeout: 10 * time.Second, Jobs: 1, Env: extra,
+		}, []Unit{{ID: ".::lib", Dir: ".", Package: "demo", Kind: rust.KindLib}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tgs, outs
+	}
+	t.Run("cargo environment", func(t *testing.T) {
+		_, outs := collect(t, fakeTargetSpec{RunEnv: []string{"CARGO_PKG_VERSION=0.1.0"}})
+		if len(outs) != 1 || !outs[0].Ran || outs[0].Exit != 0 || outs[0].Err != "" {
+			t.Fatalf("outcomes %+v", outs)
+		}
+	})
+	t.Run("rebuilt", func(t *testing.T) {
+		tgs, outs := collect(t, fakeTargetSpec{Rebuild: true})
+		if len(tgs) != 1 || !strings.Contains(tgs[0].Err, "cargo rebuilt") || len(outs) != 0 {
+			t.Fatalf("targets %+v outcomes %+v", tgs, outs)
+		}
+	})
+}
+
+func TestCargoRunOutput(t *testing.T) {
+	out := "{\"reason\":\"compiler-artifact\",\"fresh\":true,\"target\":{\"name\":\"demo\"}}\nrunning 1 test\ntest a ... ok\n{\"reason\":\"build-finished\",\"success\":true}\n"
+	got, why := cargoRunOutput(out)
+	if why != "" || got != "running 1 test\ntest a ... ok\n" {
+		t.Fatalf("got %q, %q", got, why)
+	}
+	if _, why := cargoRunOutput("{\"reason\":\"compiler-artifact\",\"fresh\":false,\"target\":{\"name\":\"demo\"}}\n"); !strings.Contains(why, "rebuilt demo") {
+		t.Fatalf("why = %q", why)
+	}
+}
+
+func TestRepoSourceFile(t *testing.T) {
+	for _, tc := range []struct {
+		p    string
+		want bool
+	}{
+		{"/home/u/target/repo/src/lib.rs", true}, // repository checked out under a directory named target
+		{"/home/u/target/repo/crates/a/src/x.rs", true},
+		{"/home/u/target/repo/vendor/dep/src/lib.rs", false},
+		{"/home/u/target/repo/target/debug/build/x/out/gen.rs", false},
+		{"/home/u/target/repo/Cargo.toml", false},
+		{"/elsewhere/src/lib.rs", false},
+	} {
+		if got := repoSourceFile(tc.p, "/home/u/target/repo"); got != tc.want {
+			t.Errorf("repoSourceFile(%q) = %v, want %v", tc.p, got, tc.want)
+		}
+	}
+	if !repoSourceFile("/real/vendor/repo/src/lib.rs", "/link/repo", "/real/vendor/repo") {
+		t.Error("real root under vendor/ must keep its sources")
 	}
 }

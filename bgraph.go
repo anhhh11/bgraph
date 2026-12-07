@@ -65,7 +65,8 @@ type (
 // Options configures Index.
 type Options struct {
 	// StateDir: durable index directory (an embedding program may pass its own state directory). Empty → the user's cache directory
-	// (scancache.DefaultDir), never inside the repo.
+	// (scancache.DefaultDir). Open fails when it (or $BGRAPH_CACHE_DIR) lies inside the repository: its files would be changes
+	// of the working tree.
 	StateDir string
 	// MemoryOnly: do not write the durable cache (tests, one-shot runs). The dynamic layer still reads and writes its records
 	// under StateDir when one is given.
@@ -88,7 +89,7 @@ type Options struct {
 	PHP string
 	// Go: go command of the dynamic layer, overriding bgraph.toml [dynamic_layer] go.
 	Go string
-	// Cargo: cargo command of the dynamic layer (docs/dynamic-layer.md §13), overriding bgraph.toml [dynamic_layer] cargo.
+	// Cargo: cargo command of the dynamic layer, overriding bgraph.toml [dynamic_layer] cargo.
 	Cargo string
 	// Dart: dart executable of the dynamic layer (docs/dynamic-layer.md §14), overriding bgraph.toml [dynamic_layer] dart.
 	Dart string
@@ -123,7 +124,7 @@ type Index struct {
 	phpProbes phpdyn.ProbeCache
 	// goProbes caches the go command's probe (go env).
 	goProbes godyn.ProbeCache
-	// rustProbes caches the cargo/rustc toolchain probe (docs/dynamic-layer.md §13).
+	// rustProbes caches the cargo/rustc toolchain probe.
 	rustProbes rustdyn.ProbeCache
 	// dartProbes caches the dart and flutter toolchain probes (docs/dynamic-layer.md §14.5).
 	dartProbes dartdyn.ProbeCache
@@ -161,6 +162,9 @@ func Open(ctx context.Context, root string, opt Options) (*Index, error) {
 			return nil, fmt.Errorf("state dir: %w", err)
 		}
 		stateDir = absState
+		if err := scancache.CheckOutsideRepo(stateDir, r.Root); err != nil {
+			return nil, fmt.Errorf("state dir: %w", err)
+		}
 	}
 	ix := &Index{repo: r, cache: scancache.New(), opt: opt, stateDir: stateDir}
 	ix.memo.noProbe = opt.OneShot
@@ -168,15 +172,17 @@ func Open(ctx context.Context, root string, opt Options) (*Index, error) {
 		dir := stateDir
 		if dir == "" {
 			dir, err = scancache.DefaultDir(r.Root)
+			if errors.Is(err, scancache.ErrStateInRepo) {
+				return nil, err
+			}
 			if err != nil {
 				ix.cache.Warn("scancache: cannot locate default cache directory, using in-memory cache: %v", err)
 			}
 		}
 		if err == nil && dir != "" {
-			if c, oerr := scancache.Open(dir); oerr == nil {
+			// scancache.Open fails only on an empty dir; a store it cannot use degrades to memory with its own warning.
+			if c, err := scancache.Open(dir); err == nil {
 				ix.cache = c
-			} else {
-				ix.cache.Warn("scancache: cannot open cache directory %s, using in-memory cache: %v", dir, oerr)
 			}
 			ix.memo.dir = dir
 			ix.stateDir = dir
@@ -192,6 +198,10 @@ func (ix *Index) Warnings() []string { return ix.cache.Warnings() }
 // Root is the repo root.
 func (ix *Index) Root() string { return ix.repo.Root }
 
+// StateDir is the durable state directory in use (scan cache, analysis snapshots, dynamic records); "" when the index is
+// memory-only.
+func (ix *Index) StateDir() string { return ix.stateDir }
+
 // Close writes the durable cache and releases the long-lived git process.
 func (ix *Index) Close() error {
 	ix.closeResultStore()
@@ -201,8 +211,8 @@ func (ix *Index) Close() error {
 
 // Change describes the change to select tests for.
 type Change struct {
-	Base string // base ref or OID; empty → full (no_base)
-	// Head: target commit; empty or Worktree=true → the working tree (including staged, unstaged and untracked parts).
+	Base string // base ref or OID; empty â full (no_base)
+	// Head: target commit; empty or Worktree=true â the working tree (including staged, unstaged and untracked parts).
 	Head             string
 	Worktree         bool
 	PreviouslyFailed []string
@@ -281,7 +291,8 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 			return Selection{}, err
 		}
 		in.HeadTree = ht
-		bt, err = ix.memo.commitTree(ctx, ix.repo, base)
+		// in.Head (a commit head fetched above) must survive an eviction triggered by fetching the base.
+		bt, err = ix.memo.commitTree(ctx, ix.repo, base, in.Head)
 		if err != nil {
 			return Selection{}, err
 		}
@@ -384,7 +395,7 @@ func (ix *Index) prefetchTree(ctx context.Context, t tree.Tree, rf *rules.File, 
 
 // Ecosystems are the supported ecosystems; with bgraph.toml [index] exclude they analyze the trees without the excluded files.
 func Ecosystems(rf *rules.File) []eco.Ecosystem {
-	return withExclude([]eco.Ecosystem{node.New(rf), rust.New(rf), python.New(rf), dotnet.New(rf), jvm.New(rf), golang.New(rf), php.New(rf), ruby.New(rf), swift.New(), cpp.New(), dart.New(rf), zig.New(), elixir.New(rf)}, rf)
+	return withExclude([]eco.Ecosystem{node.New(rf), rust.New(rf), python.New(rf), dotnet.New(rf), jvm.New(rf), golang.New(rf), php.New(rf), ruby.New(rf), swift.New(), cpp.New(), dart.New(rf), elixir.New(rf), zig.New()}, rf)
 }
 
 // loadRules reads bgraph.toml of tree t, or, when t has none, the one on disk at the repository root: a bgraph.toml that git

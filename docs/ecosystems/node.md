@@ -89,7 +89,7 @@ A test depends on everything it reaches through the edges below (transitively).
 | `package.json`, only whitespace/key order | Nothing |
 | `package.json`, only `version`, `description`, `keywords`, `author`, `contributors`, `homepage`, `repository`, `bugs`, `license`, `funding`, `maintainers`, `publishConfig` | Nothing |
 | `package.json`, any other top-level key (`dependencies`, `scripts`, `exports`, `main`, `type`, `jest`…), or file added, deleted or unparsable | `module`, `manifest_changed`, scope = directory of the `package.json` |
-| `tsconfig*.json` / `jsconfig*.json` | `module`, `test_config_changed`, scope = its directory and the directory of every tsconfig that `extends` it (transitively, base or head) |
+| `tsconfig*.json` / `jsconfig*.json`, or any `.json` file a tsconfig `extends` (a shared `configs/base.json`) | `module`, `test_config_changed`, scope = its directory and the directory of every tsconfig that `extends` it (transitively, base or head) |
 | `jest`, `vitest`, `vite`, `playwright`, `babel`, `webpack`, `rollup`, `esbuild`, `tsup`, `rspack`, `karma`, `ava`, `cypress`, `next`, `nuxt`, `svelte`, `astro` `.config.*`; `.babelrc` (and `.json`, `.js`, `.cjs`), `.swcrc`, `.mocharc` (and `.json`, `.yml`, `.yaml`, `.js`, `.cjs`), `vitest.workspace.ts`/`.js`/`.json`, `.c8rc`, `.c8rc.json`, `.nycrc`, `.nycrc.json`, `jest.preset.js`, `jest-preset.js`, `node.config.json`, `.browserslistrc`, `browserslist` | `module`, `test_config_changed`, scope = nearest Node project (the file's directory when outside every project) |
 | Other runner config files (named variants such as `vitest.unit.config.ts`, files listed by `projects`) | No widening; they are inputs of every test of their project, so the graph selects those tests |
 | Lockfile, level **L0** (configured, unsupported format, unreadable side, format change, change outside the package graph) | `module`, `lock_changed`, scope = lockfile directory, Node units only |
@@ -110,6 +110,7 @@ An unresolved import does not widen a scope of tests directly: when a file chang
 |---|---|---|
 | Relative import of a missing file | `unknown` | the target's directory (adding the file is caught) |
 | Bare import that cannot be resolved (subpath not exported, invalid `exports`, broken config) | `unknown` | the importer's project |
+| Unreadable `package.json`, or a `tsconfig*.json`/`jsconfig*.json` that cannot be parsed or whose in-repo `extends` target is missing or broken (an `extends` into `node_modules` or a generated dot-directory such as `.nuxt/`, `.svelte-kit/` is ignored like an external package; the config's own `compilerOptions` still apply) | `unknown` (`config unreadable` in the detail) | the config's directory: every test there depends on the config, and when no test does (a computed test set) the Node tests in that directory are selected |
 | Undeclared bare package (`import 'ghost'`) | report only | tracked through the globs `**/ghost`, `**/ghost.*`, `**/ghost/**` |
 | Import of a package's build output that is not in the tree and cannot be mapped to sources | `unknown` (`generated_output` in the detail) | the producing package |
 | `require(x)` / `import(x)` with no static prefix, a non-relative glob, a prefix that does not resolve | `dynamic` | anywhere in the repository |

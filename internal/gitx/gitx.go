@@ -137,6 +137,20 @@ func (r *Repo) RevParse(ctx context.Context, rev string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// HeadUnborn reports whether HEAD names a branch with no commit yet (a new repository): `git rev-parse -q --verify HEAD`
+// exits 1 without output. Any other failure (a corrupt repository, git missing) is an error, not an unborn HEAD.
+func (r *Repo) HeadUnborn(ctx context.Context) (bool, error) {
+	_, se, err := r.runRaw(ctx, "rev-parse", "-q", "--verify", "HEAD")
+	if err == nil {
+		return false, nil
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() == 1 && len(bytes.TrimSpace(se)) == 0 {
+		return true, nil
+	}
+	return false, err
+}
+
 // MergeBase returns the merge-base of a and b; an error if there is none.
 func (r *Repo) MergeBase(ctx context.Context, a, b string) (string, error) {
 	out, se, err := r.runRaw(ctx, "merge-base", "--end-of-options", a, b)

@@ -21,7 +21,7 @@ import (
 const batchLookupSize = 500
 
 // batchWriteSize is the chunk size for multi-row INSERT OR REPLACE upserts in Flush.
-// 250 rows * 2 bind variables = 500 parameters, well below SQLite's 32,766 limit.
+// 250 rows * 3 bind variables = 750 parameters, well below SQLite's 32,766 limit.
 const batchWriteSize = 250
 
 func placeholders(n int) string {
@@ -44,8 +44,27 @@ func valuePairs(n int) string {
 	return strings.Repeat("(?,?),", n-1) + "(?,?)"
 }
 
+func valueTriples(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n == 1 {
+		return "(?,?,?)"
+	}
+	return strings.Repeat("(?,?,?),", n-1) + "(?,?,?)"
+}
+
 // schemaVersion: change when the table layout or blob encoding changes.
-const schemaVersion = "1"
+// 2: scan.used (the day a row was last written or read) for pruning.
+const schemaVersion = "2"
+
+// maxIdleDays: a scan row not used for this many days is deleted (at most one prune pass per day). Rows are keyed by file
+// content, so without pruning the store only grows: every blob ever scanned stays, and a cache persisted across CI runs
+// (the action's `cache: true`) is saved bigger each time. A pruned row that is needed again is simply re-scanned.
+const maxIdleDays = 30
+
+// today returns the current day number (days since the Unix epoch); a variable so tests can move the clock.
+var today = func() int64 { return time.Now().Unix() / 86400 }
 
 const dbName = "scan.sqlite"
 
@@ -134,7 +153,7 @@ func initColdDB(file string, links []linkRow, replace bool) (placed bool, err er
 		for _, q := range []string{
 			`CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID`,
 			`INSERT INTO meta(k,v) VALUES('schema_version','` + schemaVersion + `'),('scanner_version','` + ScannerVersion + `')`,
-			`CREATE TABLE scan(key TEXT PRIMARY KEY, result BLOB) WITHOUT ROWID`,
+			`CREATE TABLE scan(key TEXT PRIMARY KEY, result BLOB, used INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`,
 			`CREATE TABLE links(oid TEXT PRIMARY KEY, target TEXT) WITHOUT ROWID`,
 		} {
 			if _, err := tx.Exec(q); err != nil {
@@ -295,7 +314,7 @@ func (c *Cache) attach(file string) error {
 			rebuildErr := func() error {
 				for _, q := range []string{
 					`DROP TABLE IF EXISTS scan`,
-					`CREATE TABLE scan(key TEXT PRIMARY KEY, result BLOB) WITHOUT ROWID`,
+					`CREATE TABLE scan(key TEXT PRIMARY KEY, result BLOB, used INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`,
 					`DELETE FROM meta`,
 					`INSERT INTO meta(k,v) VALUES('schema_version','` + schemaVersion + `'),('scanner_version','` + ScannerVersion + `')`,
 				} {
@@ -319,11 +338,11 @@ func (c *Cache) attach(file string) error {
 		if err := db.QueryRow(`SELECT count(*) FROM (SELECT 1 FROM scan LIMIT 1)`).Scan(&n); err != nil {
 			return err
 		}
-		c.get, err = db.Prepare(`SELECT result FROM scan WHERE key=?`)
+		c.get, err = db.Prepare(`SELECT result, used FROM scan WHERE key=?`)
 		if err != nil {
 			return err
 		}
-		c.getBatch, err = db.Prepare(`SELECT key, result FROM scan WHERE key IN (` + placeholders(batchLookupSize) + `)`)
+		c.getBatch, err = db.Prepare(`SELECT key, result, used FROM scan WHERE key IN (` + placeholders(batchLookupSize) + `)`)
 		if err != nil {
 			return err
 		}
@@ -370,8 +389,9 @@ func (c *Cache) lookupBatch(ctx context.Context, keys []string) {
 		return
 	}
 	type loadedRow struct {
-		key string
-		res model.ScanResult
+		key  string
+		res  model.ScanResult
+		used int64
 	}
 	args := make([]any, batchLookupSize)
 	loaded := make([]loadedRow, 0, min(len(keys), batchLookupSize))
@@ -392,7 +412,7 @@ func (c *Cache) lookupBatch(ctx context.Context, keys []string) {
 		if len(chunk) == batchLookupSize && batchStmt != nil {
 			rows, err = batchStmt.QueryContext(ctx, args...)
 		} else {
-			q := `SELECT key, result FROM scan WHERE key IN (` + placeholders(len(chunk)) + `)`
+			q := `SELECT key, result, used FROM scan WHERE key IN (` + placeholders(len(chunk)) + `)`
 			rows, err = db.QueryContext(ctx, q, args[:len(chunk)]...)
 		}
 		if err != nil {
@@ -410,7 +430,8 @@ func (c *Cache) lookupBatch(ctx context.Context, keys []string) {
 		for rows.Next() {
 			var k string
 			var blob []byte
-			if err := rows.Scan(&k, &blob); err != nil {
+			var used int64
+			if err := rows.Scan(&k, &blob, &used); err != nil {
 				scanErr = err
 				break
 			}
@@ -419,7 +440,7 @@ func (c *Cache) lookupBatch(ctx context.Context, keys []string) {
 				corrupt = append(corrupt, derr)
 				continue
 			}
-			loaded = append(loaded, loadedRow{key: k, res: r})
+			loaded = append(loaded, loadedRow{key: k, res: r, used: used})
 		}
 		rerr := rows.Err()
 		_ = rows.Close()
@@ -436,12 +457,16 @@ func (c *Cache) lookupBatch(ctx context.Context, keys []string) {
 			return
 		}
 		if len(loaded) > 0 || len(corrupt) > 0 {
+			day := today()
 			c.mu.Lock()
 			for _, derr := range corrupt {
 				c.warn("scancache: skipping corrupt cache row: %v", derr)
 			}
 			for _, row := range loaded {
 				c.m[row.key] = row.res
+				if row.used < day {
+					c.touched[row.key] = struct{}{}
+				}
 			}
 			c.mu.Unlock()
 		}
@@ -457,7 +482,7 @@ func (c *Cache) disableDB(err error) {
 	c.closeDB()
 }
 
-func batchUpsertScan(tx *sql.Tx, rows []scanRow) error {
+func batchUpsertScan(tx *sql.Tx, rows []scanRow, day int64) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -467,26 +492,27 @@ func batchUpsertScan(tx *sql.Tx, rows []scanRow) error {
 	var fullStmt *sql.Stmt
 	if len(rows) >= batchWriteSize {
 		var err error
-		fullStmt, err = tx.Prepare(`INSERT OR REPLACE INTO scan(key,result) VALUES ` + valuePairs(batchWriteSize))
+		fullStmt, err = tx.Prepare(`INSERT OR REPLACE INTO scan(key,result,used) VALUES ` + valueTriples(batchWriteSize))
 		if err != nil {
 			return err
 		}
 		defer fullStmt.Close()
 	}
-	args := make([]any, min(len(rows), batchWriteSize)*2)
+	args := make([]any, min(len(rows), batchWriteSize)*3)
 	for i := 0; i < len(rows); i += batchWriteSize {
 		chunk := rows[i:min(i+batchWriteSize, len(rows))]
 		for j, r := range chunk {
-			args[j*2] = r.key
-			args[j*2+1] = encode(r.res)
+			args[j*3] = r.key
+			args[j*3+1] = encode(r.res)
+			args[j*3+2] = day
 		}
 		if len(chunk) == batchWriteSize && fullStmt != nil {
 			if _, err := fullStmt.Exec(args...); err != nil {
 				return err
 			}
 		} else {
-			q := `INSERT OR REPLACE INTO scan(key,result) VALUES ` + valuePairs(len(chunk))
-			if _, err := tx.Exec(q, args[:len(chunk)*2]...); err != nil {
+			q := `INSERT OR REPLACE INTO scan(key,result,used) VALUES ` + valueTriples(len(chunk))
+			if _, err := tx.Exec(q, args[:len(chunk)*3]...); err != nil {
 				return err
 			}
 		}
@@ -530,11 +556,12 @@ func batchUpsertLinks(tx *sql.Tx, links []linkRow) error {
 	return nil
 }
 
-// Flush writes all new results to the store in ONE transaction using batched multi-row upserts.
+// Flush writes all new results to the store in ONE transaction using batched multi-row upserts,
+// marks the rows read from the store as used today, and, at most once a day, deletes the rows not used for maxIdleDays.
 // Does nothing without a store. Write errors become warnings only.
 func (c *Cache) Flush() error {
 	c.mu.Lock()
-	if c.db == nil || len(c.dirty) == 0 && len(c.newLinks) == 0 {
+	if c.db == nil || len(c.dirty) == 0 && len(c.newLinks) == 0 && len(c.touched) == 0 {
 		c.mu.Unlock()
 		return nil
 	}
@@ -547,21 +574,51 @@ func (c *Cache) Flush() error {
 	for k := range c.newLinks {
 		links = append(links, linkRow{oid: k, target: c.links[k]})
 	}
+	touched := make([]string, 0, len(c.touched))
+	for k := range c.touched {
+		if _, ok := c.dirty[k]; !ok {
+			touched = append(touched, k)
+		}
+	}
 	c.dirty = map[string]struct{}{}
 	c.newLinks = map[string]struct{}{}
+	c.touched = map[string]struct{}{}
 	c.mu.Unlock()
 
+	day := today()
 	err := func() error {
 		tx, err := db.Begin()
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		if err := batchUpsertScan(tx, rows); err != nil {
+		if err := batchUpsertScan(tx, rows, day); err != nil {
 			return err
+		}
+		if len(touched) > 0 {
+			us, err := tx.Prepare(`UPDATE scan SET used=? WHERE key=?`)
+			if err != nil {
+				return err
+			}
+			defer us.Close()
+			for _, k := range touched {
+				if _, err := us.Exec(day, k); err != nil {
+					return err
+				}
+			}
 		}
 		if err := batchUpsertLinks(tx, links); err != nil {
 			return err
+		}
+		var last string
+		_ = tx.QueryRow(`SELECT v FROM meta WHERE k='last_prune'`).Scan(&last)
+		if last != strconv.FormatInt(day, 10) {
+			if _, err := tx.Exec(`DELETE FROM scan WHERE used < ?`, day-maxIdleDays); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(k,v) VALUES('last_prune',?)`, strconv.FormatInt(day, 10)); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	}()

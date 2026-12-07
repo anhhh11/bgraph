@@ -100,7 +100,7 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 				// A run that ends after ctx is done may have been killed by the cancellation: do not store it as finished.
 				finished[i] = ctx.Err() == nil
 				done++
-				if opt.Progress != nil {
+				if opt.Progress != nil && finished[i] { // a run cut short by cancellation is not reported (it is not stored)
 					opt.Progress(done, len(units), o)
 				}
 				mu.Unlock()
@@ -288,20 +288,27 @@ func runUnit(ctx context.Context, opt RunOptions, dir string, u Unit) (o Outcome
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	setProcessGroup(cmd)
 	cmd.Cancel = func() error { return killTree(cmd) }
-	cmd.WaitDelay = 10 * time.Second
+	cmd.WaitDelay = waitDelay
 	err = cmd.Run()
+	// The runner exited (or was killed): processes it left behind in its group (a helper still holding stdout, a watcher)
+	// are killed so that none outlives the unit or writes to its log directory while Analyze reads it.
+	reapGroup(cmd)
 	o.Tail = buf.String()
-	if rctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
-		o.TimedOut = true
-		return o
-	}
 	if ctx.Err() != nil {
 		o.Err = ctx.Err().Error()
 		return o
 	}
+	// exec.ErrWaitDelay: the runner exited successfully but a child kept its stdout or stderr open past WaitDelay; the
+	// unit's own run is over and passed.
+	exitedOK := err == nil || errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()
+	// Timed out only when the run did not end on its own: a unit that exits just before its deadline is not.
+	if rctx.Err() == context.DeadlineExceeded && !exitedOK {
+		o.TimedOut = true
+		return o
+	}
 	var ee *exec.ExitError
 	switch {
-	case err == nil:
+	case exitedOK:
 		o.Exit = 0
 	case errors.As(err, &ee) && ee.Exited():
 		o.Exit = ee.ExitCode()
@@ -339,6 +346,9 @@ func environ(extra []string, token string) []string {
 	}
 	return append(env, "NODE_OPTIONS="+nodeOpts+token)
 }
+
+// waitDelay bounds how long a unit run waits, once the runner exited, for children that keep its stdout or stderr open.
+var waitDelay = 10 * time.Second
 
 // tailBuffer keeps the last 4 KiB written.
 type tailBuffer struct {

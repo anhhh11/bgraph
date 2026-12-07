@@ -38,7 +38,7 @@ type Graph struct {
 // unresolvedKey identifies an Unresolved for deduplication (every field).
 func unresolvedKey(u model.Unresolved) string {
 	return strings.Join(append([]string{u.File, u.Spec, string(u.Class), strconv.Itoa(u.Line), fmt.Sprint(u.ScopeTier), u.ScopeDir,
-		u.Detail}, u.TriggerGlobs...), "\x00")
+		u.Detail, strconv.FormatBool(u.SkipTests), strconv.FormatBool(u.WidenOrphan), u.Eco}, u.TriggerGlobs...), "\x00")
 }
 
 // Build unions the Analyses. Duplicate edges (From, To, Kind) are kept once.

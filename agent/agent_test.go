@@ -129,15 +129,6 @@ func TestIsFullSuiteCommand(t *testing.T) {
 		"flutter test --no-pub",
 		"flutter test -d chrome",
 		"fvm flutter test",
-		"sbt test",
-		"sbt --batch test",
-		"mill __.test",
-		"./mill __.test.test",
-		"zig build test",
-		"zig build test -Doptimize=ReleaseSafe",
-		"mix test",
-		"mix test --trace",
-		"MIX_ENV=test mix test --seed 0",
 		"make test",
 		"CI=1 npm test",
 		"tox",
@@ -177,6 +168,11 @@ func TestIsFullSuiteCommand(t *testing.T) {
 		"ctest -N",
 		"ctest -S ci.cmake",
 		"ctest --version",
+		"ctest --test-dir build --tests-from-file failed.txt",
+		"ctest --exclude-from-file=skip.txt",
+		"ctest -U -R a -L b",
+		"ctest --union -R a",
+		"ctest --print-labels",
 		"meson test -C build unit_a",
 		"meson test -C build --suite fast",
 		"meson test --list",
@@ -187,14 +183,6 @@ func TestIsFullSuiteCommand(t *testing.T) {
 		"flutter test test/widget_test.dart",
 		"flutter test integration_test",
 		"flutter test --plain-name login",
-		"sbt core/test",
-		"sbt testOnly FooSpec",
-		"mill core.test",
-		"zig test src/math.zig",
-		"zig build test -- --test-filter add",
-		"mix test test/math_test.exs",
-		"mix test --only unit",
-		"mix test --failed",
 		"bgraph command",
 		"bgraph command | sh",
 		"cd /d/Projects/bgraph && go test ./internal/foo",
@@ -443,8 +431,8 @@ func TestSpecs(t *testing.T) {
 		if err := json.Unmarshal(s.OutputSchema, &out); err != nil || out["type"] != "object" {
 			t.Errorf("%s output schema: %s", s.Name, s.OutputSchema)
 		}
-		if !s.ReadOnly || s.Description == "" {
-			t.Errorf("%s: %+v", s.Name, s)
+		if s.ReadOnly == (s.Name == ToolTestCommands) || s.Description == "" {
+			t.Errorf("%s: %+v (only test_commands, which writes list files, is not read-only)", s.Name, s)
 		}
 	}
 	if len(specs) > 8 {

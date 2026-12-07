@@ -1,6 +1,7 @@
 package rustdyn
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -49,14 +50,14 @@ crates/a/src/lib.rs:
 }
 
 func TestDepInfoCandidates(t *testing.T) {
-	cands := depInfoCandidates("/tmp/t/debug/deps/libfoo-abc123.rlib")
+	cands := depInfoCandidates(filepath.FromSlash("/tmp/t/debug/deps/libfoo-abc123.rlib"))
 	want := []string{
 		"/tmp/t/debug/deps/libfoo-abc123.rlib.d",
 		"/tmp/t/debug/deps/libfoo-abc123.d",
 		"/tmp/t/debug/deps/foo-abc123.d",
 	}
 	for _, w := range want {
-		if !slices.Contains(cands, w) {
+		if !slices.Contains(cands, filepath.FromSlash(w)) {
 			t.Errorf("missing %q in %v", w, cands)
 		}
 	}

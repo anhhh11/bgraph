@@ -19,9 +19,12 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -74,13 +77,14 @@ type Tools struct {
 func NewTools(ix *bgraph.Index) *Tools { return &Tools{ix: ix} }
 
 // SelectedTest is a selected test unit in agent tool outputs. In default mode (compact=false) it carries the full reason chains
-// and file lists; in compact mode (compact=true) Reasons, Files, RunnerPaths and TestModules are omitted to reduce token usage.
+// and file lists, as bgraph.SelectedTest; in compact mode (compact=true) Files and Reasons are null to reduce token usage.
+// RunnerPaths and TestModules are kept in both modes: a runner needs them to target exactly the selected tests.
 type SelectedTest struct {
 	Unit        string   `json:"unit"`
 	Project     string   `json:"project,omitempty"`
 	Runner      string   `json:"runner,omitempty"`
-	Files       []string `json:"files,omitempty"`
-	Reasons     []string `json:"reasons,omitempty"`
+	Files       []string `json:"files"`   // null when compact=true
+	Reasons     []string `json:"reasons"` // null when compact=true
 	Whole       bool     `json:"whole,omitempty"`
 	Package     string   `json:"package,omitempty"`
 	Config      string   `json:"config,omitempty"`
@@ -110,23 +114,24 @@ func toSelectedTests(in []bgraph.SelectedTest, compact bool) []SelectedTest {
 			Dynamic:     s.Dynamic,
 			ClassFilter: s.ClassFilter,
 			Classes:     s.Classes,
+			RunnerPaths: s.RunnerPaths,
+			TestModules: s.TestModules,
 		}
 		if !compact {
 			st.Files = s.Files
 			st.Reasons = s.Reasons
-			st.RunnerPaths = s.RunnerPaths
-			st.TestModules = s.TestModules
 		}
 		out[i] = st
 	}
 	return out
 }
 
-// Dependent is a file reached by the reverse dependency walk in DependentsOutput. When compact=true, Chain is omitted.
+// Dependent is a file reached by the reverse dependency walk in DependentsOutput, as bgraph.Dependent. When compact=true,
+// Chain is null.
 type Dependent struct {
 	File  string   `json:"file"`
 	Test  bool     `json:"test"`
-	Chain []string `json:"chain,omitempty"`
+	Chain []string `json:"chain"` // null when compact=true
 }
 
 func toDependents(in []bgraph.Dependent, compact bool) []Dependent {
@@ -151,7 +156,7 @@ type AffectedInput struct {
 	Limit            int      `json:"limit,omitempty" jsonschema:"cap for the changed/tests lists (default 200, max 5000)"`
 	Dynamic          *bool    `json:"dynamic,omitempty" jsonschema:"narrow widened tests with recorded dependencies (true) or never (false); default: bgraph.toml [dynamic_layer]"`
 	ReusePassed      bool     `json:"reuse_passed,omitempty" jsonschema:"elide precise units with a verified passing TASTING verifying-trace cache hit (opt-in, fail-closed)"`
-	Compact          bool     `json:"compact,omitempty" jsonschema:"omit per-test reasons/files arrays to save context tokens while keeping scope, widening, warnings and counts"`
+	Compact          bool     `json:"compact,omitempty" jsonschema:"set per-test reasons/files to null to save context tokens; runner_paths, test_modules, scope, widening, warnings and counts are kept"`
 	BudgetTokens     int      `json:"budget_tokens,omitempty" jsonschema:"optional soft token budget: fairly trims non-fail-closed lists via waterFill while keeping scope, risk, widening and warnings complete"`
 	TextOnly         bool     `json:"text_only,omitempty" jsonschema:"omit duplicate structuredContent JSON on the MCP wire and return concise TextContent only"`
 }
@@ -289,7 +294,7 @@ type TestCommandsInput struct {
 	Limit            int      `json:"limit,omitempty" jsonschema:"cap for the widening/warnings lists (default 200, max 5000); commands are never truncated"`
 	Dynamic          *bool    `json:"dynamic,omitempty" jsonschema:"narrow widened tests with recorded dependencies (true) or never (false); default: bgraph.toml [dynamic_layer]"`
 	ReusePassed      bool     `json:"reuse_passed,omitempty" jsonschema:"elide precise units with a verified passing TASTING verifying-trace cache hit (opt-in, fail-closed)"`
-	ListDir          string   `json:"list_dir,omitempty" jsonschema:"directory where long runner argument list files (@file / --test-list) may be written"`
+	ListDir          string   `json:"list_dir,omitempty" jsonschema:"directory where long runner argument list files (@file / --test-list) may be written; a relative path is placed under bgraph's state directory (never in the working tree), and a directory inside the repository is refused"`
 	FullThreshold    float64  `json:"full_threshold,omitempty" jsonschema:"ratio in [0, 1] above which selected/total units switches the plan to scope=full (0 = off)"`
 	BuildDir         string   `json:"build_dir,omitempty" jsonschema:"configured CTest or Meson build directory, relative to each project or absolute; default build"`
 	BuildConfig      string   `json:"build_config,omitempty" jsonschema:"CMake build configuration for multi-config generators"`
@@ -345,9 +350,9 @@ func (t *Tools) TestCommands(ctx context.Context, in TestCommandsInput) (TestCom
 	if err != nil {
 		return TestCommandsOutput{}, err
 	}
-	listDir := in.ListDir
-	if listDir != "" && !filepath.IsAbs(listDir) {
-		listDir = filepath.Join(t.ix.Root(), listDir)
+	listDir, err := t.resolveListDir(in.ListDir)
+	if err != nil {
+		return TestCommandsOutput{}, err
 	}
 	plan, err := bgraph.Commands(sel, bgraph.CommandOptions{
 		ListDir:       listDir,
@@ -375,12 +380,62 @@ func (t *Tools) TestCommands(ctx context.Context, in TestCommandsInput) (TestCom
 	return out, nil
 }
 
+// resolveListDir places list_dir outside the working tree: list files written inside it would be untracked files, so the
+// next selection would count them as changes. A relative dir goes under the index's state directory (lists/), or under a
+// per-repository temporary directory for a memory-only index; a dir inside the repository is refused.
+func (t *Tools) resolveListDir(dir string) (string, error) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(dir) {
+		clean := filepath.Clean(dir)
+		if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.VolumeName(clean) != "" {
+			return "", fmt.Errorf("list_dir %q: a relative list_dir must stay inside bgraph's list directory", dir)
+		}
+		base := t.ix.StateDir()
+		if base == "" {
+			sum := sha256.Sum256([]byte(t.ix.Root()))
+			base = filepath.Join(os.TempDir(), "bgraph-"+hex.EncodeToString(sum[:6]))
+		}
+		dir = filepath.Join(base, "lists", clean)
+	}
+	if insideDir(t.ix.Root(), dir) {
+		return "", fmt.Errorf("list_dir %s is inside the repository %s: list files there would become changes of the next selection", dir, t.ix.Root())
+	}
+	return dir, nil
+}
+
+// insideDir reports whether p is root or below it, symbolic links of root and of p's nearest existing ancestor resolved.
+func insideDir(root, p string) bool {
+	if _, ok := relPrefixUnder(root, p); ok {
+		return true
+	}
+	rr, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	existing, rest := filepath.Clean(p), ""
+	for {
+		if real, err := filepath.EvalSymlinks(existing); err == nil {
+			_, ok := relPrefixUnder(rr, filepath.Join(real, rest))
+			return ok
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			return false
+		}
+		rest = filepath.Join(filepath.Base(existing), rest)
+		existing = parent
+	}
+}
+
 // DependentsInput is the input of dependents_of.
 type DependentsInput struct {
 	Files        []string `json:"files" jsonschema:"repo-relative (or absolute) paths of the files to query"`
 	Rev          string   `json:"rev,omitempty" jsonschema:"commit to analyze; default: the working tree"`
 	Limit        int      `json:"limit,omitempty" jsonschema:"cap for the dependents/tests lists (default 200, max 5000)"`
-	Compact      bool     `json:"compact,omitempty" jsonschema:"omit chain/reasons arrays on dependents and tests while keeping unresolved imports and counts"`
+	Compact      bool     `json:"compact,omitempty" jsonschema:"set chain on dependents and reasons/files on tests to null; runner_paths, test_modules, unresolved imports and counts are kept"`
 	BudgetTokens int      `json:"budget_tokens,omitempty" jsonschema:"optional soft token budget: fairly trims dependents/tests across queried files via waterFill while keeping unresolved and missing complete"`
 	TextOnly     bool     `json:"text_only,omitempty" jsonschema:"omit duplicate structuredContent JSON on the MCP wire and return concise TextContent only"`
 }
@@ -613,6 +668,8 @@ func (t *Tools) normalizePrefix(raw string) (string, error) {
 		s = rel
 	} else {
 		s = strings.ReplaceAll(s, "\\", "/")
+		// A rooted but not absolute path (`/src`, `\src` on Windows) means the repository root, not the drive root.
+		s = strings.TrimLeft(s, "/")
 		for strings.HasPrefix(s, "./") {
 			s = strings.TrimPrefix(s, "./")
 		}

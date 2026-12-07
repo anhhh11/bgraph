@@ -216,6 +216,14 @@ func (ix *Index) auditSelectionWithHistory(sel Selection, full bool, total int, 
 		}
 		return false
 	}
+	// wholeCovers reports whether an unselected virtual-node unit u is still run by a selected Whole unit of its own
+	// ecosystem. covered() cannot be used on u.Files: virtual nodes (<go:dir>) have no file ecosystem, so a Whole unit
+	// of any other ecosystem at an enclosing directory would claim them.
+	wholeCovers := func(u model.TestUnit) bool {
+		return slices.ContainsFunc(sel.Tests, func(t SelectedTest) bool {
+			return t.Whole && unitEco[t.Unit] == u.Eco && eco.Within(normDir(u.Project), normDir(t.Project))
+		})
+	}
 	why := fmt.Sprintf("not reached from any changed file (scope %s, %d changed, %d test units selected)", sel.Scope, len(sel.Changed), len(sel.Tests))
 	if len(sel.Changed) == 0 {
 		why = "no changed file: the selection is empty"
@@ -248,7 +256,7 @@ func (ix *Index) auditSelectionWithHistory(sel Selection, full bool, total int, 
 					ft.Unit = units[0].ID
 					i := slices.IndexFunc(sel.Tests, func(t SelectedTest) bool { return t.Unit == units[0].ID })
 					switch {
-					case i < 0 && !slices.ContainsFunc(units[0].Files, covered):
+					case i < 0 && !wholeCovers(units[0]):
 						ft.Reason = why
 						rep.Missed = append(rep.Missed, ft)
 					case i >= 0 && sel.Tests[i].ClassFilter && f.Test != "" && f.Test != "(package failed)" && f.Test != "TestMain":
@@ -348,6 +356,13 @@ func (ix *Index) auditSelectionWithHistory(sel Selection, full bool, total int, 
 				ft.File = matches[0].file
 				ft.Unit = matches[0].unit.ID
 				ft.Reason = "selected unit " + matches[0].unit.ID + " is narrowed by the dynamic layer, and the failure does not identify its class or test file"
+				rep.Unmapped = append(rep.Unmapped, ft)
+			case len(unitIDs) == 1:
+				// Matches are keyed by (unit, file) for PHP and (unit, class) for JVM/.NET/Go: one unit with a kept and
+				// a removed sub-unit.
+				ft.Unit = unitIDs[0]
+				ft.Reason = "test target is ambiguous between test files or classes of " + unitIDs[0] +
+					" (narrowed by the dynamic layer)"
 				rep.Unmapped = append(rep.Unmapped, ft)
 			default:
 				ft.Reason = "test target is ambiguous across units (" + strings.Join(unitIDs, ", ") + ")"

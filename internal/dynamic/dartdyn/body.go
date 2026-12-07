@@ -14,6 +14,8 @@ package dartdyn
 import (
 	"bytes"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/qxbao/bgraph/internal/eco/dart"
@@ -58,6 +60,9 @@ func BodyGuard(p string, base, head []byte) (members []Span, shift bool, first i
 	if bytes.Equal(base, head) {
 		return nil, false, 0, ""
 	}
+	if !slices.Equal(semanticComments(base), semanticComments(head)) {
+		return nil, false, 0, p + ": a comment that carries semantics changed (// @dart= language version or coverage:ignore marker)"
+	}
 	fb, w := parseDart(base)
 	if w != "" {
 		return nil, false, 0, p + ": base: " + w
@@ -87,6 +92,21 @@ func BodyGuard(p string, base, head []byte) (members []Span, shift bool, first i
 	}
 	shift, first = lineShift(base, head)
 	return members, shift, first, ""
+}
+
+// semanticCommentRE matches comments the lexer drops but that change what runs or what coverage reports: the `// @dart=`
+// language-version override (it changes the language rules of the whole library) and the coverage:ignore markers of
+// package:coverage (they remove lines from the report a record is made from). Matching anywhere in the text, strings
+// included, can only refuse more.
+var semanticCommentRE = regexp.MustCompile(`@dart\s*=\s*\S*|coverage:ignore-[A-Za-z-]+`)
+
+// semanticComments lists the semantics-carrying markers of src in order, without whitespace.
+func semanticComments(src []byte) []string {
+	var out []string
+	for _, m := range semanticCommentRE.FindAll(src, -1) {
+		out = append(out, strings.Join(strings.Fields(string(m)), ""))
+	}
+	return out
 }
 
 // lineShift reports whether the change moves any unchanged line of the file to another line number, and the first base line

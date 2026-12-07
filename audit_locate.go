@@ -2,6 +2,7 @@ package bgraph
 
 import (
 	"path"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic/dotnetdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/jvmdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/phpdyn"
+	"github.com/qxbao/bgraph/internal/dynamic/rustdyn"
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/eco/cpp"
 	"github.com/qxbao/bgraph/internal/eco/dotnet"
@@ -23,6 +25,7 @@ import (
 	"github.com/qxbao/bgraph/internal/eco/swift"
 	"github.com/qxbao/bgraph/internal/eco/zig"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/pathx"
 	elixirscan "github.com/qxbao/bgraph/internal/scan/elixir"
 	zigscan "github.com/qxbao/bgraph/internal/scan/zig"
 	"github.com/qxbao/bgraph/internal/tree"
@@ -32,14 +35,29 @@ import (
 type unitMatch struct {
 	unit  model.TestUnit
 	file  string // repo-relative test file when known
-	class string // top-level class or test function name when known (JVM / .NET / Go / Rust ClassFilter)
+	class string // top-level class name when known (JVM / .NET ClassFilter)
+	// tests are the libtest names the failed test function may have (Rust: the case name, and the classname-qualified
+	// name), matched against the kept and removed test functions of a narrowed Cargo target.
+	tests []string
+	// weak marks a heuristic attribution (bare names, substring search, results-directory scoping). resolve uses weak
+	// matches only when no ecosystem produced a precise one, so a loose guess in one ecosystem cannot outvote or
+	// muddy a precise attribution in another.
+	weak bool
+}
+
+// weakened marks every match in ms as weak.
+func weakened(ms []unitMatch) []unitMatch {
+	for i := range ms {
+		ms[i].weak = true
+	}
+	return ms
 }
 
 func (m unitMatch) key() [3]string {
 	switch m.unit.Eco {
 	case php.Name:
 		return [3]string{m.unit.ID, m.file, ""}
-	case jvm.Name, dotnet.Name, golang.Name, rust.Name:
+	case jvm.Name, dotnet.Name, golang.Name:
 		return [3]string{m.unit.ID, "", m.class}
 	default:
 		return [3]string{m.unit.ID, "", ""}
@@ -67,7 +85,6 @@ type virtualAuditIndex struct {
 	jvmTypes    map[string][]string // dotted top-level binary class -> source files (built lazily)
 
 	dotnetUnits    []model.TestUnit
-	dotnetByProj   map[string]model.TestUnit // project file -> unit
 	dotnetByEdge   map[string][]model.TestUnit
 	dotnetFiles    []string
 	dotnetStems    map[string][]string
@@ -92,11 +109,10 @@ type virtualAuditIndex struct {
 	cppProjects []string
 	cppGTests   map[string][]string // "Suite.Test" -> source files (built lazily)
 
-	goUnits    []model.TestUnit
-	goByPkg    map[string][]model.TestUnit
-	goFiles    []string
-	goProjects []string
-
+	goUnits      []model.TestUnit
+	goByPkg      map[string][]model.TestUnit
+	goFiles      []string
+	goProjects   []string
 	zigUnits     []model.TestUnit
 	zigByRoot    map[string][]model.TestUnit
 	zigByFile    map[string][]model.TestUnit
@@ -115,6 +131,10 @@ type virtualAuditIndex struct {
 	hasNonZigUnits bool
 	nonZigProjects []string
 	nonZigFiles    []string
+
+	mappers  map[[2]string]*audit.Mapper // (ecosystem, results dir) -> mapper, so its file set is built once
+	swiftSrc map[string]string           // .swift file -> content (read lazily, once)
+	asmNames map[string][]model.TestUnit // lowercased assembly name -> .NET units (built lazily)
 }
 
 func newVirtualAuditIndex(root string, altRoots []string, an *analyzed) *virtualAuditIndex {
@@ -125,13 +145,13 @@ func newVirtualAuditIndex(root string, altRoots []string, an *analyzed) *virtual
 		phpByFile:      map[string][]model.TestUnit{},
 		jvmByDir:       map[string][]model.TestUnit{},
 		jvmStems:       map[string][]string{},
-		dotnetByProj:   map[string]model.TestUnit{},
 		dotnetByEdge:   map[string][]model.TestUnit{},
 		dotnetStems:    map[string][]string{},
 		dotnetFileType: map[string][]string{},
 		swiftByFile:    map[string][]model.TestUnit{},
 		cppByFile:      map[string][]model.TestUnit{},
 		goByPkg:        map[string][]model.TestUnit{},
+		mappers:        map[[2]string]*audit.Mapper{},
 	}
 
 	var phpAn, dotnetAn, swiftAn, cppAn, zigAn, elixirAn *eco.Analysis
@@ -164,9 +184,6 @@ func newVirtualAuditIndex(root string, altRoots []string, an *analyzed) *virtual
 			case dotnet.Name:
 				dotnetAn = a
 				ix.dotnetUnits = append(ix.dotnetUnits, u)
-				if pf, ok := dotnet.ParseUnitID(u.ID); ok {
-					ix.dotnetByProj[pf] = u
-				}
 				ix.dotnetProjects = addUniqueStr(ix.dotnetProjects, normDir(u.Project))
 			case rust.Name:
 				ix.rustAnalysis = a
@@ -426,17 +443,30 @@ func newVirtualAuditIndex(root string, altRoots []string, an *analyzed) *virtual
 	return ix
 }
 
-func (ix *virtualAuditIndex) mapper(known, projects []string, resDir string) *audit.Mapper {
-	return &audit.Mapper{
+// mapper returns the (cached) file mapper of one ecosystem for one results directory. audit.Mapper builds its file set
+// on first use, so reusing it across failures keeps mapping linear in the number of failures.
+func (ix *virtualAuditIndex) mapper(ecoName string, known, projects []string, resDir string) *audit.Mapper {
+	k := [2]string{ecoName, resDir}
+	if m := ix.mappers[k]; m != nil {
+		return m
+	}
+	m := &audit.Mapper{
 		Root:       ix.root,
 		AltRoots:   ix.altRoots,
 		ResultsDir: resDir,
 		Known:      known,
 		Projects:   projects,
 	}
+	ix.mappers[k] = m
+	return m
 }
 
 // resolve maps one failure to its candidate virtual-node units across all active virtual-node ecosystems.
+//
+// Precedence: precise attributions (an explicit file, a qualified class or package, a registered test name) from any
+// ecosystem win; a file candidate that is ambiguous within one ecosystem only makes the failure ambiguous when no
+// ecosystem attributes it precisely; weak heuristic matches are used only when neither applies. Pooling every
+// resolver's guesses would let a loose match in one ecosystem turn a real miss in another into "ambiguous".
 func (ix *virtualAuditIndex) resolve(f audit.Failure, format, resDir string) ([]unitMatch, bool) {
 	if format == audit.FormatTRX {
 		ms, amb := ix.resolveDotnet(f, resDir, true)
@@ -445,7 +475,7 @@ func (ix *virtualAuditIndex) resolve(f audit.Failure, format, resDir string) ([]
 	if format != "" && format != audit.FormatJUnit {
 		return nil, false
 	}
-	var all []unitMatch
+	var precise, weak []unitMatch
 	ambiguous := false
 	for _, fn := range []func(audit.Failure, string) ([]unitMatch, bool){
 		ix.resolveGoJUnit,
@@ -459,10 +489,22 @@ func (ix *virtualAuditIndex) resolve(f audit.Failure, format, resDir string) ([]
 		ix.resolveElixir,
 	} {
 		ms, amb := fn(f, resDir)
-		all = append(all, ms...)
 		ambiguous = ambiguous || amb
+		for _, m := range ms {
+			if m.weak {
+				weak = append(weak, m)
+			} else {
+				precise = append(precise, m)
+			}
+		}
 	}
-	return dedupMatches(all), ambiguous
+	switch {
+	case len(precise) > 0:
+		return dedupMatches(precise), false
+	case ambiguous:
+		return nil, true
+	}
+	return dedupMatches(weak), false
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -474,7 +516,7 @@ func (ix *virtualAuditIndex) resolvePHP(f audit.Failure, resDir string) ([]unitM
 	if len(ix.phpUnits) == 0 {
 		return nil, false
 	}
-	m := ix.mapper(ix.phpFiles, ix.phpProjects, resDir)
+	m := ix.mapper("php", ix.phpFiles, ix.phpProjects, resDir)
 	file, out := m.Map(f.Candidates)
 	if out == audit.Ambiguous {
 		return nil, true
@@ -492,8 +534,12 @@ func (ix *virtualAuditIndex) resolvePHP(f audit.Failure, resDir string) ([]unitM
 	}
 	ix.ensurePHPClasses()
 	files := ix.phpClasses[cls]
-	if len(files) == 0 && !strings.Contains(cls, `\`) {
-		files = ix.phpClasses["short:"+cls]
+	if !strings.Contains(cls, `\`) {
+		// A bare class name (no namespace) can equally be a test name of another ecosystem.
+		if len(files) == 0 {
+			files = ix.phpClasses["short:"+cls]
+		}
+		return weakened(ix.phpMatchesForFiles(files)), false
 	}
 	return ix.phpMatchesForFiles(files), false
 }
@@ -575,7 +621,7 @@ func (ix *virtualAuditIndex) resolveJVM(f audit.Failure, resDir string) ([]unitM
 	if len(ix.jvmUnits) == 0 {
 		return nil, false
 	}
-	m := ix.mapper(ix.jvmFiles, ix.jvmProjects, resDir)
+	m := ix.mapper("jvm", ix.jvmFiles, ix.jvmProjects, resDir)
 	file, out := m.Map(f.Candidates)
 	if out == audit.Ambiguous {
 		return nil, true
@@ -604,7 +650,12 @@ func (ix *virtualAuditIndex) resolveJVM(f audit.Failure, resDir string) ([]unitM
 		return nil, false
 	}
 	files := ix.locateJVMClassFiles(topCls)
-	return ix.jvmMatchesForFiles(files, topCls), false
+	ms := ix.jvmMatchesForFiles(files, topCls)
+	if !strings.Contains(topCls, ".") {
+		// A class in the default package is indistinguishable from a bare test name of another ecosystem.
+		ms = weakened(ms)
+	}
+	return ms, false
 }
 
 func (ix *virtualAuditIndex) jvmMatchesForFiles(files []string, topCls string) []unitMatch {
@@ -768,7 +819,7 @@ func (ix *virtualAuditIndex) resolveDotnet(f audit.Failure, resDir string, isTRX
 		}
 	}
 	if !isTRX {
-		m := ix.mapper(ix.dotnetFiles, ix.dotnetProjects, resDir)
+		m := ix.mapper("dotnet", ix.dotnetFiles, ix.dotnetProjects, resDir)
 		file, out := m.Map(f.Candidates)
 		if out == audit.Ambiguous {
 			return nil, true
@@ -786,6 +837,10 @@ func (ix *virtualAuditIndex) resolveDotnet(f audit.Failure, resDir string, isTRX
 				if narrowed := ix.filterDotnetByStorage(ms, f.Storage); len(narrowed) > 0 {
 					ms = narrowed
 				}
+			}
+			if !strings.Contains(resolvedCls, ".") {
+				// A type without namespace is indistinguishable from a bare test name of another ecosystem.
+				ms = weakened(ms)
 			}
 			return ms, false
 		}
@@ -920,14 +975,7 @@ func (ix *virtualAuditIndex) dotnetMatchesFromStorage(storage, topCls string) []
 	ext := strings.ToLower(path.Ext(base))
 	if ext == ".dll" || ext == ".exe" {
 		stem := base[:len(base)-len(ext)]
-		var byStem []model.TestUnit
-		for _, u := range ix.dotnetUnits {
-			pbase := path.Base(u.Package)
-			pstem := strings.TrimSuffix(pbase, path.Ext(pbase))
-			if strings.EqualFold(pstem, stem) {
-				byStem = append(byStem, u)
-			}
-		}
+		byStem := slices.Clone(ix.dotnetAssemblyUnits(stem))
 		if len(byStem) > 1 && inRepo {
 			if narrowed := nearestUnits(byStem, relInRepo); len(narrowed) > 0 {
 				byStem = narrowed
@@ -941,16 +989,60 @@ func (ix *virtualAuditIndex) dotnetMatchesFromStorage(storage, topCls string) []
 			return out
 		}
 	}
-	if inRepo {
-		if us := nearestUnits(ix.dotnetUnits, relInRepo); len(us) > 0 {
-			out := make([]unitMatch, len(us))
-			for i, u := range us {
-				out[i] = unitMatch{unit: u, class: topCls}
+	// No project builds an assembly of that name. Attribute by location only when the assembly sits in a project's own
+	// bin/ or obj/ folder: with a shared output root (artifacts/bin/..., UseArtifactsOutput, a custom OutDir) the nearest
+	// project is an unrelated one, and guessing it would hide a miss or report one against the wrong unit.
+	if owner, ok := dotnetOutputOwner(relInRepo); inRepo && ok {
+		var out []unitMatch
+		for _, u := range ix.dotnetUnits {
+			if normDir(u.Project) == owner {
+				out = append(out, unitMatch{unit: u, class: topCls})
 			}
-			return out
 		}
+		return out
 	}
 	return nil
+}
+
+// dotnetOutputOwner returns the directory that contains the first bin/ or obj/ segment of a repo-relative output path
+// (tests/A.Tests/bin/Debug/net8.0/A.dll -> tests/A.Tests). ok is false when the path has no such segment.
+func dotnetOutputOwner(rel string) (string, bool) {
+	segs := strings.Split(rel, "/")
+	for i, s := range segs[:max(len(segs)-1, 0)] {
+		if l := strings.ToLower(s); l == "bin" || l == "obj" {
+			if i == 0 {
+				return ".", true
+			}
+			return path.Join(segs[:i]...), true
+		}
+	}
+	return "", false
+}
+
+var dotnetAssemblyNameRe = regexp.MustCompile(`(?is)<AssemblyName>\s*([^<]*?)\s*</AssemblyName>`)
+
+// dotnetAssemblyUnits returns the .NET units whose project builds the assembly name (case-insensitive): the project
+// file stem, or a literal <AssemblyName> in the project file.
+func (ix *virtualAuditIndex) dotnetAssemblyUnits(name string) []model.TestUnit {
+	if ix.asmNames == nil {
+		ix.asmNames = map[string][]model.TestUnit{}
+		for _, u := range ix.dotnetUnits {
+			pbase := path.Base(u.Package)
+			names := []string{strings.TrimSuffix(pbase, path.Ext(pbase))}
+			if b, err := ix.tree.Read(u.Package); err == nil {
+				for _, m := range dotnetAssemblyNameRe.FindAllSubmatch(b, -1) {
+					if n := string(m[1]); n != "" && !strings.Contains(n, "$(") {
+						names = append(names, n)
+					}
+				}
+			}
+			for _, n := range names {
+				k := strings.ToLower(n)
+				ix.asmNames[k] = addUniqueUnit(ix.asmNames[k], u)
+			}
+		}
+	}
+	return ix.asmNames[strings.ToLower(name)]
 }
 
 func cleanAssemblyQual(s string) string {
@@ -968,12 +1060,42 @@ var (
 )
 
 func (ix *virtualAuditIndex) resolveRust(f audit.Failure, resDir string) ([]unitMatch, bool) {
+	ms, amb := ix.resolveRustUnits(f, resDir)
+	if names := rustTestNames(f); len(names) > 0 {
+		for i := range ms {
+			ms[i].tests = names
+		}
+	}
+	return ms, amb
+}
+
+// rustTestNames are the libtest names a failure may stand for: the case (nextest and libtest's integration tests report
+// the full path) and, when the classname is a module path (libtest's JUnit splits a unit test's path into classname and
+// name), the qualified name.
+func rustTestNames(f audit.Failure) []string {
+	var out []string
+	for _, s := range []string{f.Case, f.Test} {
+		if s = strings.TrimSpace(s); s != "" && !strings.ContainsAny(s, " \t") {
+			out = addUniqueStr(out, s)
+		}
+	}
+	if cls, c := strings.TrimSpace(f.Classname), strings.TrimSpace(f.Case); cls != "" && c != "" && !strings.ContainsAny(cls, " \t/") {
+		switch cls {
+		case "crate", "integration", "unknown":
+		default:
+			out = addUniqueStr(out, cls+"::"+c)
+		}
+	}
+	return out
+}
+
+func (ix *virtualAuditIndex) resolveRustUnits(f audit.Failure, resDir string) ([]unitMatch, bool) {
 	if len(ix.rustUnits) == 0 || ix.rustAnalysis == nil {
 		return nil, false
 	}
 
 	// 1. Direct file candidate (e.g. cargo2junit or custom JUnit with file="...").
-	m := ix.mapper(ix.rustFiles, ix.rustProjects, resDir)
+	m := ix.mapper("rust", ix.rustFiles, ix.rustProjects, resDir)
 	file, out := m.Map(f.Candidates)
 	if out == audit.Ambiguous {
 		return nil, true
@@ -982,7 +1104,7 @@ func (ix *virtualAuditIndex) resolveRust(f audit.Failure, resDir string) ([]unit
 		if rustAuditDocRe.MatchString(f.Case) || rustAuditDocRe.MatchString(f.Test) {
 			return ix.rustDocMatches([]string{file}), false
 		}
-		return attachMatchClass(ix.rustOwnerMatches([]string{file}), ix.rustTestFuncName(f, false)), false
+		return ix.rustOwnerMatches([]string{file}), false
 	}
 
 	// 2. Doc-test name: "src/lib.rs - ... (line N)".
@@ -1007,7 +1129,7 @@ func (ix *virtualAuditIndex) resolveRust(f audit.Failure, resDir string) ([]unit
 	}
 	for _, cand := range nextestCands {
 		if ms := ix.matchNextestBinaryID(cand); len(ms) > 0 {
-			return attachMatchClass(ms, ix.rustTestFuncName(f, true)), false
+			return ms, false
 		}
 	}
 
@@ -1030,46 +1152,18 @@ func (ix *virtualAuditIndex) resolveRust(f audit.Failure, resDir string) ([]unit
 			}
 		}
 		if len(ms) > 0 {
-			return attachMatchClass(ms, ix.rustTestFuncName(f, false)), false
+			// A bare function name can also be a test name of another ecosystem.
+			return weakened(ms), false
 		}
 	}
 
 	// 5. Bare <testsuite name="<crate>"> fallback: never assume ::lib alone when the crate also has bin/test targets.
 	if suite := strings.TrimSpace(f.Suite); suite != "" && !strings.Contains(suite, "::") {
-		if f.Classname == "" {
-			if ms := ix.rustCrateExecUnits(suite); len(ms) == 1 {
-				return attachMatchClass(ms, ix.rustTestFuncName(f, false)), false
-			} else if len(ms) > 1 {
-				return attachMatchClass(ms, ix.rustTestFuncName(f, false)), false
-			}
-		} else if ms := ix.rustCrateExecUnits(suite); len(ms) > 0 {
-			return attachMatchClass(ms, ix.rustTestFuncName(f, false)), false
+		if ms := ix.rustCrateExecUnits(suite); len(ms) > 0 {
+			return weakened(ms), false
 		}
 	}
 	return nil, false
-}
-
-func (ix *virtualAuditIndex) rustTestFuncName(f audit.Failure, nextest bool) string {
-	c := strings.TrimSpace(f.Case)
-	if c == "" || rustAuditDocRe.MatchString(c) {
-		return ""
-	}
-	if nextest || strings.Contains(c, "::") || f.Classname == "" || len(ix.matchNextestBinaryID(f.Classname)) > 0 {
-		return c
-	}
-	return strings.TrimSpace(f.Classname) + "::" + c
-}
-
-func attachMatchClass(ms []unitMatch, class string) []unitMatch {
-	if class == "" {
-		return ms
-	}
-	for i := range ms {
-		if ms[i].class == "" {
-			ms[i].class = class
-		}
-	}
-	return ms
 }
 
 func (ix *virtualAuditIndex) rustCrateExecUnits(pkg string) []unitMatch {
@@ -1228,7 +1322,7 @@ func (ix *virtualAuditIndex) resolveSwift(f audit.Failure, resDir string) ([]uni
 	if len(ix.swiftUnits) == 0 {
 		return nil, false
 	}
-	m := ix.mapper(ix.swiftFiles, ix.swiftProjects, resDir)
+	m := ix.mapper("swift", ix.swiftFiles, ix.swiftProjects, resDir)
 	file, out := m.Map(f.Candidates)
 	if out == audit.Ambiguous {
 		return nil, true
@@ -1283,23 +1377,37 @@ func (ix *virtualAuditIndex) resolveSwift(f audit.Failure, resDir string) ([]uni
 		fnName := strings.TrimSuffix(strings.TrimSpace(f.Case), "()")
 		_, suite, _ := strings.Cut(strings.TrimSpace(f.Classname), ".")
 		var ms []unitMatch
-		for _, sf := range ix.swiftFiles {
-			b, err := ix.tree.Read(sf)
-			if err != nil {
-				continue
-			}
-			src := string(b)
-			if fnName != "" && strings.Contains(src, fnName) && (suite == "" || strings.Contains(src, suite)) {
-				for _, u := range nearestUnits(opaque, sf) {
-					ms = append(ms, unitMatch{unit: u, file: sf})
+		if fnName != "" {
+			for _, sf := range ix.swiftFiles {
+				src := ix.swiftSource(sf)
+				if strings.Contains(src, fnName) && (suite == "" || strings.Contains(src, suite)) {
+					for _, u := range nearestUnits(opaque, sf) {
+						ms = append(ms, unitMatch{unit: u, file: sf})
+					}
 				}
 			}
 		}
 		if len(ms) > 0 {
-			return ms, false
+			// A substring search over sources: a heuristic, never allowed to override a precise attribution.
+			return weakened(ms), false
 		}
 	}
 	return nil, false
+}
+
+// swiftSource returns the content of a .swift file, reading each file at most once per audit.
+func (ix *virtualAuditIndex) swiftSource(f string) string {
+	if ix.swiftSrc == nil {
+		ix.swiftSrc = map[string]string{}
+	}
+	src, ok := ix.swiftSrc[f]
+	if !ok {
+		if b, err := ix.tree.Read(f); err == nil {
+			src = string(b)
+		}
+		ix.swiftSrc[f] = src
+	}
+	return src
 }
 
 func (ix *virtualAuditIndex) swiftMatchesForFile(file string) []unitMatch {
@@ -1324,7 +1432,7 @@ func (ix *virtualAuditIndex) swiftTargetDeclares(u model.TestUnit, suite string)
 			if cand.ID != u.ID {
 				continue
 			}
-			if b, err := ix.tree.Read(f); err == nil && strings.Contains(string(b), suite) {
+			if strings.Contains(ix.swiftSource(f), suite) {
 				return true
 			}
 		}
@@ -1342,8 +1450,11 @@ func (ix *virtualAuditIndex) resolveCPP(f audit.Failure, resDir string) ([]unitM
 		return nil, false
 	}
 
+	shaped := cppRunnerShaped(f)
+
 	// 1. Registered CTest / Meson test name (`ctest --output-junit` puts test name in name/classname;
 	//    `meson test` testlog.junit.xml puts registered test name in testcase name and project[:suite] in classname).
+	//    Outside a CTest/Meson-shaped report, a registered name equal to some test name is only a weak hint.
 	for _, name := range nonEmptyUnique(append([]string{f.Case, f.Classname, f.Test}, f.Candidates...)...) {
 		var hits []model.TestUnit
 		for _, u := range ix.cppUnits {
@@ -1359,14 +1470,14 @@ func (ix *virtualAuditIndex) resolveCPP(f audit.Failure, resDir string) ([]unitM
 		if len(hits) > 0 {
 			ms := make([]unitMatch, len(hits))
 			for i, u := range hits {
-				ms[i] = unitMatch{unit: u}
+				ms[i] = unitMatch{unit: u, weak: !shaped || (name != strings.TrimSpace(f.Case) && name != strings.TrimSpace(f.Classname))}
 			}
 			return ms, false
 		}
 	}
 
 	// 2. Source file path in JUnit (e.g. GoogleTest / Catch2 `--gtest_output=xml` or Catch2 `-r junit`).
-	m := ix.mapper(ix.cppFiles, ix.cppProjects, resDir)
+	m := ix.mapper("cpp", ix.cppFiles, ix.cppProjects, resDir)
 	file, out := m.Map(f.Candidates)
 	if out == audit.Ambiguous {
 		return nil, true
@@ -1389,7 +1500,9 @@ func (ix *virtualAuditIndex) resolveCPP(f audit.Failure, resDir string) ([]unitM
 	}
 
 	// 4. Opaque whole-project CMake/Meson unit (`cpp:<sys>:<dir>::all`) when results file lies under its directory.
-	if resDir != "" {
+	//    Only for CTest/Meson-shaped failures: a pytest or Surefire report written into the build tree is not a C/C++
+	//    failure. Weak, so it never overrides another ecosystem's attribution.
+	if resDir != "" && shaped {
 		var whole []model.TestUnit
 		for _, u := range ix.cppUnits {
 			if u.Whole {
@@ -1399,12 +1512,26 @@ func (ix *virtualAuditIndex) resolveCPP(f audit.Failure, resDir string) ([]unitM
 		if scoped := ix.scopeCPPByResultsDir(whole, resDir); len(scoped) > 0 {
 			ms := make([]unitMatch, len(scoped))
 			for i, u := range scoped {
-				ms[i] = unitMatch{unit: u}
+				ms[i] = unitMatch{unit: u, weak: true}
 			}
 			return ms, false
 		}
 	}
 	return nil, false
+}
+
+// cppRunnerShaped reports whether a JUnit failure has the shape CTest or Meson write: `ctest --output-junit` sets
+// classname to the registered test name; `meson test` sets classname to the "project[:suite]" testsuite name. Dotted
+// class paths (Surefire, pytest, PHPUnit) do not qualify.
+func cppRunnerShaped(f audit.Failure) bool {
+	cls := strings.TrimSpace(f.Classname)
+	if cls == "" {
+		return false
+	}
+	if cls == strings.TrimSpace(f.Case) {
+		return true
+	}
+	return cls == strings.TrimSpace(f.Suite) && !strings.Contains(cls, ".")
 }
 
 func (ix *virtualAuditIndex) cppMatchesForFiles(files []string) []unitMatch {
@@ -1431,7 +1558,22 @@ func (ix *virtualAuditIndex) scopeCPPByResultsDir(units []model.TestUnit, resDir
 	return nearestUnits(units, rel)
 }
 
+// repoRelPath makes the absolute path p (either slash style) relative to the repository root. A path that reaches the
+// repository through another spelling of its root (a symlinked directory, a Windows 8.3 short name) is retried in its
+// real form when it is a native path of this machine.
 func (ix *virtualAuditIndex) repoRelPath(p string) (string, bool) {
+	if rel, ok := ix.repoRelPathAs(p); ok {
+		return rel, true
+	}
+	if native := filepath.FromSlash(strings.TrimSpace(p)); filepath.IsAbs(native) {
+		if real := pathx.Real(native); real != filepath.Clean(native) {
+			return ix.repoRelPathAs(real)
+		}
+	}
+	return "", false
+}
+
+func (ix *virtualAuditIndex) repoRelPathAs(p string) (string, bool) {
 	norm := path.Clean(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
 	if norm == "" || norm == "." {
 		return "", false
@@ -1442,7 +1584,7 @@ func (ix *virtualAuditIndex) repoRelPath(p string) (string, bool) {
 			continue
 		}
 		a, b := norm, r
-		if runtime.GOOS == "windows" || hasWinDrive(r) || hasWinDrive(norm) {
+		if runtime.GOOS == "windows" || audit.HasDrive(r) || audit.HasDrive(norm) {
 			a, b = strings.ToLower(norm), strings.ToLower(r)
 		}
 		if a == b {
@@ -1453,10 +1595,6 @@ func (ix *virtualAuditIndex) repoRelPath(p string) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-func hasWinDrive(p string) bool {
-	return len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -1477,7 +1615,7 @@ func (ix *virtualAuditIndex) resolveGoJUnit(f audit.Failure, resDir string) ([]u
 	default:
 		topFn, _, _ = strings.Cut(trimmedCase, "/")
 	}
-	m := ix.mapper(ix.goFiles, ix.goProjects, resDir)
+	m := ix.mapper("go", ix.goFiles, ix.goProjects, resDir)
 	file, out := m.Map(f.Candidates)
 	if out == audit.Ambiguous {
 		return nil, true
@@ -1553,7 +1691,7 @@ func (ix *virtualAuditIndex) resolveZig(f audit.Failure, resDir string) ([]unitM
 	// 2. Source / test root `.zig` path in JUnit (including `src/math.zig:12:5` or `src/math.zig:test.adds`).
 	cands := zigFileCandidates(f)
 	if len(ix.zigRoots) > 0 {
-		file, out := ix.mapper(ix.zigRoots, ix.zigProjects, resDir).Map(cands)
+		file, out := ix.mapper("zig:roots", ix.zigRoots, ix.zigProjects, resDir).Map(cands)
 		if out == audit.Ambiguous {
 			return nil, true
 		}
@@ -1562,7 +1700,7 @@ func (ix *virtualAuditIndex) resolveZig(f audit.Failure, resDir string) ([]unitM
 		}
 	}
 	if len(ix.zigFiles) > 0 {
-		file, out := ix.mapper(ix.zigFiles, ix.zigProjects, resDir).Map(cands)
+		file, out := ix.mapper("zig:files", ix.zigFiles, ix.zigProjects, resDir).Map(cands)
 		if out == audit.Ambiguous {
 			return nil, true
 		}
@@ -1857,7 +1995,7 @@ func (ix *virtualAuditIndex) resolveElixir(f audit.Failure, resDir string) ([]un
 
 	// 1. ExUnit `.exs` file path (covers opaque `<elixir-all-tests:dir>` Mix projects whose files are not in `known`).
 	if len(ix.elixirFiles) > 0 {
-		file, out := ix.mapper(ix.elixirFiles, ix.elixirProjects, resDir).Map(f.Candidates)
+		file, out := ix.mapper("elixir", ix.elixirFiles, ix.elixirProjects, resDir).Map(f.Candidates)
 		if out == audit.Ambiguous {
 			return nil, true
 		}
@@ -2129,18 +2267,21 @@ func (ix *virtualAuditIndex) evaluateMatch(m unitMatch, sel Selection, unitEco m
 			"selected package, but its test function "+m.class+" was removed by the dynamic layer")
 
 	case rust.Name:
-		if len(st.Classes) == 0 {
-			return verdictMissed, narrowedSubReason(sel.Narrowed, st.Unit+"#"+m.class,
-				"selected Cargo target, but all its test functions were removed by the dynamic layer")
+		// The Rust layer runs only the kept test functions of a narrowed Cargo target (`-- --exact <name>...`); every removed
+		// one is in Narrowed as <unit>#<name>. A name in neither is not judged.
+		for _, n := range m.tests {
+			if slices.Contains(st.Classes, n) {
+				return verdictCovered, ""
+			}
 		}
-		if m.class == "" {
-			return verdictUncertain, ""
+		for _, n := range m.tests {
+			sub := rustdyn.SubID(st.Unit, n)
+			if slices.ContainsFunc(sel.Narrowed, func(nt NarrowedTest) bool { return nt.Unit == sub }) {
+				return verdictMissed, narrowedSubReason(sel.Narrowed, sub,
+					"selected Cargo target, but its test function "+n+" was removed by the dynamic layer")
+			}
 		}
-		if slices.Contains(st.Classes, m.class) {
-			return verdictCovered, ""
-		}
-		return verdictMissed, narrowedSubReason(sel.Narrowed, st.Unit+"#"+m.class,
-			"selected Cargo target, but its test function "+m.class+" was removed by the dynamic layer")
+		return verdictUncertain, ""
 	}
 
 	return verdictCovered, ""

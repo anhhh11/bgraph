@@ -26,7 +26,7 @@ const Eco = "rust"
 
 // CollectorID identifies the collector and its record format: bump it whenever what the collector observes or writes changes
 // (records of other versions are not used).
-const CollectorID = "rust-llvm-cov-1"
+const CollectorID = "rust-llvm-cov-2"
 
 // ResolveCargo turns the configured cargo command into an executable path: a name without separator is looked up on PATH,
 // anything else is relative to the repo root. Empty: "cargo".
@@ -78,8 +78,10 @@ func resolveRustc(cargoExe, root string, extra []string) (string, error) {
 }
 
 // findLLVMTool finds llvm-profdata or llvm-cov: rustc's sysroot llvm-tools directory first (guaranteed LLVM version match), then
-// alongside cargoExe, then PATH.
-func findLLVMTool(name, cargoDir, sysroot, host string) string {
+// alongside cargoExe, then PATH. A tool from PATH (a system LLVM install, as on GitHub's Windows runners) is used only when its
+// LLVM major version equals rustc's (llvmVersion, from `rustc -vV`): the raw profile format changes across LLVM majors, so a
+// mismatched llvm-profdata fails to merge or misreads the counters. versionOf runs `<tool> --version`.
+func findLLVMTool(name, cargoDir, sysroot, host, llvmVersion string, versionOf func(string) string) string {
 	suf := exeSuffix()
 	var cands []string
 	if sysroot != "" && host != "" {
@@ -94,9 +96,35 @@ func findLLVMTool(name, cargoDir, sysroot, host string) string {
 		}
 	}
 	if p, err := exec.LookPath(name); err == nil {
-		return p
+		want := llvmMajor(llvmVersion)
+		if want != "" && versionOf != nil && llvmMajor(llvmToolVersion(versionOf(p))) == want {
+			return p
+		}
 	}
 	return ""
+}
+
+// llvmToolVersion extracts the version from `llvm-profdata --version` / `llvm-cov --version` output ("LLVM version 19.1.7").
+func llvmToolVersion(out string) string {
+	for _, l := range strings.Split(out, "\n") {
+		if _, v, ok := strings.Cut(strings.TrimSpace(l), "LLVM version "); ok {
+			if f := strings.Fields(v); len(f) > 0 {
+				return f[0]
+			}
+		}
+	}
+	return ""
+}
+
+// llvmMajor returns the major component of an LLVM version ("19.1.7" -> "19"; "" when absent).
+func llvmMajor(v string) string {
+	major, _, _ := strings.Cut(strings.TrimSpace(v), ".")
+	for _, r := range major {
+		if r < '0' || r > '9' {
+			return ""
+		}
+	}
+	return major
 }
 
 // Probe describes the Cargo and rustc toolchain probed from the repository root.
@@ -187,6 +215,7 @@ func RunProbe(ctx context.Context, cargoExe, dir string, extra []string) (Probe,
 		return Probe{}, err
 	}
 	cargoDir := filepath.Dir(cargoExe)
+	toolVersion := func(p string) string { out, _ := run(p, "--version"); return out }
 	host := meta["host"]
 	return Probe{
 		CargoVersion: firstLine(cargoVer),
@@ -195,8 +224,8 @@ func RunProbe(ctx context.Context, cargoExe, dir string, extra []string) (Probe,
 		Host:         host,
 		Sysroot:      firstLine(sysroot),
 		Rustc:        rustcExe,
-		LLVMProfdata: findLLVMTool("llvm-profdata", cargoDir, firstLine(sysroot), host),
-		LLVMCov:      findLLVMTool("llvm-cov", cargoDir, firstLine(sysroot), host),
+		LLVMProfdata: findLLVMTool("llvm-profdata", cargoDir, firstLine(sysroot), host, meta["LLVM version"], toolVersion),
+		LLVMCov:      findLLVMTool("llvm-cov", cargoDir, firstLine(sysroot), host, meta["LLVM version"], toolVersion),
 	}, nil
 }
 
@@ -356,40 +385,6 @@ func rustEnv(extra []string) []string {
 		out = append(out, kv)
 	}
 	return out
-}
-
-// withCoverageRustflags returns env with `-C instrument-coverage` appended to CARGO_ENCODED_RUSTFLAGS (merging any prior
-// CARGO_ENCODED_RUSTFLAGS or RUSTFLAGS) and RUSTFLAGS removed so Cargo uses the encoded flags unambiguously.
-func withCoverageRustflags(env []string) []string {
-	var out []string
-	var encoded, plain string
-	hasEncoded, hasPlain := false, false
-	for _, kv := range env {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		switch {
-		case k == "CARGO_ENCODED_RUSTFLAGS" || runtime.GOOS == "windows" && strings.EqualFold(k, "CARGO_ENCODED_RUSTFLAGS"):
-			encoded, hasEncoded = v, true
-			continue
-		case k == "RUSTFLAGS" || runtime.GOOS == "windows" && strings.EqualFold(k, "RUSTFLAGS"):
-			plain, hasPlain = v, true
-			continue
-		case strings.EqualFold(k, "LLVM_PROFILE_FILE"):
-			continue
-		}
-		out = append(out, kv)
-	}
-	var parts []string
-	switch {
-	case hasEncoded && encoded != "":
-		parts = strings.Split(encoded, "\x1f")
-	case hasPlain && strings.TrimSpace(plain) != "":
-		parts = strings.Fields(plain)
-	}
-	parts = append(parts, "-C", "instrument-coverage")
-	return append(out, "CARGO_ENCODED_RUSTFLAGS="+strings.Join(parts, "\x1f"))
 }
 
 // forbiddenBuildFlags are flags the collector sets itself or that conflict with per-target building.

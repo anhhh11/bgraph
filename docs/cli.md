@@ -2,7 +2,8 @@
 
 `bgraph <command> [flags]`. Every command that reads a repository takes `--root DIR` (any directory inside the
 repository; default `.`) and `--state-dir DIR` (override the durable cache and dynamic-record directory; default
-`$BGRAPH_CACHE_DIR/<repo-hash>` when `BGRAPH_CACHE_DIR` is set, else `<user cache dir>/bgraph/<repo-hash>`).
+`$BGRAPH_CACHE_DIR/<repo-hash>` when `BGRAPH_CACHE_DIR` is set, else `<user cache dir>/bgraph/<repo-hash>`). Both must
+lie outside the repository: a state directory inside it is an error, as its files would be changes of the working tree.
 
 | Command | Purpose |
 |---|---|
@@ -29,7 +30,7 @@ repository; default `.`) and `--state-dir DIR` (override the durable cache and d
 | Code | Meaning |
 |---|---|
 | `0` | success (for `audit`: clean) |
-| `1` | tool error (git cannot run, unreadable file, write failure...) |
+| `1` | tool error (git cannot run, unreadable file, write failure...); for `doctor`: issues found (`ok: false`) |
 | `2` | usage error (unknown command or flag, wrong arguments) |
 | `3` | `audit` only: a failed test lies outside the selection (with `--strict`, also an unmapped failure; with `--summary --gate`, an unmet graduation gate) |
 
@@ -231,6 +232,8 @@ bgraph dependents [--root DIR] [--rev REF] [--json] <file> [<file> ...]
 Lists the files that depend (transitively) on the queried files (`--rev REF` analyzes a commit instead of the working
 tree), tests first, each with its dependency chain, followed by the reached test units and any unresolved imports whose
 scope contains a queried file (they may also depend on it). `--json` prints `{files, missing, dependents, tests, unresolved}`.
+Relative paths are taken from the current directory when it is inside the repository (as git does), otherwise from the
+repository root.
 
 ## `unresolved`
 
@@ -251,7 +254,9 @@ bgraph index [--root DIR] [--rev REF] [--json]
 
 Analyzes the working tree (or commit `--rev REF`) and prints `files`, `edges`, `test units`, `unresolved` and `elapsed`
 (`--json`: `{rev, files, edges, test_units, unresolved, elapsed_ms}`). It also warms the
-[caches](architecture.md#index-and-caches).
+[caches](architecture.md#index-and-caches). `test_units` counts distinct units and `unresolved` the unresolved imports
+(stale `bgraph.toml` declarations are listed by `unresolved` and reported by `doctor` as warnings), the same counts as
+`doctor`'s index section.
 
 ## `audit`
 
@@ -299,7 +304,7 @@ optional `flaky` / `flake_reason`.
   parent test fails with its subtest); a package that failed with no failed test (build failure, panic in `init` or
   `TestMain`, timeout) is one failure named `(package failed)`. Lines that are not JSON (build errors when stderr is
   merged) are skipped; with them in the first line, pass `--format go-json`.
-- A failure in a unit or sub-unit removed by the dynamic layer — including a Go or Rust test function, a JVM or .NET test class,
+- A failure in a unit or sub-unit removed by the dynamic layer — including a Go test function, a JVM or .NET test class,
   or a PHP test file excluded by `class_filter` — is a miss like any other.
 - A run whose scope is `full` is trivially clean.
 
@@ -334,13 +339,13 @@ Runs test units with a dependency collector and stores the records of the [dynam
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--eco` | `[dynamic_layer] ecosystems`, else every ecosystem with test units | record one ecosystem |
+| `--eco` | `[dynamic_layer] ecosystems`, else every ecosystem with test units (one whose toolchain cannot record is then skipped with a warning) | record one ecosystem |
 | `--units GLOB` | all | only units matching the glob (PHP: the project unit `<dir>::php` or its test files `<dir>::php#<file>`; Go: the package `go:<dir>` or its functions `go:<dir>#<Name>`; Rust: the target `<pkgdir>::<kind>[:<name>]` or its functions `<unit>#<name>`) |
 | `--shard I/N` | all | record only 1-indexed shard `I` of `N` deterministic shards per ecosystem (merge shard files with `bgraph dynamic merge`) |
 | `--jobs N` | Python, Ruby, PHP, Go, Rust, Dart and Elixir: half the CPUs; Node: a quarter; JVM and .NET: min(4, CPUs/2) parallel test JVMs or test hosts | parallelism |
 | `--timeout D` | `10m` | per unit (per build for JVM, per test host for .NET); a unit that times out gets an incomplete record |
 | `--allow-dirty` | off | record a working tree that differs from `HEAD` |
-| `--resume` | off | Python, Node, Ruby, PHP, Go, Rust, Dart and Elixir: do not run again the units or test functions whose stored record (state directory, or `--out FILE`) is still current: same environment and collector, passed, every dependency unchanged (and, for Go and Rust, the same source files in each compiled directory; PHP records tainted with shared-state writes are re-run). Incomplete records count: running them again gives the same verdict. PHP projects are still listed; Go packages and Rust targets are still built and listed |
+| `--resume` | off | Python, Node, Ruby, PHP, Go, Rust, Dart and Elixir: do not run again the units or test functions whose stored record (state directory, or `--out FILE`) is still current: same environment and collector, passed, every dependency unchanged (Python, Node, Ruby and PHP: made in a tree with exactly the same file paths, so that no file added since could be picked up; Go: the same `.go` files in each package directory of its build; Rust: the same `.rs` files in each directory a target compiles; PHP records tainted with shared-state writes, or left unchecked by an interruption, are re-run). Incomplete records count: running them again gives the same verdict. PHP projects are still listed; Go packages and Rust targets are still built and listed |
 | `--out FILE` | the state directory | write the records to a JSONL file instead (import elsewhere with `bgraph dynamic import`) |
 | `--build-args ARGS` | – | JVM: extra Maven/Gradle arguments; .NET: extra `dotnet restore/build/test` arguments (e.g. `-c Release`); Go: extra `go list`/`go test -c` flags; Rust: extra `cargo test --no-run` flags (e.g. `--features ...`); space-separated |
 | `--keep-logs` | off | JVM: keep the collector logs |
@@ -379,9 +384,10 @@ The summary lists the commit, units, recorded, complete (and passed), incomplete
 toolchain addons accepted (Node), the units reused by `--resume` and the incomplete reasons. Exit code `0` even when some
 units failed or are incomplete.
 
-Interrupted (Ctrl+C, or a cancelled context through the library's `Index.Record`), the recording stores the records it made
-before exiting with code `1`: those of the ecosystems and units that finished (and, for Go and Rust, finished test functions
-and their packages'/targets' function lists), not of the ones the interruption killed. `--resume` then runs only what is left.
+Interrupted (Ctrl+C, SIGTERM, SIGHUP or SIGQUIT, or a cancelled context through the library's `Index.Record`), the recording
+kills the unit processes and stores the records it made before exiting with code `1`: those of the ecosystems and units
+that finished (and, for Go and Rust, finished packages' and targets' function lists), not of the ones the interruption killed. `--resume` then
+runs only what is left.
 
 In GitHub Actions, the `qxbao/bgraph` action runs it with `mode: record` (the `records` input is the `--out` file; `args`
 go to `bgraph record`), and its other modes import a `records` file before running. See
@@ -414,8 +420,10 @@ bgraph mcp [--root DIR] [--state-dir DIR] [--remote[=ADDR]] [--local-fallback] [
 ```
 
 Runs a [Model Context Protocol](https://modelcontextprotocol.io) server on stdio, keeping one warm index per session (or
-proxying to a running `bgraph serve` daemon when `--remote` is passed, with `--local-fallback` enabled by default). Seven
-read-only tools:
+proxying to a running `bgraph serve` daemon when `--remote` is passed, with `--local-fallback` enabled by default).
+`--state-dir` points the server at another durable cache and dynamic-record directory (for example the one CI records
+into); `--python`, `--node`, `--ruby`, `--php`, `--go`, `--cargo`, `--dart`, `--flutter`, `--elixir` and
+`--trust-native-env` override `bgraph.toml` `[dynamic_layer]` as for `affected`. Seven tools:
 
 | Tool | Arguments | Result |
 |---|---|---|
@@ -428,9 +436,16 @@ read-only tools:
 | `repo_status` | `eco?`, `text_only?` | repository health: `HEAD`, `default_base`, `bgraph.toml` validity, graph stats, detected ecosystems/runners, cache warnings and dynamic stores |
 
 Results are size-bounded (`limit`, default 200, max 5000): when a list is cut, `truncated` is true and the `*_total`
-counts give the real size. `compact=true` omits verbose `reasons`/`files`/`chain` arrays, `text_only=true` (or `--text-only`)
-omits duplicate `structuredContent` JSON on the MCP wire, and `budget_tokens` applies max-min fair `waterFill` trimming
-without ever cutting fail-closed sections (`scope`, `risk`, `widening`, `warnings`, `unresolved`, `commands`).
+counts give the real size. The `widening`, `warnings`, `narrowed` and `unresolved` sections are always present;
+`scope: full` means run the whole suite. `compact=true` sets the per-test `files`/`reasons` and per-dependent `chain` to
+null (`runner_paths` and `test_modules` are kept), `text_only=true` (or `--text-only`) omits duplicate
+`structuredContent` JSON on the MCP wire, and `budget_tokens` applies max-min fair `waterFill` trimming without ever
+cutting fail-closed sections (`scope`, `risk`, `widening`, `warnings`, `unresolved`, `commands`).
+
+Every tool only reads, except `test_commands` with `list_dir`: it writes runner list files there. A relative `list_dir`
+is placed under the state directory (`<state-dir>/lists/`), never in the working tree, and a directory inside the
+repository is refused: list files there would be changes of the next selection. `test_commands` is therefore announced
+as not read-only (but not destructive).
 
 ```json
 {
@@ -527,7 +542,11 @@ Inspects the repository and local setup without modifying project files:
   ecosystems (`python`, `node`, `jvm`, `dotnet`, `ruby`, `php`, `go`, `rust`, `dart`, `elixir`).
 
 `--json` prints the structured `DoctorReport` (`ok`, `root`, `git`, `config`, `cache`, `index`, `ecosystems`, `dynamic`,
-`issues`, `warnings`).
+`issues`, `warnings`). In `dynamic`, `test_units` counts the working tree's units (as `index` does) and
+`head_test_units` those at `HEAD`, the commit record status is computed against.
+
+Exit code `0` when no issue is found (warnings alone do not fail), `1` when the report lists issues (`ok: false`) or doctor
+cannot run.
 
 ## `init`
 

@@ -17,7 +17,7 @@ type millMod struct {
 	path     string   // "core" or "foo.bar"
 	dir      string   // repo-relative module directory
 	deps     []string // raw moduleDeps references
-	hasTests bool     // nested `object test extends ...` was seen
+	testObjs []string // names of the nested test objects (`object test extends ScalaTests`, `object it ...`), in source order
 	unplaced bool
 }
 
@@ -401,7 +401,9 @@ func parseMillObjects(mb *millBuild, traits map[string]*millTraitInfo, toks []jv
 			if prefix == "" {
 				mb.dynamic = append(mb.dynamic, "top-level test object "+objName+" in "+mb.rootFile)
 			} else if parent := mb.mods[prefix]; parent != nil {
-				parent.hasTests = true
+				if !slices.Contains(parent.testObjs, objName) {
+					parent.testObjs = append(parent.testObjs, objName)
+				}
 				bDeps, bUnplaced := parseMillModuleDeps(body)
 				parent.deps = append(parent.deps, tDeps...)
 				parent.deps = append(parent.deps, bDeps...)
@@ -802,12 +804,14 @@ func (m *millModel) analyze(b *builder) []*unit {
 				pp := ":" + strings.ReplaceAll(mod.path, ".", ":")
 				id := UnitID(RunnerMill, mb.dir, pp)
 				u := &unit{
-					kind:   RunnerMill,
-					id:     id,
-					dir:    mod.dir,
-					node:   Node(id),
-					pkg:    mod.path,
-					config: cfg,
+					kind:     RunnerMill,
+					id:       id,
+					dir:      mod.dir,
+					node:     Node(id),
+					pkg:      mod.path,
+					config:   cfg,
+					testMods: slices.Clone(mod.testObjs),
+					noTests:  len(mod.testObjs) == 0,
 				}
 				units = append(units, u)
 				byMod[mod] = u

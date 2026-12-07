@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -444,7 +445,7 @@ func BenchmarkLoadStrategy(b *testing.B) {
 					b.Fatal(got, err)
 				}
 				for _, k := range keys {
-					if _, ok := c.lookup(k); !ok {
+					if _, ok := c.lookup(k, true); !ok {
 						b.Fatal("miss")
 					}
 				}
@@ -455,7 +456,7 @@ func BenchmarkLoadStrategy(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				c, _ := Open(dir)
 				for _, k := range keys {
-					if _, ok := c.lookup(k); !ok {
+					if _, ok := c.lookup(k, true); !ok {
 						b.Fatal("miss")
 					}
 				}
@@ -470,7 +471,7 @@ func BenchmarkLoadStrategy(b *testing.B) {
 					c, _ := Open(dir)
 					_, _ = c.loadAll()
 					for _, k := range sub {
-						c.lookup(k)
+						c.lookup(k, true)
 					}
 					c.Close()
 				}
@@ -479,7 +480,7 @@ func BenchmarkLoadStrategy(b *testing.B) {
 				for i := 0; i < b.N; i++ {
 					c, _ := Open(dir)
 					for _, k := range sub {
-						c.lookup(k)
+						c.lookup(k, true)
 					}
 					c.Close()
 				}
@@ -603,6 +604,125 @@ func TestWarnAndNeedsPrefetch(t *testing.T) {
 	}
 }
 
+// TestPruneIdleRows: rows not used for maxIdleDays are deleted on the first Flush of a day; rows read again are marked
+// used and survive, so a store persisted across CI runs stops growing with every blob ever scanned.
+func TestPruneIdleRows(t *testing.T) {
+	day := int64(20000)
+	old := today
+	today = func() int64 { return day }
+	t.Cleanup(func() { today = old })
+
+	dir := t.TempDir()
+	tr, paths := synthTree(6)
+	var src []string
+	for _, p := range paths {
+		if lang(p) != "" {
+			src = append(src, p)
+		}
+	}
+	keep, drop := src[:3], src[3:]
+
+	c, _ := Open(dir)
+	for _, p := range src {
+		if _, err := c.Scan(tr, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Close()
+
+	count := func() int {
+		db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dir, dbName)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var n int
+		if err := db.QueryRow(`SELECT count(*) FROM scan`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := count(); n != len(src) {
+		t.Fatalf("rows after first run: %d, want %d", n, len(src))
+	}
+
+	// Ten days later the kept files are read again (hits): they are marked used.
+	day += 10
+	c2, _ := Open(dir)
+	for _, p := range keep {
+		if _, err := c2.Scan(tr, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c2.Hits != len(keep) {
+		t.Fatalf("hits=%d, want %d", c2.Hits, len(keep))
+	}
+	c2.Close()
+	if n := count(); n != len(src) {
+		t.Fatalf("nothing is idle yet: rows=%d, want %d", n, len(src))
+	}
+
+	// maxIdleDays after the first run, the files not read since are pruned; the kept ones are not.
+	day += maxIdleDays - 10 + 1
+	c3, _ := Open(dir)
+	if _, err := c3.Scan(tr, keep[0]); err != nil {
+		t.Fatal(err)
+	}
+	c3.Close()
+	if n := count(); n != len(keep) {
+		t.Fatalf("rows after prune: %d, want %d", n, len(keep))
+	}
+
+	c4, _ := Open(dir)
+	defer c4.Close()
+	ct := &countTree{Tree: tr}
+	for _, p := range keep {
+		if _, err := c4.Scan(ct, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ct.reads.Load() != 0 {
+		t.Fatalf("kept rows must still hit: reads=%d", ct.reads.Load())
+	}
+	if _, err := c4.Scan(ct, drop[0]); err != nil || ct.reads.Load() != 1 {
+		t.Fatalf("a pruned row is a miss and is re-scanned: reads=%d err=%v", ct.reads.Load(), err)
+	}
+}
+
+func TestCheckOutsideRepo(t *testing.T) {
+	repo := t.TempDir()
+	other := t.TempDir()
+	for _, tc := range []struct {
+		dir    string
+		inside bool
+	}{
+		{repo, true},
+		{filepath.Join(repo, ".bgraph-state"), true},
+		{filepath.Join(repo, "a", "b"), true},
+		{filepath.Join(repo, "..", filepath.Base(repo)+"-state"), false},
+		{other, false},
+	} {
+		err := CheckOutsideRepo(tc.dir, repo)
+		if got := errors.Is(err, ErrStateInRepo); got != tc.inside {
+			t.Errorf("%s: inside=%v, want %v (err %v)", tc.dir, got, tc.inside, err)
+		}
+	}
+	link := filepath.Join(other, "link")
+	if err := os.Symlink(repo, link); err == nil {
+		if err := CheckOutsideRepo(filepath.Join(link, "state"), repo); !errors.Is(err, ErrStateInRepo) {
+			t.Errorf("a symbolic link into the repo must count as inside: %v", err)
+		}
+	}
+
+	t.Setenv("BGRAPH_CACHE_DIR", filepath.Join(repo, "cache"))
+	if _, err := DefaultDir(repo); !errors.Is(err, ErrStateInRepo) {
+		t.Fatalf("BGRAPH_CACHE_DIR inside the repo must be refused: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "cache")); err == nil {
+		t.Fatal("nothing must be created in the repo")
+	}
+}
+
 func benchmarkFlushN(b *testing.B, n int) {
 	rs, _ := benchResults(n)
 	b.ResetTimer()
@@ -665,7 +785,7 @@ func TestFlushBatchBoundaries(t *testing.T) {
 			}
 			defer c2.Close()
 			for _, k := range keys {
-				got, ok := c2.lookup(k)
+				got, ok := c2.lookup(k, true)
 				if !ok || !reflect.DeepEqual(norm(got), norm(rs[k])) {
 					t.Fatalf("key %s mismatch: ok=%v", k, ok)
 				}
@@ -1077,4 +1197,48 @@ func TestPrefetchBatchSQLite(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// TestPrefetchDuplicateContentCountsHits: files with the same content (same cache key) are scanned once; the other copies
+// count as hits, as they did when each copy went through Scan.
+func TestPrefetchDuplicateContentCountsHits(t *testing.T) {
+	tr := tree.NewMapTree(map[string]string{
+		"src/a.ts": "import x from './x'\n",
+		"src/b.ts": "import x from './x'\n",
+		"src/c.ts": "import x from './x'\n",
+	})
+	c := New()
+	if err := c.Prefetch(context.Background(), tr, []string{"src/a.ts", "src/b.ts", "src/c.ts"}, 4); err != nil {
+		t.Fatal(err)
+	}
+	if c.Misses != 1 || c.Hits != 2 {
+		t.Fatalf("misses=%d hits=%d, want 1 and 2", c.Misses, c.Hits)
+	}
+}
+
+// TestPrefetchColdSkipsPerKeyStoreLookups: on a cold store, the batch lookup already found every key missing, so the
+// Prefetch workers scan the files without a single-key store query each.
+func TestPrefetchColdSkipsPerKeyStoreLookups(t *testing.T) {
+	tr, paths := synthTree(50)
+	c, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Prefetch(context.Background(), tr, paths, 8); err != nil {
+		t.Fatal(err)
+	}
+	if c.Misses != 50 {
+		t.Fatalf("misses=%d, want 50", c.Misses)
+	}
+	if c.getCalls != 0 {
+		t.Fatalf("Prefetch ran %d single-key store queries after its batch lookup, want 0", c.getCalls)
+	}
+	// Scan of a file not prefetched still asks the store.
+	if _, err := c.Scan(tree.NewMapTree(map[string]string{"z/new.ts": "export const z = 1\n"}), "z/new.ts"); err != nil {
+		t.Fatal(err)
+	}
+	if c.getCalls != 1 {
+		t.Fatalf("Scan of an unknown key: getCalls=%d, want 1", c.getCalls)
+	}
 }

@@ -1,6 +1,7 @@
 package dartdyn
 
 import (
+	"bytes"
 	"net/url"
 	"os"
 	"path"
@@ -12,6 +13,7 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic"
 	"github.com/qxbao/bgraph/internal/eco/dart"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/pathx"
 	dartscan "github.com/qxbao/bgraph/internal/scan/dart"
 	"github.com/qxbao/bgraph/internal/tree"
 )
@@ -33,16 +35,13 @@ func RepoRel(root, raw string) string {
 	if err != nil {
 		return ""
 	}
-	if ev, err := filepath.EvalSymlinks(absRoot); err == nil {
-		absRoot = ev
-	}
+	absRoot = pathx.Real(absRoot)
 	absP, err := filepath.Abs(p)
 	if err != nil {
 		return ""
 	}
-	if ev, err := filepath.EvalSymlinks(absP); err == nil {
-		absP = ev
-	}
+	// The file itself may be gone (a generated file deleted since): resolve its longest existing ancestor.
+	absP = pathx.Real(absP)
 	rel, err := filepath.Rel(absRoot, absP)
 	if err != nil {
 		return ""
@@ -204,6 +203,11 @@ func RecordOf(o Outcome, u Unit, wt tree.Tree, root, env, commit string, now tim
 		}
 		reasons, extraRepo := auditDartSource(f, src, root, u.PkgConfig, extCache)
 		why = append(why, reasons...)
+		// package:coverage drops the lines these markers name from the report (Flutter's LCOV applies them), so an executed
+		// line could look unexecuted or uninstrumented and an edit to it would be narrowed away.
+		if bytes.Contains(src, []byte("coverage:ignore")) {
+			why = append(why, "coverage:ignore markers hide lines from coverage: "+f)
+		}
 		for _, rf := range extraRepo {
 			if !auditedRepo[rf] && wt.Has(rf) {
 				auditedRepo[rf] = true
@@ -271,6 +275,23 @@ var untraceableIOPackages = []string{
 	"universal_io/",
 	"cross_file/",
 	"flutter_goldens/",
+}
+
+// sourceReadingPackages are external pub packages that read Dart sources, generated outputs or golden images from disk
+// (static analysis, code-generation test harnesses, golden-file toolkits): what they read is not executed, so VM coverage
+// does not see it.
+var sourceReadingPackages = []string{
+	"analyzer/",
+	"analyzer_plugin/",
+	"analyzer_testing/",
+	"build/",
+	"build_runner/",
+	"build_runner_core/",
+	"build_test/",
+	"source_gen/",
+	"source_gen_test/",
+	"golden_toolkit/",
+	"alchemist/",
 }
 
 // flutterAssetIdents are identifiers indicating Flutter asset bundle or golden file I/O unobserved by VM coverage.
@@ -345,6 +366,16 @@ func auditDartSource(file string, src []byte, root string, pc *PackageConfig, ex
 				for _, pfx := range untraceableIOPackages {
 					if strings.HasPrefix(lowRest, pfx) {
 						reasons = append(reasons, "uses dart:io or process I/O (unobserved by Dart VM coverage): "+file)
+						denied = true
+						break
+					}
+				}
+				if denied {
+					continue
+				}
+				for _, pfx := range sourceReadingPackages {
+					if strings.HasPrefix(lowRest, pfx) {
+						reasons = append(reasons, "reads sources or goldens through package:"+strings.TrimSuffix(pfx, "/")+" (unobserved by Dart VM coverage): "+file)
 						denied = true
 						break
 					}
@@ -469,6 +500,11 @@ func walkExternalPackage(entryAbs, pkgName string, pc *PackageConfig) string {
 					for _, pfx := range untraceableIOPackages {
 						if strings.HasPrefix(lowRest, pfx) {
 							return "uses dart:io or process I/O (unobserved by Dart VM coverage)"
+						}
+					}
+					for _, pfx := range sourceReadingPackages {
+						if strings.HasPrefix(lowRest, pfx) {
+							return "reads sources or goldens through package:" + strings.TrimSuffix(pfx, "/") + " (unobserved by Dart VM coverage)"
 						}
 					}
 					if safeExternalDartImports[lowRest] {

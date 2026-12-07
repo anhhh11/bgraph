@@ -609,6 +609,12 @@ func skipInterpolation(src []byte, pos, line int) (int, int, bool) {
 			}
 			i, line = next, newLine
 		case '?':
+			// `?c` is a character literal only where an expression starts; after an identifier character it is the
+			// suffix of a predicate name (`user.admin?`), and the byte after it (often the closing `}`) is code.
+			if i > pos && isIdentCont(src[i-1]) {
+				i++
+				continue
+			}
 			if i+1 < n {
 				if src[i+1] == '\\' && i+2 < n {
 					i += 3

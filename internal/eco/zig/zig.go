@@ -2,8 +2,10 @@ package zig
 
 import (
 	"context"
+	"maps"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -14,15 +16,17 @@ import (
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
+// Eco is the Zig ecosystem.
 type Eco struct {
 	mu    sync.Mutex
-	cache map[tree.Tree]map[string]*project
+	cache map[tree.Tree]map[string]*project // parsed projects per tree (read-only once built), for Analyze and ClassifyChange
 }
 
 func New() *Eco              { return &Eco{} }
 func (*Eco) Name() string    { return Name }
 func (*Eco) Version() string { return AnalyzerVersion }
 
+// projectsOf returns the Zig projects of t, parsing every manifest once per tree (ClassifyChange runs once per changed file).
 func (e *Eco) projectsOf(t tree.Tree) map[string]*project {
 	if t == nil {
 		return nil
@@ -53,6 +57,9 @@ type project struct {
 	deps    []string          // resolved local path dependency project dirs
 	depMap  map[string]string // zon dep name → resolved project dir
 	missing []string          // unresolved local dep dirs
+	// outside: local path dependencies whose `.path` leaves the repository (or is absolute). Their files are not in the tree,
+	// so no change can reach them: like a url/hash dependency, they are covered only by a change to build.zig.zon.
+	outside map[string]bool
 }
 
 func isManifest(file string) bool {
@@ -155,7 +162,11 @@ func loadProjects(t tree.Tree) map[string]*project {
 			rel := p.zm.localDeps[depName]
 			d, ok := resolveRelPath(p.dir, rel)
 			if !ok {
-				p.missing = append(p.missing, ".")
+				// Outside the repository: nothing in the tree can change it, so it must not widen to the whole repository.
+				if p.outside == nil {
+					p.outside = map[string]bool{}
+				}
+				p.outside[depName] = true
 				continue
 			}
 			if q := projects[d]; q != nil {
@@ -201,6 +212,8 @@ type builder struct {
 	seenUnres map[unresKey]bool
 	scanned   map[string]bool
 	headers   map[string][]string // project dir → repo-relative header files (.h/.hpp/.hh/.hxx/.inc)
+	// quietModules: a named module the project does not bind is not reported (scanning files no test reaches, see analyze).
+	quietModules bool
 }
 
 type unresKey struct {
@@ -351,8 +364,19 @@ func (b *builder) analyze(p *project) {
 	for _, miss := range p.missing {
 		b.a.Unresolved = append(b.a.Unresolved, model.Unresolved{
 			File: shared, Spec: miss, Class: model.UnresolvedUnknown,
-			ScopeTier: model.TierModule, ScopeDir: miss, Detail: "local Zig dependency is missing or outside the Git tree",
+			ScopeTier: model.TierModule, ScopeDir: miss, Detail: "local Zig dependency is missing",
 		})
+	}
+	for _, name := range slices.Sorted(maps.Keys(p.outside)) {
+		b.a.Warnings = append(b.a.Warnings, model.Widening{
+			Tier: model.TierNone, Reason: model.ReasonUnknownImport, Path: p.zon, Eco: Name,
+			Detail: "local Zig dependency " + strconv.Quote(name) + " is outside the repository: only build.zig.zon changes reach it",
+		})
+	}
+	// Every unit of the project reaches its local dependencies' package inputs: build.zig, build.zig.zon, the C sources and
+	// helper files their build.zig compiles (the dependency's Zig sources are reached through the imports that use them).
+	for _, depDir := range p.deps {
+		b.edge(shared, sharedNode(depDir), model.EdgeProjectRef, "local Zig package dependency")
 	}
 
 	// Wire build.zig helper imports & C sources into shared.
@@ -379,14 +403,25 @@ func (b *builder) analyze(p *project) {
 		}
 	}
 
+	hasDeclaredTests := p.bm != nil && len(p.bm.tests) > 0
+	opaque := p.opaque
+	if opaque == "" && p.build != "" && !hasDeclaredTests {
+		// Without addTest targets, standalone test files run with `zig test <file>`, which has no named modules, no C
+		// libraries and no build options. One that needs them runs only through build.zig, which declares no test step for it.
+		if f := b.standaloneNeedingBuild(p); f != "" {
+			opaque = "standalone test " + f + " needs build.zig wiring (named modules or C imports) but build.zig declares no addTest target"
+		}
+	}
+
 	// Opaque build.zig or build.zig.zon → single project-level unit zig:<dir>::all owning all non-foreign files.
-	if p.opaque != "" {
+	if opaque != "" {
 		unitNode := UnitNode(dir, "")
 		b.a.Tests = append(b.a.Tests, model.TestUnit{
 			Eco: Name, ID: UnitID(dir, ""), Project: dir, Runner: RunnerZigBuild, Dir: dir,
 			Files: []string{unitNode}, Whole: true,
 		})
 		b.edge(unitNode, shared, model.EdgeImplicit, "opaque Zig project")
+		// Which dependency modules an opaque project imports is not known: it reaches all of them.
 		for _, depDir := range p.deps {
 			b.edge(shared, libNode(depDir), model.EdgeProjectRef, "local Zig package dependency")
 		}
@@ -398,10 +433,10 @@ func (b *builder) analyze(p *project) {
 		b.a.Unresolved = append(b.a.Unresolved, model.Unresolved{
 			File: manifest, Spec: path.Base(manifest), Class: model.UnresolvedDynamic,
 			ScopeTier: model.TierModule, ScopeDir: dir, TriggerGlobs: []string{"**/*.zig"},
-			Detail: model.ReasonConfigIsCode + ": " + p.opaque,
+			Detail: model.ReasonConfigIsCode + ": " + opaque,
 		})
 		b.a.Warnings = append(b.a.Warnings, model.Widening{
-			Reason: model.ReasonConfigIsCode, Path: manifest, Scope: dir, Eco: Name, Exact: true, Detail: p.opaque,
+			Reason: model.ReasonConfigIsCode, Path: manifest, Scope: dir, Eco: Name, Exact: true, Detail: opaque,
 		})
 		for _, f := range b.files[dir] {
 			if isManifest(f) || b.foreignFile(p, f) {
@@ -429,9 +464,16 @@ func (b *builder) analyze(p *project) {
 	}
 
 	// Build test units from build.zig addTest declarations when present; otherwise discover standalone test-bearing .zig files.
-	hasDeclaredTests := p.bm != nil && len(p.bm.tests) > 0
 	if hasDeclaredTests {
-		seenUnit := map[string]bool{}
+		// Several addTest declarations may share a root file (different modules, options or steps): they are one unit, which
+		// runs every step that runs one of them.
+		type unitAcc struct {
+			target, rel string
+			needBuild   bool
+			steps       []string
+		}
+		var order []string
+		units := map[string]*unitAcc{}
 		for _, td := range p.bm.tests {
 			target, ok := resolveRelPath(dir, td.rootFile)
 			if !ok || !b.t.Has(target) {
@@ -455,30 +497,39 @@ func (b *builder) analyze(p *project) {
 			if b.scanFile(p, target, td.imports, []string{target}) {
 				needBuild = true
 			}
-
-			if seenUnit[uid] {
-				continue
+			u := units[uid]
+			if u == nil {
+				u = &unitAcc{target: target, rel: relTarget}
+				units[uid] = u
+				order = append(order, uid)
 			}
-			seenUnit[uid] = true
-
-			runnerName := RunnerZigTest
-			pkg := relTarget
-			if needBuild {
-				runnerName = RunnerZigBuild
-				if td.step != "" {
-					pkg = td.step
-				} else {
-					pkg = "test"
-				}
+			u.needBuild = u.needBuild || needBuild
+			step := td.step
+			if step == "" {
+				step = "test"
+			}
+			if !slices.Contains(u.steps, step) {
+				u.steps = append(u.steps, step)
+			}
+		}
+		for _, uid := range order {
+			u := units[uid]
+			runnerName, pkg := RunnerZigTest, u.rel
+			if u.needBuild {
+				// Package lists the build steps to run, separated by spaces (`zig build <step>...`).
+				slices.Sort(u.steps)
+				runnerName, pkg = RunnerZigBuild, strings.Join(u.steps, " ")
 			}
 			b.a.Tests = append(b.a.Tests, model.TestUnit{
-				Eco: Name, ID: uid, Project: dir, Package: pkg, Runner: runnerName, Dir: path.Dir(target),
-				Files: []string{uNode},
+				Eco: Name, ID: uid, Project: dir, Package: pkg, Runner: runnerName, Dir: path.Dir(u.target),
+				Files: []string{UnitNode(dir, u.rel)},
 			})
 		}
 	}
 
-	// Scan every remaining .zig file in the project (assigning roles and discovering standalone tests when build.zig has no addTest).
+	// Scan every remaining .zig file in the project (assigning roles and discovering standalone tests when build.zig has no
+	// addTest). A file a declared test already reached keeps the edges that test's module bindings gave it: rescanning it here,
+	// without them, would report the named modules only that test binds as unknown and link @import("root") to a guess.
 	for _, f := range b.files[dir] {
 		if isManifest(f) || b.foreignFile(p, f) || path.Ext(f) != ".zig" {
 			continue
@@ -494,20 +545,74 @@ func (b *builder) analyze(p *project) {
 			b.setRole(f, model.RoleTest)
 			b.edge(uNode, f, model.EdgeImplicit, "Zig test file")
 			b.edge(uNode, shared, model.EdgeImplicit, "Zig project manifest")
-			needBuild := b.scanFile(p, f, nil, []string{f})
-			runnerName, pkg := RunnerZigTest, relTarget
-			if needBuild && p.build != "" {
-				runnerName, pkg = RunnerZigBuild, "test"
-			}
+			// A test needing build.zig made the project opaque above (or there is no build.zig to run it through).
+			b.scanFile(p, f, nil, []string{f})
 			b.a.Tests = append(b.a.Tests, model.TestUnit{
-				Eco: Name, ID: uid, Project: dir, Package: pkg, Runner: runnerName, Dir: path.Dir(f),
+				Eco: Name, ID: uid, Project: dir, Package: relTarget, Runner: RunnerZigTest, Dir: path.Dir(f),
 				Files: []string{uNode},
 			})
 			continue
 		}
 		b.setRole(f, model.RoleSource)
+		if b.scanned[f] {
+			continue
+		}
+		// Not reached by any test: its named modules are bound by whatever artifact compiles it, which no test is.
+		b.quietModules = true
 		b.scanFile(p, f, nil, nil)
+		b.quietModules = false
 	}
+}
+
+// standaloneNeedingBuild returns the first test-bearing .zig file of p whose import closure uses a named module or a C
+// import (what `zig test <file>` cannot provide), "" when there is none. It has no side effects on the analysis.
+func (b *builder) standaloneNeedingBuild(p *project) string {
+	for _, f := range b.files[p.dir] {
+		if isManifest(f) || b.foreignFile(p, f) || path.Ext(f) != ".zig" {
+			continue
+		}
+		sr, err := b.sc.Scan(b.t, f)
+		if err != nil || sr.Zig == nil || !sr.Zig.HasTests {
+			continue
+		}
+		if b.closureNeedsBuild(f) {
+			return f
+		}
+	}
+	return ""
+}
+
+// closureNeedsBuild reports whether start or a .zig file it imports (transitively) uses a non-std named module, @cImport or
+// @cInclude.
+func (b *builder) closureNeedsBuild(start string) bool {
+	seen := map[string]bool{start: true}
+	queue := []string{start}
+	for len(queue) > 0 {
+		f := queue[0]
+		queue = queue[1:]
+		sr, err := b.sc.Scan(b.t, f)
+		if err != nil {
+			continue
+		}
+		if sr.Zig != nil && sr.Zig.HasCImport {
+			return true
+		}
+		for _, im := range sr.Imports {
+			switch {
+			case im.Kind == model.ImportZigCInclude:
+				return true
+			case im.Kind != model.ImportZigImport || im.Dynamic:
+			case im.Suffix == zigscan.ImportModule && im.Spec != "root": // `zig test` makes the file itself the root module
+				return true
+			case im.Suffix == zigscan.ImportFile:
+				if t, ok := resolveRelPath(path.Dir(f), im.Spec); ok && b.t.Has(t) && !seen[t] {
+					seen[t] = true
+					queue = append(queue, t)
+				}
+			}
+		}
+	}
+	return false
 }
 
 // scanFile scans f and transitively resolves its @import, @embedFile, and @cInclude edges.
@@ -604,7 +709,7 @@ func (b *builder) scanFile(p *project, start string, targetImports map[string]mo
 
 				case zigscan.ImportModule:
 					usesBuild = true
-					if b.resolveNamedModule(cur.proj, cur.file, im, targetImports, roots, func(np *project, tf string) {
+					if b.resolveNamedModule(cur.proj, p, cur.file, im, targetImports, roots, func(np *project, tf string) {
 						queue = append(queue, item{proj: np, file: tf})
 					}) {
 						continue
@@ -646,21 +751,18 @@ func (b *builder) scanFile(p *project, start string, targetImports map[string]mo
 	return usesBuild
 }
 
-func (b *builder) resolveNamedModule(p *project, file string, im model.ImportRef, targetImports map[string]moduleRef, roots []string, enqueue func(*project, string)) bool {
+// resolveNamedModule links file's @import of a named module. p is the project file belongs to; rootProj is the project whose
+// build.zig declared the compilation being scanned (the test target), whose bindings targetImports are.
+func (b *builder) resolveNamedModule(p, rootProj *project, file string, im model.ImportRef, targetImports map[string]moduleRef, roots []string, enqueue func(*project, string)) bool {
 	spec := im.Spec
 	if spec == "root" {
+		// The root module is the compilation's root file. Without a known compilation (a file no test reaches, an opaque
+		// project's file), any guess (src/root.zig, src/main.zig) could be wrong: depend on the project's inputs instead.
 		if len(roots) > 0 {
 			for _, r := range roots {
 				b.edge(file, r, model.EdgeImport, spec)
 			}
 			return true
-		}
-		for _, cand := range []string{path.Join(p.dir, "src/root.zig"), path.Join(p.dir, "src/main.zig")} {
-			if b.t.Has(cand) {
-				b.edge(file, cand, model.EdgeImport, spec)
-				enqueue(p, cand)
-				return true
-			}
 		}
 		b.edge(file, sharedNode(p.dir), model.EdgeImplicit, spec)
 		return true
@@ -670,9 +772,9 @@ func (b *builder) resolveNamedModule(p *project, file string, im model.ImportRef
 		return true
 	}
 
-	// 1. Explicit module binding on the test target or project build.zig.
+	// 1. Explicit module binding on the test target (paths and dependency names of the target's build.zig) or project build.zig.
 	if ref, ok := targetImports[spec]; ok {
-		return b.followModuleRef(p, file, im, ref, enqueue)
+		return b.followModuleRef(rootProj, file, im, ref, enqueue)
 	}
 	if p.bm != nil {
 		if modRoot, ok := p.bm.modules[spec]; ok {
@@ -698,12 +800,16 @@ func (b *builder) resolveNamedModule(p *project, file string, im model.ImportRef
 	}
 
 	// 3. External dependency declared in build.zig.zon (url/hash) → covered by build.zig.zon manifest change.
-	if p.zm != nil && p.zm.externalDeps[spec] {
+	if p.external(spec) {
 		b.edge(file, sharedNode(p.dir), model.EdgeImplicit, spec)
 		return true
 	}
 
-	// 4. Unknown named module → fail closed (never gated on b.scanned, since different targets can have different bindings).
+	// 4. Unknown named module → fail closed (never gated on b.scanned, since different targets can have different bindings),
+	// except for a file no test reaches (quietModules): no compilation bgraph runs binds its modules.
+	if b.quietModules {
+		return false
+	}
 	b.addUnresolved(model.Unresolved{
 		File: file, Spec: spec, Line: im.Line, Class: model.UnresolvedUnknown,
 		ScopeTier: model.TierModule, ScopeDir: p.dir,
@@ -718,7 +824,7 @@ func (b *builder) followModuleRef(p *project, file string, im model.ImportRef, r
 		if target, ok := resolveRelPath(p.dir, ref.localFile); ok && b.t.Has(target) {
 			b.setRole(target, model.RoleSource)
 			b.edge(file, target, model.EdgeImport, im.Spec)
-			enqueue(p, target)
+			enqueue(b.projectOf(target, p), target)
 			return true
 		}
 	}
@@ -726,7 +832,7 @@ func (b *builder) followModuleRef(p *project, file string, im model.ImportRef, r
 		if depDir, ok := p.depMap[ref.depName]; ok {
 			return b.followDepModule(p, file, im, depDir, ref.depMod, enqueue)
 		}
-		if p.zm != nil && p.zm.externalDeps[ref.depName] {
+		if p.external(ref.depName) {
 			b.edge(file, sharedNode(p.dir), model.EdgeImplicit, im.Spec)
 			return true
 		}
@@ -861,9 +967,33 @@ func isStdCHeader(h string) bool {
 	return false
 }
 
+// external reports whether the zon dependency name is not in the tree: a url/hash package, or a .path outside the repository.
+func (p *project) external(name string) bool {
+	return p.outside[name] || p.zm != nil && p.zm.externalDeps[name]
+}
+
+// relToDir returns f (repo-relative) relative to the project directory dir, with "../" segments when f is outside it.
 func relToDir(dir, f string) string {
 	if dir == "" || dir == "." {
 		return f
 	}
-	return strings.TrimPrefix(f, dir+"/")
+	if rest, ok := strings.CutPrefix(f, dir+"/"); ok {
+		return rest
+	}
+	up := ""
+	for d := dir; d != "."; d = path.Dir(d) {
+		if rest, ok := strings.CutPrefix(f, d+"/"); ok {
+			return up + rest
+		}
+		up += "../"
+	}
+	return up + f
+}
+
+// projectOf returns the Zig project owning repo file f, or def when f is in none.
+func (b *builder) projectOf(f string, def *project) *project {
+	if q := nearest(b.projects, path.Dir(f)); q != nil {
+		return q
+	}
+	return def
 }

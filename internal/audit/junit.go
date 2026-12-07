@@ -58,7 +58,7 @@ func parseJUnit(data []byte) (Result, error) {
 }
 
 func walkSuite(s xmlSuite, r *Result) {
-	failedCases := 0
+	var caseMsgs []string // messages of failed cases, to skip a suite-level problem a case already carries
 	for _, c := range s.Cases {
 		r.Total++
 		dur := parseSeconds(c.Time)
@@ -146,11 +146,11 @@ func walkSuite(s xmlSuite, r *Result) {
 			}
 			continue // passed (or flaked-then-passed) or skipped
 		}
-		failedCases++
 		msg := probs[0].Message
 		if msg == "" {
 			msg = probs[0].Text
 		}
+		caseMsgs = append(caseMsgs, msg)
 		outcome := OutcomeFail
 		if hasExplicitFlaky {
 			outcome = OutcomeFlaked
@@ -175,13 +175,15 @@ func walkSuite(s xmlSuite, r *Result) {
 			DurationSec: dur,
 		})
 	}
-	// A suite that failed before running any testcase (e.g. @BeforeAll / static init crash reported on <testsuite>).
-	if failedCases == 0 && len(s.Suites) == 0 {
-		if probs := append(append([]xmlProblem(nil), s.Failures...), s.Errors...); len(probs) > 0 {
-			msg := probs[0].Message
-			if msg == "" {
-				msg = probs[0].Text
-			}
+	// A failure reported on <testsuite> itself (@BeforeAll / @AfterAll / static init crash), whether or not the suite has
+	// failed cases or nested suites. Skipped only when a failed case of this suite carries the same message (reporters
+	// that copy a case failure up to its suite).
+	if probs := append(append([]xmlProblem(nil), s.Failures...), s.Errors...); len(probs) > 0 {
+		msg := probs[0].Message
+		if msg == "" {
+			msg = probs[0].Text
+		}
+		if !slices.Contains(caseMsgs, msg) {
 			r.Failures = append(r.Failures, Failure{
 				Test:       firstNonEmpty(s.Name, "(test suite failed)"),
 				Message:    clip(msg),

@@ -76,10 +76,9 @@ func (h Hook) firstTime(session string) (bool, error) {
 	return true, f.Close()
 }
 
-// IsFullSuiteCommand reports whether a shell command runs a whole test suite across all 13 bgraph ecosystems: `go test ./...`,
-// `npm test`, `pytest` or `cargo test` without a filter, `mvn test`, `gradle test`, `sbt test`, `mill __.test`, `dotnet test`,
-// `rspec`, `phpunit`, `composer test`, `swift test`, `ctest`, `meson test`, `dart test`, `flutter test`, `zig build test`,
-// `mix test`, `make test` and similar.
+// IsFullSuiteCommand reports whether a shell command runs a whole test suite across all 11 bgraph ecosystems: `go test ./...`,
+// `npm test`, `pytest` or `cargo test` without a filter, `mvn test`, `gradle test`, `dotnet test`, `rspec`, `phpunit`,
+// `composer test`, `swift test`, `ctest`, `meson test`, `dart test`, `flutter test`, `make test` and similar.
 // A command that names test files, packages or a filter is not a whole-suite run (nor is a `bgraph ...` segment).
 // It errs on the side of false: a missed nudge costs nothing.
 func IsFullSuiteCommand(cmd string) bool {
@@ -167,10 +166,6 @@ func fullSuiteSegment(f []string) bool {
 		return (has(args, "test") || has(args, "verify")) && !hasPrefix(args, "-Dtest=") && !hasFlag(args, "-pl") && !hasFlag(args, "--projects")
 	case "gradle", "gradlew":
 		return (has(args, "test") || has(args, "check")) && !hasFlag(args, "--tests")
-	case "sbt":
-		return has(args, "test") && !has(args, "testOnly") && !has(args, "testQuick")
-	case "mill":
-		return has(args, "__.test") || has(args, "__.test.test")
 	case "dotnet":
 		if len(args) == 0 || args[0] != "test" {
 			return false
@@ -215,7 +210,8 @@ func fullSuiteSegment(f []string) bool {
 			hasFlag(args, "-I") || hasFlag(args, "--tests-information") || hasFlag(args, "-L") || hasFlag(args, "--label-regex") ||
 			hasFlag(args, "-LE") || hasFlag(args, "--label-exclude") || hasFlag(args, "--rerun-failed") ||
 			hasFlag(args, "-N") || hasFlag(args, "--show-only") || hasFlag(args, "-S") || hasFlag(args, "--script") ||
-			hasFlag(args, "--version") || hasFlag(args, "-h") || hasFlag(args, "--help") {
+			hasFlag(args, "--tests-from-file") || hasFlag(args, "--exclude-from-file") || hasFlag(args, "-U") || hasFlag(args, "--union") ||
+			hasFlag(args, "--print-labels") || hasFlag(args, "--version") || hasFlag(args, "-h") || hasFlag(args, "--help") {
 			return false
 		}
 		rest := dropValueFlags(args, "--test-dir", "-C", "--build-config", "-j", "--parallel", "--timeout", "--StopTime",
@@ -253,24 +249,6 @@ func fullSuiteSegment(f []string) bool {
 		rest = dropValueFlags(rest, "-j", "--concurrency", "-r", "--reporter", "--file-reporter", "-p", "--platform",
 			"-d", "--device-id", "--flavor", "--timeout", "--total-shards", "--shard-index", "--coverage-path",
 			"--dart-define", "--dart-define-from-file")
-		return noPositional(rest)
-	case "zig":
-		if len(args) < 2 || args[0] != "build" || args[1] != "test" {
-			return false
-		}
-		before, after := cutDashDash(args[2:])
-		return noPositional(before) && !hasFlag(after, "--test-filter")
-	case "mix":
-		if len(args) == 0 || args[0] != "test" {
-			return false
-		}
-		rest := args[1:]
-		if hasFlag(rest, "--only") || hasFlag(rest, "--include") || hasFlag(rest, "--exclude") ||
-			hasFlag(rest, "--failed") || hasFlag(rest, "--stale") {
-			return false
-		}
-		rest = dropValueFlags(rest, "--seed", "--max-cases", "--max-failures", "--formatter", "--partitions",
-			"--timeout", "--slowest", "--slowest-modules", "--repeat-until-failure")
 		return noPositional(rest)
 	case "rake", "rails":
 		return len(args) == 1 && (args[0] == "test" || args[0] == "spec")

@@ -458,3 +458,66 @@ func TestRecordElixirCompileTimeAttrAndRunnerArgsFailClosed(t *testing.T) {
 		t.Fatalf("--include integration should be accepted cleanly: err=%v sum=%+v", err, okSum)
 	}
 }
+
+// TestRecordSkipsUnrequestedElixir: Elixir picked by default (the repository has Elixir test files) with no usable
+// elixir executable is skipped with a warning and the other ecosystems are recorded; requested, it fails Record,
+// after the ecosystems recorded before it are stored.
+func TestRecordSkipsUnrequestedElixir(t *testing.T) {
+	if testing.Short() {
+		t.Skip("records Go tests")
+	}
+	goExe, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go")
+	}
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOTOOLCHAIN", "local")
+	files := map[string]string{
+		"go.mod":                "module example.com/m\n\ngo 1.21\n",
+		"m/m.go":                "package m\n\n// One returns 1.\nfunc One() int { return 1 }\n",
+		"m/m_test.go":           "package m\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {\n\tif One() != 1 {\n\t\tt.Fatal()\n\t}\n}\n",
+		"app/mix.exs":           "defmodule App.MixProject do\n  use Mix.Project\n  def project, do: [app: :app, version: \"0.1.0\", deps: []]\nend\n",
+		"app/lib/one.ex":        "defmodule App.One do\n  def one, do: 1\nend\n",
+		"app/test/one_test.exs": "defmodule App.OneTest do\n  use ExUnit.Case\n  test \"one\", do: assert App.One.one() == 1\nend\n",
+	}
+	ctx := context.Background()
+	missing := filepath.Join(t.TempDir(), "no-elixir", "elixir")
+	record := func(t *testing.T, files map[string]string) (RecordSummary, string, error) {
+		root := testRepo(t, files)
+		state := t.TempDir()
+		ix, err := Open(ctx, root, Options{MemoryOnly: true, StateDir: state, Go: goExe, Elixir: missing})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ix.Close()
+		sum, err := ix.Record(ctx, RecordOptions{Jobs: 1, Timeout: 5 * time.Minute})
+		return sum, state, err
+	}
+
+	t.Run("not requested", func(t *testing.T) {
+		sum, state, err := record(t, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(sum.Ecos, []string{"go"}) || !slices.ContainsFunc(sum.Warnings, func(w string) bool { return strings.HasPrefix(w, "elixir skipped (not requested") }) {
+			t.Fatalf("summary %+v", sum)
+		}
+		if recs, _ := dynamic.Load(dynamic.StorePath(state, "go")); len(recs) == 0 {
+			t.Fatal("go records not stored")
+		}
+	})
+	t.Run("requested", func(t *testing.T) {
+		withCfg := map[string]string{"bgraph.toml": "[dynamic_layer]\necosystems = [\"go\", \"elixir\"]\n"}
+		for k, v := range files {
+			withCfg[k] = v
+		}
+		_, state, err := record(t, withCfg)
+		if err == nil || !strings.Contains(err.Error(), "elixir") {
+			t.Fatalf("err = %v, want the elixir failure", err)
+		}
+		if recs, _ := dynamic.Load(dynamic.StorePath(state, "go")); len(recs) == 0 {
+			t.Fatal("go records (recorded before elixir failed) not stored")
+		}
+	})
+}

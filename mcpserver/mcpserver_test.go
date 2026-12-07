@@ -141,8 +141,18 @@ func TestServer(t *testing.T) {
 		if tl.OutputSchema == nil {
 			t.Errorf("%s has no output schema", tl.Name)
 		}
-		if a := tl.Annotations; a == nil || !a.ReadOnlyHint || a.OpenWorldHint == nil || *a.OpenWorldHint {
+		a := tl.Annotations
+		if a == nil || a.OpenWorldHint == nil || *a.OpenWorldHint {
 			t.Errorf("%s annotations = %+v", tl.Name, a)
+			continue
+		}
+		// test_commands writes runner list files into list_dir: not read-only, but never destructive.
+		if tl.Name == "test_commands" {
+			if a.ReadOnlyHint || a.DestructiveHint == nil || *a.DestructiveHint || !a.IdempotentHint {
+				t.Errorf("%s annotations = %+v, want readOnly=false destructive=false idempotent=true", tl.Name, a)
+			}
+		} else if !a.ReadOnlyHint {
+			t.Errorf("%s annotations = %+v, want readOnly", tl.Name, a)
 		}
 	}
 	slices.Sort(names)
@@ -255,16 +265,16 @@ func TestServer(t *testing.T) {
 		t.Error("empty files should be a tool error")
 	}
 
-	// compact mode on affected_tests and dependents_of validates cleanly against OutputSchema and omits reasons/files/chain.
+	// compact mode on affected_tests and dependents_of validates cleanly against OutputSchema and nulls reasons/files/chain.
 	res, obj, _ = call(t, cs, "affected_tests", map[string]any{"base": "HEAD", "compact": true})
 	if res.IsError || obj["compact"] != true || obj["tests_total"] != float64(6) {
 		t.Fatalf("compact affected_tests: err=%v obj=%v", res.IsError, obj)
 	}
 	firstCompactTest := list(t, obj, "tests")[0].(map[string]any)
-	if _, hasReasons := firstCompactTest["reasons"]; hasReasons {
+	if v := firstCompactTest["reasons"]; v != nil {
 		t.Errorf("compact affected_tests kept reasons: %v", firstCompactTest)
 	}
-	if _, hasFiles := firstCompactTest["files"]; hasFiles {
+	if v := firstCompactTest["files"]; v != nil {
 		t.Errorf("compact affected_tests kept files: %v", firstCompactTest)
 	}
 
@@ -273,7 +283,7 @@ func TestServer(t *testing.T) {
 		t.Fatalf("compact dependents_of: err=%v obj=%v", res.IsError, obj)
 	}
 	firstCompactDep := list(t, obj, "dependents")[0].(map[string]any)
-	if _, hasChain := firstCompactDep["chain"]; hasChain {
+	if v := firstCompactDep["chain"]; v != nil {
 		t.Errorf("compact dependents_of kept chain: %v", firstCompactDep)
 	}
 

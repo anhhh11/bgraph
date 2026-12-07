@@ -71,6 +71,7 @@ func underDataDir(p string) bool {
 }
 
 func loadRepo(t tree.Tree) *repo {
+	repoLoads.Add(1)
 	if t == nil {
 		return nil
 	}
@@ -324,9 +325,27 @@ func parseMixExs(dir, mf string, src []byte, readErr error) *project {
 	var depsExpr []exscan.Token
 	hasDepsKey := false
 	for _, body := range projectBodies {
+		// Only keys of the project keyword list itself count: a key inside another key's value (`docs: [deps: ...]`,
+		// a tool's options) is that tool's setting. nested[k] is true when the k-th open bracket is such a value.
+		var nested []bool
+		insideValue := func() bool { return slices.Contains(nested, true) }
 		for i := 0; i < len(body); i++ {
 			tk := body[i]
+			if tk.Kind == exscan.Punct {
+				switch tk.Text {
+				case "[", "(", "{":
+					nested = append(nested, keywordValueOpen(body, i))
+				case "]", ")", "}":
+					if len(nested) > 0 {
+						nested = nested[:len(nested)-1]
+					}
+				}
+				continue
+			}
 			if tk.Kind != exscan.Word || i+2 >= len(body) || body[i+1].Kind != exscan.Punct || body[i+1].Text != ":" {
+				continue
+			}
+			if insideValue() {
 				continue
 			}
 			key := tk.Text
@@ -896,4 +915,20 @@ func sortedKeys[V any](m map[string]V) []string {
 func matchTestPattern(pattern, base string) bool {
 	ok, err := path.Match(pattern, base)
 	return err == nil && ok
+}
+
+// keywordValueOpen reports whether the bracket at toks[i] opens the value of a keyword key (`docs: [`, `opts: %{`),
+// other than `do:` (the body of an inline `def`).
+func keywordValueOpen(toks []exscan.Token, i int) bool {
+	j := i - 1
+	if j >= 0 && toks[i].Text == "{" && toks[j].Kind == exscan.Punct && toks[j].Text == "%" {
+		j--
+	}
+	for j >= 0 && toks[j].Kind == exscan.Newline {
+		j--
+	}
+	if j < 1 || toks[j].Kind != exscan.Punct || toks[j].Text != ":" {
+		return false
+	}
+	return toks[j-1].Kind == exscan.Word && toks[j-1].Text != "do"
 }

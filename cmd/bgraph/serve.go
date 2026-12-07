@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"github.com/qxbao/bgraph"
 	"github.com/qxbao/bgraph/internal/daemon"
@@ -19,7 +20,7 @@ import (
 // runServe implements `bgraph serve`: keeps one warm *bgraph.Index open across CLI and MCP clients over
 // a 0600 Unix domain socket (Linux/macOS) or loopback 127.0.0.1:0 + 0600 token/port file (Windows).
 func runServe(args []string, stdout, stderr io.Writer) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
 	return runServeCtx(ctx, args, stdout, stderr)
 }
@@ -100,6 +101,8 @@ func runServeCtx(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
+	// The daemon runs until stopped or idle: report a degraded cache now.
+	printCacheWarnings(stderr, ix)
 	srv, err := daemon.Start(ctx, daemon.ServerOptions{
 		Index:       ix,
 		StateDir:    opt.StateDir,

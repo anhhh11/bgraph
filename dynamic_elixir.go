@@ -240,13 +240,13 @@ func (ix *Index) recordElixir(ctx context.Context, opt RecordOptions, rf *rules.
 	}
 	elixirPath, probe, err := ix.elixirProbe(ctx, rf)
 	if err != nil {
-		return nil, skipped, err
+		return nil, skipped, fmt.Errorf("%w: %w", errEcoUnavailable, err)
 	}
 	mixPath := probe.MixExe
 	if mixPath == "" {
 		mixPath, err = elixirdyn.ResolveMix(elixirPath)
 		if err != nil {
-			return nil, skipped, fmt.Errorf("elixir: %w", err)
+			return nil, skipped, fmt.Errorf("elixir: %w: %w", errEcoUnavailable, err)
 		}
 	}
 
@@ -260,7 +260,7 @@ func (ix *Index) recordElixir(ctx context.Context, opt RecordOptions, rf *rules.
 		if c, ok := currentByEnv[env]; ok {
 			return c
 		}
-		c := dynamic.Current(old, elixirdyn.Eco, env, elixirdyn.CollectorID, wt)
+		c := resumable(opt, wt, dynamic.Current(old, elixirdyn.Eco, env, elixirdyn.CollectorID, wt))
 		currentByEnv[env] = c
 		return c
 	}

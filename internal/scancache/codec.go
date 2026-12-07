@@ -19,11 +19,14 @@ import (
 // Optional trailer for Go results (after the Rust one if both were ever present): [2][str package][uvarint embed count] per embed:
 // [str pattern][uvarint line][str unknown]; [uvarint string count][str...].
 
+// Optional trailer for Zig results: [5][flags byte: 1 has tests, 2 has @cImport][strs test names].
 // Optional trailer for JVM (.scala/.sc/.groovy) results: [6][spock byte][strs packages][strs types][strs strings].
 // Optional trailer for JS/TS barrel/binding metadata: [7][flags: bit0 pure_barrel][re_exports][bindings].
 
 const (
 	codecVersion = 1
+	tagElixir    = 4
+	tagZig       = 5
 	tagJVM       = 6
 	tagJS        = 7
 )
@@ -39,9 +42,9 @@ var kinds = []model.ImportKind{
 	model.ImportRbFixturesAll, model.ImportRbLoadPath,
 	model.ImportDartImport, model.ImportDartExport, model.ImportDartPart, model.ImportDartString, model.ImportDartLoad,
 	model.ImportDartProcess,
-	model.ImportZigImport, model.ImportZigEmbed, model.ImportZigCInclude,
 	model.ImportElixirAlias, model.ImportElixirImport, model.ImportElixirRequire, model.ImportElixirUse,
 	model.ImportElixirRef, model.ImportElixirResource, model.ImportElixirDynamic,
+	model.ImportZigImport, model.ImportZigEmbed, model.ImportZigCInclude,
 }
 
 var kindIdx = func() map[model.ImportKind]byte {
@@ -133,32 +136,6 @@ func encode(r model.ScanResult) []byte {
 			b = appendStrings(b, ex.Names)
 		}
 	}
-	if z := r.Zig; z != nil {
-		b = append(b, 4)
-		var fl byte
-		if z.HasTests {
-			fl |= 1
-		}
-		if z.HasCImport {
-			fl |= 2
-		}
-		b = append(b, fl)
-		b = appendStrings(b, z.TestNames)
-	}
-	if ex := r.Elixir; ex != nil {
-		b = append(b, 5)
-		var fl byte
-		if ex.HasCompileEnv {
-			fl |= 1
-		}
-		b = append(b, fl)
-		b = appendStrings(b, ex.Modules)
-		b = binary.AppendUvarint(b, uint64(len(ex.Impls)))
-		for _, im := range ex.Impls {
-			b = appendStr(b, im.Protocol)
-			b = appendStr(b, im.For)
-		}
-	}
 	if j := r.JVM; j != nil {
 		b = append(b, tagJVM)
 		var spock byte
@@ -169,6 +146,27 @@ func encode(r model.ScanResult) []byte {
 		b = appendStrings(b, j.Packages)
 		b = appendStrings(b, j.Types)
 		b = appendStrings(b, j.Strings)
+	}
+	if ex := r.Elixir; ex != nil {
+		b = append(b, tagElixir)
+		b = appendStrings(b, ex.Modules)
+		b = binary.AppendUvarint(b, uint64(len(ex.Impls)))
+		for _, im := range ex.Impls {
+			b = appendStr(b, im.Protocol)
+			b = appendStr(b, im.For)
+		}
+	}
+	if z := r.Zig; z != nil {
+		b = append(b, tagZig)
+		var fl byte
+		if z.HasTests {
+			fl |= 1
+		}
+		if z.HasCImport {
+			fl |= 2
+		}
+		b = append(b, fl)
+		b = appendStrings(b, z.TestNames)
 	}
 	if js := r.JS; js != nil {
 		b = append(b, tagJS)
@@ -309,12 +307,12 @@ func decode(b []byte) (model.ScanResult, error) {
 			out.Go, err = decodeGo(r)
 		case tag == 3 && out.Dart == nil:
 			out.Dart, err = decodeDart(r)
-		case tag == 4 && out.Zig == nil:
-			out.Zig, err = decodeZig(r)
-		case tag == 5 && out.Elixir == nil:
-			out.Elixir, err = decodeElixir(r)
 		case tag == tagJVM && out.JVM == nil:
 			out.JVM, err = decodeJVM(r)
+		case tag == tagElixir && out.Elixir == nil:
+			out.Elixir, err = decodeElixir(r)
+		case tag == tagZig && out.Zig == nil:
+			out.Zig, err = decodeZig(r)
 		case tag == tagJS && out.JS == nil:
 			out.JS, err = decodeJS(r)
 		default:
@@ -339,18 +337,19 @@ func decodeDart(r *reader) (*model.DartScan, error) {
 	return d, r.err
 }
 
-func decodeZig(r *reader) (*model.ZigScan, error) {
-	fl := r.byte()
-	names := r.strs()
-	if r.err != nil {
-		return nil, r.err
+func decodeJVM(r *reader) (*model.JVMScan, error) {
+	spock := r.byte() != 0
+	j := &model.JVMScan{
+		SpockSpec: spock,
+		Packages:  r.strs(),
+		Types:     r.strs(),
+		Strings:   r.strs(),
 	}
-	return &model.ZigScan{HasTests: fl&1 != 0, HasCImport: fl&2 != 0, TestNames: names}, nil
+	return j, r.err
 }
 
 func decodeElixir(r *reader) (*model.ElixirScan, error) {
-	fl := r.byte()
-	ex := &model.ElixirScan{HasCompileEnv: fl&1 != 0, Modules: r.strs()}
+	ex := &model.ElixirScan{Modules: r.strs()}
 	n := r.uvarint()
 	if r.err != nil || n > uint64(len(r.b)) {
 		return nil, errCodec
@@ -361,15 +360,13 @@ func decodeElixir(r *reader) (*model.ElixirScan, error) {
 	return ex, r.err
 }
 
-func decodeJVM(r *reader) (*model.JVMScan, error) {
-	spock := r.byte() != 0
-	j := &model.JVMScan{
-		SpockSpec: spock,
-		Packages:  r.strs(),
-		Types:     r.strs(),
-		Strings:   r.strs(),
+func decodeZig(r *reader) (*model.ZigScan, error) {
+	fl := r.byte()
+	names := r.strs()
+	if r.err != nil {
+		return nil, r.err
 	}
-	return j, r.err
+	return &model.ZigScan{HasTests: fl&1 != 0, HasCImport: fl&2 != 0, TestNames: names}, nil
 }
 
 func decodeJS(r *reader) (*model.JSScan, error) {

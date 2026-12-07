@@ -22,9 +22,9 @@ bgraph selects Zig tests by test root target (or by whole project when `build.zi
 
 ## Test units
 
-- When `build.zig` declares literal `b.addTest(.{ .root_source_file = ... })` or `b.addTest(.{ .root_module = ... })` targets, each target produces one unit `zig:<project-dir>::test:<rel-root>` (for example `zig:.::test:src/math_test.zig` or `zig:packages/core::test:src/parser_test.zig`).
-- When a Zig project has no `addTest` declarations and no `test` build step in `build.zig`, bgraph discovers `.zig` files containing `test` blocks as standalone `zig-test` units.
-- When `build.zig` computes test targets dynamically, delegates test setup to an imported helper without statically resolved `addTest` calls, or fails lexical analysis, the project falls back to one opaque unit `zig:<project-dir>::all`.
+- When `build.zig` declares literal `b.addTest(.{ .root_source_file = ... })` or `b.addTest(.{ .root_module = ... })` targets, each root file produces one unit `zig:<project-dir>::test:<rel-root>` (for example `zig:.::test:src/math_test.zig` or `zig:packages/core::test:src/parser_test.zig`). `.root_module` may be a module variable, an inline `b.createModule(...)`, or an artifact's `exe.root_module` (the `zig init` template). Several `addTest` targets with the same root file are one unit that runs every step they are wired to. A root outside the project directory keeps a path relative to the project (`../shared/t.zig`).
+- When a Zig project has no `addTest` declarations and no `test` build step in `build.zig`, bgraph discovers `.zig` files containing `test` blocks as standalone `zig-test` units. If one of them (or a file it imports) uses a named module or a C import, which `zig test <file>` cannot provide, the project is opaque.
+- When `build.zig` computes test targets dynamically (a path other than a literal, `b.path("...")` or `.{ .path = "..." }`), delegates test setup to an imported helper, wires a test step to something other than a statically resolved `addTest` (an executable's run, `addSystemCommand`...), or fails lexical analysis, the project falls back to one opaque unit `zig:<project-dir>::all`.
 
 ## What a unit depends on
 
@@ -32,7 +32,8 @@ bgraph selects Zig tests by test root target (or by whole project when `build.zi
 - Named modules declared in `build.zig` (`b.addModule`, `b.createModule`, `addImport`, `.imports`, and local `b.dependency(...).module(...)` wired through `build.zig.zon` `.path`), plus `"root"` and `"build_options"`.
 - Files embedded with `@embedFile("...")` (relative paths and `build.zig` `addAnonymousImport`).
 - Local C headers referenced by `@cImport({ @cInclude("..."); })`, resolved relative to the file, project root, `addIncludePath(...)` directories, and header suffix matches within the project.
-- `build.zig`, `build.zig.zon`, helper `.zig` files imported by `build.zig`, and declared C source files.
+- `build.zig`, `build.zig.zon`, helper `.zig` files imported by `build.zig`, and declared C source files, its own and those of its local path dependencies.
+- `@import("root")` links to the test root. In a file no test reaches it links to the project's manifests rather than guessing `src/root.zig` or `src/main.zig`. `@import("x.zon")` is a file import.
 
 ## Changes to manifests, configuration and lockfiles
 
@@ -48,7 +49,8 @@ bgraph selects Zig tests by test root target (or by whole project when `build.zi
 
 - Non-literal `@import(expr)` reports `dynamic_import` scoped to the project's `.zig` files (`**/*.zig`), so unrelated non-Zig files in polyglot repositories do not trigger it.
 - Non-literal `@embedFile(expr)` reports `dynamic_import` scoped to the project directory.
-- Missing relative `.zig` files or unknown named modules not declared in `build.zig` / `build.zig.zon` report `unknown_import` scoped to `**/*.zig` in the project.
+- Missing relative `.zig` files or unknown named modules not declared in `build.zig` / `build.zig.zon` report `unknown_import` scoped to `**/*.zig` in the project. A file no test reaches does not report unknown named modules: its modules are bound by an artifact bgraph does not run.
+- A `build.zig.zon` `.path` dependency that is missing from the tree reports `unknown_import` scoped to that directory. One outside the repository is treated like a url/hash dependency (only a `build.zig.zon` change reaches it).
 - Non-standard C headers missing from the project or non-block `@cImport(expr)` report `unknown_import` / `dynamic_import` scoped to header extensions in the project.
 - Lexical errors (unterminated strings/chars, unbalanced brackets, binary files, oversized files) report `uncertain_scan` scoped to the project.
 
@@ -59,6 +61,7 @@ bgraph selects Zig tests by test root target (or by whole project when `build.zi
 - Standalone test roots without `build.zig` module/C-lib/option wiring run directly with `zig test <rel-file>`.
 - Test targets wired to a dedicated named step (for example `b.step("test-core", ...)`) run `zig build test-core`.
 - Targets wired to the default `test` step or opaque `::all` projects run `zig build test` (deduplicated per project).
+- `[runner_args]` (`zig-build`, `zig-test`, or `"zig-build@<dir>"`) go after the step or the file; `[runner_env]` goes into the command environment.
 
 ```sh
 # scope: graph
@@ -79,6 +82,7 @@ In a [`[[rule]]`](../configuration.md#rule), use a project directory, a test roo
 - Projects that construct test targets in helper functions, loops, or separate build modules fall back to `zig:<dir>::all` and run `zig build test`.
 - Multiple build-wired test targets sharing only the default `test` step deduplicate to one `zig build test` invocation.
 - `build.zig.zon` dependency hashes are currently classified at L0 (any semantic edit widens the Zig project and its local consumers).
+- A `zig test` root that the default `test` step also runs is not dropped when `zig build test` is selected for the same project, so it may run twice.
 - No dynamic layer exists for Zig yet.
 
 ## See also

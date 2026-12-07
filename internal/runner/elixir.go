@@ -8,23 +8,24 @@ import (
 	"github.com/qxbao/bgraph/internal/model"
 )
 
-// elixirCommands turns selected Elixir ExUnit test units into `mix test` commands, grouped by Mix project directory and runner setup
-// (run inside each project directory, e.g. `.` or `apps/core`, with paths relative to it):
-//   - conventional file units: `mix test <rel files...>`, split into batches when exceeding MaxArgChars;
-//   - whole-project units (opaque mix.exs) or files outside the project directory: whole-project `mix test`.
+// elixirCommands turns selected Elixir ExUnit test units into `mix test` commands, grouped by Mix project directory and
+// runner setup ([runner_args]/[runner_env]); each runs inside its project directory (e.g. `.` or `apps/core`), with paths
+// relative to it:
+//   - conventional file units: `mix test [runner_args] <rel files...>`, split into batches when exceeding MaxArgChars;
+//   - whole-project units (opaque mix.exs) or files outside the project directory: whole-project `mix test [runner_args]`.
+//
+// mix test has no pass-through: its options and the test paths share one command line, so runner_args go before the paths.
 func elixirCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) {
-	type grpKey struct{ dir, setup string }
+	type groupKey struct{ dir, setup string }
 	type group struct {
-		whole bool
-		files []string
-		rArgs []string
-		rEnv  []string
+		whole       bool
+		files       []string
+		rArgs, rEnv []string
 	}
-	groups := map[grpKey]*group{}
-	var keys []grpKey
+	groups := map[groupKey]*group{}
+	var keys []groupKey
 	for _, t := range tests {
-		dir := cleanProject(t.Project)
-		k := grpKey{dir, setupKey(t)}
+		k := groupKey{cleanProject(t.Project), setupKey(t)}
 		g := groups[k]
 		if g == nil {
 			g = &group{rArgs: t.RunnerArgs, rEnv: t.RunnerEnv}
@@ -40,7 +41,7 @@ func elixirCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 			files = []string{t.Unit}
 		}
 		for _, f := range files {
-			rel, ok := relTo(dir, f)
+			rel, ok := relTo(k.dir, f)
 			if !ok {
 				g.whole = true
 				continue
@@ -49,7 +50,7 @@ func elixirCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 		}
 	}
 	if !opt.failFast() {
-		slices.SortFunc(keys, func(a, b grpKey) int {
+		slices.SortFunc(keys, func(a, b groupKey) int {
 			if a.dir != b.dir {
 				return strings.Compare(a.dir, b.dir)
 			}
@@ -60,20 +61,18 @@ func elixirCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 	var notes []string
 	for _, k := range keys {
 		g := groups[k]
-		preDash, postDash := splitAtToken(g.rArgs, "--")
-		prefix := append([]string{"mix", "test"}, preDash...)
+		prefix := append([]string{"mix", "test"}, g.rArgs...)
 		if g.whole || len(g.files) == 0 {
 			cmds = append(cmds, Command{
 				Runner:  elixir.RunnerMix,
 				Project: k.dir,
-				Argv:    append(slices.Clone(prefix), postDash...),
-				Env:     slices.Clone(mergeEnv(g.rEnv)),
+				Argv:    slices.Clone(prefix),
+				Env:     mergeEnv(g.rEnv),
 				Note:    "the test file set is not known file by file (or a file lies outside the project): running the whole Mix project",
 			})
 			continue
 		}
-		paths := dedupeOrder(g.files, opt.failFast())
-		c, n := batchWith(elixir.RunnerMix, k.dir, prefix, paths, postDash, g.rEnv, maxArgs(opt))
+		c, n := batchWith(elixir.RunnerMix, k.dir, prefix, dedupeOrder(g.files, opt.failFast()), nil, g.rEnv, maxArgs(opt))
 		cmds = append(cmds, c...)
 		notes = append(notes, n...)
 	}

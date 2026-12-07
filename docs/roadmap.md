@@ -34,8 +34,8 @@ commit as the feature:
 | Swift (SwiftPM) | test target or package | – | – | [swift](ecosystems/swift.md) |
 | C and C++ (CMake/CTest, Meson) | registered test or build project | – | – | [C and C++](ecosystems/cpp.md) |
 | Dart / Flutter | test file | – | test files, per changed file or function/method body | [dart](ecosystems/dart.md) |
-| Zig | test root or project | – | – | [zig](ecosystems/zig.md) |
 | Elixir (Mix / ExUnit) | test file | mix.lock | test files, per changed file or `def`/`defp` body | [elixir](ecosystems/elixir.md) |
+| Zig | test root or project | – | – | [zig](ecosystems/zig.md) |
 
 ## New ecosystems
 

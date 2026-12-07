@@ -20,8 +20,7 @@ func TestCLIModernRunnersEndToEnd(t *testing.T) {
 	}
 	gitEnvFor(t)
 	root := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	isolateUserCache(t)
 
 	git(t, root, "init", "-q", "-b", "main")
 	git(t, root, "config", "core.autocrlf", "false")
@@ -136,8 +135,7 @@ func TestCLIInitZeroPlaceholderWriteForceAndAgent(t *testing.T) {
 	}
 	gitEnvFor(t)
 	root := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	isolateUserCache(t)
 
 	git(t, root, "init", "-q", "-b", "main")
 	git(t, root, "config", "core.autocrlf", "false")
