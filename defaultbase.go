@@ -2,7 +2,6 @@ package bgraph
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/qxbao/bgraph/internal/model"
@@ -11,15 +10,7 @@ import (
 // DefaultBase picks the default base for the CLI: the merge-base of HEAD with origin/HEAD, then origin/main, main, master.
 // Returns an error if no ref is usable (the caller should pass an empty Base → Select returns full/no_base, or report the error).
 func (ix *Index) DefaultBase(ctx context.Context) (string, error) {
-	for _, ref := range []string{"origin/HEAD", "origin/main", "main", "master"} {
-		if _, err := ix.repo.RevParse(ctx, ref); err != nil {
-			continue
-		}
-		if mb, err := ix.repo.MergeBase(ctx, "HEAD", ref); err == nil {
-			return mb, nil
-		}
-	}
-	return "", errors.New("no default base found (origin/HEAD, origin/main, main, master); use --base")
+	return ix.memo.defaultBase(ctx, ix.repo)
 }
 
 // StateDir returns the durable state directory of ix ("" when memory-only without StateDir).
@@ -64,7 +55,7 @@ func (ix *Index) AnalyzeRev(ctx context.Context, rev string) (AnalysisStats, err
 	start := time.Now()
 	var st AnalysisStats
 	if rev != "" {
-		oid, err := ix.repo.RevParse(ctx, rev)
+		oid, err := ix.memo.revParse(ctx, ix.repo, rev)
 		if err != nil {
 			return st, err
 		}
