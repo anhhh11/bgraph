@@ -210,7 +210,7 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 	if ch.Base == "" {
 		return noBase(in, "no base"), nil
 	}
-	base, err := ix.repo.RevParse(ctx, ch.Base)
+	base, err := ix.memo.revParse(ctx, ix.repo, ch.Base)
 	if err != nil {
 		msg := err.Error()
 		if sh, e2 := ix.repo.IsShallow(ctx); e2 == nil && sh {
@@ -220,7 +220,7 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 	}
 	in.Base = base
 	if ch.Worktree || ch.Head == "" {
-		change, wt, err := ix.repo.Snapshot(ctx, base)
+		change, wt, err := ix.memo.snapshot(ctx, ix.repo, base)
 		if err != nil {
 			return Selection{}, err
 		}
@@ -232,7 +232,7 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 			in.Changed = append(in.Changed, selector.Changed{Path: f.Path, Status: byte(f.Status), OldMode: f.OldMode, NewMode: f.NewMode})
 		}
 	} else {
-		head, err := ix.repo.RevParse(ctx, ch.Head)
+		head, err := ix.memo.revParse(ctx, ix.repo, ch.Head)
 		if err != nil {
 			return Selection{}, fmt.Errorf("head: %w", err)
 		}
@@ -275,26 +275,31 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 	return sel, nil
 }
 
-// prefetchTree prefetches cache-missing files of t, skipping commit-tree files whose ecosystem analyses are already cached in memo/disk.
+// prefetchTree prefetches cache-missing files of t, skipping files whose ecosystem analyses are already cached
+// (in memory or on disk for commit trees, and via pointer or per-ecosystem content digest for working trees).
 func (ix *Index) prefetchTree(ctx context.Context, t tree.Tree, rf *rules.File, ecos []eco.Ecosystem, rulesKey string) error {
-	if ct, ok := t.(*gitx.CommitTree); ok {
-		cached := ix.memo.cachedEcos(ct, ecos, rulesKey)
+	var cached map[string]bool
+	switch tr := t.(type) {
+	case *gitx.CommitTree:
+		cached = ix.memo.cachedEcos(tr, ecos, rulesKey)
+	case *gitx.WorkTree:
+		cached = ix.memo.cachedWorkTreeEcos(tr, ecos, rulesKey)
+	}
+	if len(cached) > 0 {
 		if len(cached) == len(ecos) {
 			return nil
 		}
-		if len(cached) > 0 {
-			files := withoutExcluded(ct.Files(), rf)
-			var need []string
-			for _, p := range files {
-				if scancache.NeedsPrefetch(p, cached) {
-					need = append(need, p)
-				}
+		files := withoutExcluded(t.Files(), rf)
+		var need []string
+		for _, p := range files {
+			if scancache.NeedsPrefetch(p, cached) {
+				need = append(need, p)
 			}
-			if len(need) == 0 {
-				return nil
-			}
-			return ix.cache.Prefetch(ctx, ct, need, 0)
 		}
+		if len(need) == 0 {
+			return nil
+		}
+		return ix.cache.Prefetch(ctx, t, need, 0)
 	}
 	return ix.cache.Prefetch(ctx, t, withoutExcluded(t.Files(), rf), 0)
 }

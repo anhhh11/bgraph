@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/qxbao/bgraph/internal/dynamic"
-	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/rules"
 )
 
@@ -92,7 +91,7 @@ func (ix *Index) RepoStatusFor(ctx context.Context, ecoFilter string) (RepoStatu
 		Warnings:   nonNilStrings(ix.Warnings()),
 	}
 
-	head, herr := ix.repo.RevParse(ctx, "HEAD")
+	head, herr := ix.memo.revParse(ctx, ix.repo, "HEAD")
 	if herr != nil {
 		if ctx.Err() != nil {
 			return st, ctx.Err()
@@ -141,7 +140,7 @@ func (ix *Index) RepoStatusFor(ctx context.Context, ecoFilter string) (RepoStatu
 	}
 
 	start := time.Now()
-	change, wt, err := ix.repo.Snapshot(ctx, head)
+	change, wt, err := ix.memo.snapshot(ctx, ix.repo, head)
 	if err != nil {
 		return st, err
 	}
@@ -170,20 +169,15 @@ func (ix *Index) RepoStatusFor(ctx context.Context, ecoFilter string) (RepoStatu
 		}
 	}
 
-	if err := ix.cache.Prefetch(ctx, wt, withoutExcluded(wt.Files(), rf), 0); err != nil {
+	ecos := Ecosystems(rf)
+	if err := ix.prefetchTree(ctx, wt, rf, ecos, rulesKey); err != nil {
 		return st, err
 	}
-	ecos := Ecosystems(rf)
-	analyses := make([]*eco.Analysis, 0, len(ecos))
-	for _, e := range ecos {
-		a, err := memoEco{Ecosystem: e, m: &ix.memo, rules: rulesKey}.Analyze(ctx, wt, ix.cache)
-		if err != nil {
-			ix.cache.Flush()
-			return st, err
-		}
-		analyses = append(analyses, a)
-	}
+	analyses, err := ix.analyzeEcos(ctx, wt, ecos, rulesKey)
 	ix.cache.Flush()
+	if err != nil {
+		return st, err
+	}
 
 	st.Stats.Files = len(wt.Files())
 	wtRecordableUnits := map[string]int{}
