@@ -402,3 +402,60 @@ func TestMethodsFormat(t *testing.T) {
 		}
 	}
 }
+
+// Review fixes of the line-shift rule: a shift below every method needs no method table, and moved load-time code keeps every
+// unit that loaded the file.
+func TestNarrowLineShiftLoadCodeAndNoTable(t *testing.T) {
+	base := with(nil)
+	ch := change("lib/cart.rb", model.RoleSource)
+
+	t.Run("trailing comment without method table narrows", func(t *testing.T) {
+		rs := records(base, "env")
+		for i := range rs {
+			delete(rs[i].Methods, "lib/cart.rb")
+		}
+		head := with(map[string]string{"lib/cart.rb": cartRb + "# trailing\n"})
+		s, why := run(t, head, rs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, nil, units)
+	})
+
+	t.Run("moved class-level code keeps every loader", func(t *testing.T) {
+		src := "class Cart\n  def total\n    1\n  end\n\n  SRC_LINE = __LINE__\n\n  def count\n    2\n  end\nend\n"
+		b := with(map[string]string{"lib/cart.rb": src})
+		h := with(map[string]string{"lib/cart.rb": strings.Replace(src, "    1\n", "    x = 1\n    x\n", 1)})
+		rs := records(b, "env")
+		rs[0].Methods["lib/cart.rb"] = "2-4:0,8-10:0" // no test ran a method at or below the shift
+		rs[1].Methods["lib/cart.rb"] = "2-4:0,8-10:0"
+		rs[2].Methods["lib/cart.rb"] = "2-4:0,8-10:0"
+		s0 := sel("lib/cart.rb")
+		changed, why := Guard(s0, []dynamic.Change{ch}, b, h)
+		if why != "" {
+			t.Fatal(why)
+		}
+		if len(changed) != 1 || changed[0].LoadLine != 6 {
+			t.Fatalf("changed %+v, want LoadLine 6", changed)
+		}
+		s := Narrow(s0, Params{Env: "env", Records: rs, Base: b, UnitEco: unitEco(), Changed: changed})
+		expect(t, s, units, nil)
+		if !strings.Contains(s.Tests[0].Dynamic, "code that runs when the file loads (lib/cart.rb:6)") {
+			t.Errorf("note %q", s.Tests[0].Dynamic)
+		}
+	})
+
+	t.Run("only end lines below the shift: methods decide", func(t *testing.T) {
+		src := "class Cart\n  attr_reader :x\n\n  def total\n    1\n  end\n\n  private\n\n  def count\n    2\n  end\nend\n"
+		below, load, ok := ShiftedCode([]byte(src), 5)
+		if !ok || !below || load != 0 {
+			t.Fatalf("ShiftedCode(5) = %v %d %v, want true 0 true", below, load, ok)
+		}
+		if _, load, _ := ShiftedCode([]byte(src), 1); load != 2 {
+			t.Fatalf("ShiftedCode(1) load = %d, want 2 (attr_reader)", load)
+		}
+		if below, load, _ := ShiftedCode([]byte(src), 13); below || load != 0 {
+			t.Fatalf("ShiftedCode(13) = %v %d, want false 0", below, load)
+		}
+	})
+}

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	rbscan "github.com/qxbao/bgraph/internal/scan/ruby"
@@ -60,11 +61,12 @@ type method struct {
 
 // rbFile is the guard's view of one version of a file.
 type rbFile struct {
-	lines   []int          // keyed lines, ascending
-	keys    map[int]string // line -> key
-	methods []*method      // in source order
-	magic   []string       // magic comment lines and the shebang
-	data    []byte         // the __END__ line and everything after it (nil: none)
+	lines   []int            // keyed lines, ascending
+	keys    map[int]string   // line -> key
+	words   map[int][]string // line -> token texts (identifiers, keywords, operators...), for ShiftedCode
+	methods []*method        // in source order
+	magic   []string         // magic comment lines and the shebang
+	data    []byte           // the __END__ line and everything after it (nil: none)
 }
 
 var magicComment = regexp.MustCompile(`(?i)^\s*#.*\b(?:frozen[-_]string[-_]literal|(?:en)?coding|warn[-_]indent|warn[-_]past[-_]scope|shareable[-_]constant[-_]value)\s*[:=]`)
@@ -82,7 +84,7 @@ func parseRuby(src []byte) (*rbFile, string) {
 	if why != "" {
 		return nil, "the lexer cannot read the file with certainty (" + why + ")"
 	}
-	f := &rbFile{keys: map[int]string{}}
+	f := &rbFile{keys: map[int]string{}, words: map[int][]string{}}
 	if data >= 0 {
 		f.data = src[data:]
 	}
@@ -111,6 +113,7 @@ func parseRuby(src []byte) (*rbFile, string) {
 			f.lines = append(f.lines, t.Line)
 		}
 		f.keys[t.Line] = sb.String()
+		f.words[t.Line] = append(f.words[t.Line], t.Text)
 	}
 	if why := f.structure(toks); why != "" {
 		return nil, why
@@ -489,4 +492,58 @@ func lineShift(base, head []byte) (bool, int) {
 		}
 	}
 	return false, 0
+}
+
+// ShiftedCode looks at the base version of a Ruby file whose change moves line numbers from base line first on (BodyGuard's
+// shift). methodBelow: a method defined by `def` ends at or after first (or starts there), so a unit that ran it may observe
+// its moved lines (backtraces, caller_locations); a unit's method table can then judge it. loadLine: the first line at or after
+// first holding code that runs when the file loads (class or module level statements, macros and their blocks, constants),
+// 0 when none: its line numbers (__LINE__, caller_locations, blocks given to class-level macros) change for every unit that
+// loaded the file, which a method table cannot judge. Lines that only close a block (`end`), open a class or module, or are a
+// bare access modifier are not counted. ok is false when the base cannot be parsed.
+func ShiftedCode(base []byte, first int) (methodBelow bool, loadLine int, ok bool) {
+	f, why := parseRuby(base)
+	if why != "" {
+		return false, 0, false
+	}
+	for _, m := range f.methods {
+		if max(m.start, m.sigEnd, m.end) >= first {
+			methodBelow = true
+			break
+		}
+	}
+	for _, l := range f.lines {
+		if l < first {
+			continue
+		}
+		skip := false
+		for _, m := range f.methods {
+			if l >= m.start && l <= m.sigEnd || l == m.end || (!m.endless && m.outer && l > m.sigEnd && l < m.end) {
+				skip = true
+				break
+			}
+		}
+		if skip || structuralLine(f.words[l]) {
+			continue
+		}
+		return methodBelow, l, true
+	}
+	return methodBelow, 0, true
+}
+
+// structuralLine reports whether a line's tokens only close a block, open a class or module, or set the default visibility:
+// moving such a line changes nothing a test can observe.
+func structuralLine(w []string) bool {
+	switch {
+	case len(w) == 0:
+		return true
+	case len(w) == 1:
+		switch w[0] {
+		case "end", "private", "protected", "public", "module_function":
+			return true
+		}
+	case w[0] == "end" && len(w) == 2 && w[1] == ";":
+		return true
+	}
+	return (w[0] == "class" || w[0] == "module") && !slices.Contains(w, ";")
 }

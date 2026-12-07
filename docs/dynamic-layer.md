@@ -970,6 +970,11 @@ Per selection; any refusal keeps the static selection with a `dynamic_skipped` w
    a different number of base and head lines — or the diff is approximate (edit distance over 1,000) — every unit that
    executed a method of that file ending at or after the first such hunk (`m.End >= first && m.Count > 0`) is kept
    (`__LINE__`, `caller` / backtrace line numbers and `Method#source_location` of executed methods would differ).
+   When the base file has code that runs at load time at or after the first such hunk (class- or module-level
+   statements, constants, `attr_*`, macros and the blocks given to them; lines that only close a block, open a class
+   or module, or hold a bare `private` / `protected` / `public` / `module_function` do not count), every unit that
+   loaded the file is kept: that code ran for each of them and its line numbers moved. A shift below every method and
+   every such line needs no method table (a trailing comment narrows a unit whose record has none for the file).
 
 ### 10.3 Records
 
@@ -1041,7 +1046,8 @@ why. A lockfile change in the diff is refused by [10.2](#102-guards) anyway.
 
 ### 10.6 Residual risks (accepted)
 
-- `Method#source_location` of uncalled methods below a line shift (the line-shift rule looks at executed methods only),
+- `Method#source_location` of uncalled methods below a line shift (the line-shift rule looks at executed methods and
+  load-time code only), and `Module#const_source_location` of a class or module whose opening line moved,
   and reading a method's source through `RubyVM::AbstractSyntaxTree` without a hooked file read.
 - Global state shared by test files that run in the same process (as for the static layer).
 - Code reached through `TracePoint`, `ObjectSpace`, `method_missing` or `send` is covered as long as it runs a method
