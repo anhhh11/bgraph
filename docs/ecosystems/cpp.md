@@ -49,8 +49,9 @@ and the in-repository targets linked into it. The selector also accounts for inp
 ## Unresolved and uncertain imports
 
 C and C++ headers can be selected by compiler flags, generated on demand, and referenced through macros. When bgraph
-cannot establish the dependency from its static inputs, it widens the selection. Literal include names depend on all
-matching repository header basenames across search paths. Macro includes, assembly, and recognized native file or
+cannot establish the dependency from its static inputs, it widens the selection. Literal include names depend on
+matching repository headers across search paths: multi-segment includes (`#include "a/b.h"`) match by path suffix, while
+bare includes (`#include "b.h"`) match by basename. Macro includes, assembly, and recognized native file or
 process APIs can make repository-wide changes reach the source and its dependent tests.
 
 ## Running the selection

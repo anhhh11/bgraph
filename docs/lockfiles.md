@@ -79,6 +79,17 @@ Effect of a changed closure:
   that may be a pytest plugin (or that such a package depends on) selects every project, and a project with an import
   that no package of its closure (or of the root's) provides by name is selected. See
   [Python](ecosystems/python.md#lockfiles-at-level-l1).
+- **Ruby (`Gemfile.lock`, `gems.locked`).** Each project (`PATH` subproject / gemspec directory and the root `Gemfile`
+  directory) has its resolved `GEM`, `GIT`, and `PATH` dependency closure compared across base and head. Unchanged
+  `PATH` subprojects select nothing; changes to `PLATFORMS`, `RUBY VERSION`, `BUNDLED WITH`, or unparseable lockfiles
+  fall back to L0.
+- **.NET (`packages.lock.json`, `<Project>.packages.lock.json`).** Both NuGet lockfile v1 and v2 are parsed into
+  per-target-framework (`TFM`) dependency DAGs; a project is widened (`module`, `lock_changed`) only when its resolved
+  package closure changed on at least one TFM, and downstream `<ProjectReference>` dependents follow through its seeded
+  project node.
+- **Elixir (`mix.lock`).** Hex and Git entries in `mix.lock` are joined with the dependency graph of the Mix project (or
+  umbrella children via `in_umbrella: true` and `path:` dependencies) so unaffected sibling umbrella apps select
+  nothing; opaque `mix.exs` manifests or parse errors fall back to L0.
 
 An unchanged closure selects nothing: a lockfile edit that only touches other projects costs nothing.
 
@@ -174,6 +185,11 @@ L2 falls back to L1 for the project when any of these holds:
 - the project has an undeclared import of a changed package.
 
 The widening detail says `L2 not applicable: <why>` when it falls back.
+
+**Python (`uv.lock`).** At L2, pure-Python registry wheel bumps (`*-none-any.whl`) are narrowed to the tests that
+transitively import the changed distribution's top-level module via `<pyext:top>` virtual nodes. Any editable, `path`,
+`git`, `sdist`, or native/platform wheel change, any changed pytest plugin or toolchain package, any project with a
+dynamic import site, or any package whose distribution-to-import mapping is unknown falls back to L1 for that project.
 
 ## How the levels were validated
 

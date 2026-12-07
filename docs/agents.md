@@ -21,7 +21,7 @@ claude mcp add bgraph -- bgraph mcp --root .
 | Guidance block | `CLAUDE.md` and/or `AGENTS.md` (see targets) | always |
 | `bgraph-test` skill | `.claude/skills/bgraph-test/SKILL.md`, `.agents/skills/bgraph-test/SKILL.md` | `--skill` |
 | PostToolUse hook | `.claude/settings.local.json` (Claude Code), `.codex/hooks.json` (Codex) | `--hook` |
-| MCP server entry | `.mcp.json` (`{"command": "bgraph", "args": ["mcp"]}`) | `--mcp` |
+| MCP server entry | `.mcp.json` (Claude Code), `.cursor/mcp.json` (Cursor), `.vscode/mcp.json` (VS Code), `.codex/config.toml` (Codex) | `--mcp[=auto\|all\|claude,cursor,vscode,codex]` / `--mcp-target` |
 
 **Targets.** `--target claude` writes `CLAUDE.md` (Claude Code), `--target agents` writes `AGENTS.md` (Codex, Cursor,
 Antigravity, opencode and other agents that read it). The default, `auto`, updates whichever of the two exist, and both
@@ -53,8 +53,11 @@ one. Both agents share the hook protocol, so one command serves both:
   after the user approves it once (`/hooks` in the Codex TUI; `codex exec --dangerously-bypass-hook-trust` skips the
   approval for one run).
 
-Every step is idempotent: a second `install` reports each file `unchanged`. JSON files keep their content but are
-re-indented. `--json` prints the changes as JSON.
+Every step is idempotent: a second `install` reports each file `unchanged`, and unreferenced agent configuration files
+(`.mcp.json`, `.claude/settings*.json`, `.codex/{hooks.json,config.toml}`, `.cursor/mcp.json`, `.vscode/mcp.json`) are
+classified as harmless so local untracked hooks or MCP files never widen working-tree selections (any repository whose
+tests explicitly import or read those files stays 100% fail-closed). JSON files keep their content and user-customized
+`bgraph` entries untouched. `--json` prints the changes as JSON.
 
 ### Why this shape
 
@@ -70,22 +73,24 @@ replaces *which* tests, at a moment the agent has already chosen.
 ## MCP server and tools
 
 ```sh
-bgraph mcp [--root DIR] [--state-dir DIR] [--text-only] [--ops-log FILE] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
+bgraph mcp [--root DIR] [--state-dir DIR] [--remote[=ADDR]] [--local-fallback] [--text-only] [--ops-log FILE] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env]
 ```
 
 `bgraph mcp` serves seven read-only tools over stdio, keeping one `*bgraph.Index` open for the session so the scan cache,
-analysis memo and dynamic-layer interpreter probes stay warm. Durable cache warnings (`ix.Warnings()`) are surfaced in
+racy-safe working-tree analysis memo and dynamic-layer interpreter probes stay warm (or proxying to a shared cross-OS
+`bgraph serve` background daemon when `--remote` is passed, with automatic `--local-fallback` when the daemon is not
+running). Durable cache warnings (`ix.Warnings()`) are surfaced in
 `notes` across tool responses. The server instructions tell the agent to call `impact_preview` before editing manifests,
 configs or shared modules, to call `test_commands` after editing code and run what it returns, to treat `scope: full` as
 "run the whole suite", and to read the `widening` section.
 
 | Tool | Arguments | When an agent uses it |
 |---|---|---|
-| `impact_preview` | `files?`, `status?`, `changes?`, `rev?`, `order?`, `dynamic?`, `full_threshold?`, `limit?`, `compact?`, `budget_tokens?`, `text_only?` | before editing manifests, configs, lockfiles or shared files: simulate true fail-closed `scope`, `risk` (`UNKNOWN\|HIGH\|MEDIUM\|LOW`), `blast_share`, `widening`, bottleneck `hubs` and preview `commands` without touching disk |
-| `test_commands` | `base?`, `head?`, `previously_failed?`, `exclude?`, `order?`, `list_dir?`, `full_threshold?`, `build_dir?`, `build_config?`, `limit?`, `dynamic?`, `text_only?` | after a change: the shell lines that run the affected tests (never truncated; `order="fail_fast"` runs previously-failed and 1-hop `RTP_add` tests first) |
-| `affected_tests` | `base?`, `head?`, `previously_failed?`, `exclude?`, `order?`, `limit?`, `dynamic?`, `compact?`, `budget_tokens?`, `text_only?` | the selection itself: tests (with reasons unless `compact=true`), widenings, warnings, narrowed units |
+| `impact_preview` | `files?`, `status?`, `changes?`, `rev?`, `order?`, `dynamic?`, `full_threshold?`, `no_runner_args?`, `limit?`, `compact?`, `budget_tokens?`, `text_only?` | before editing manifests, configs, lockfiles or shared files: simulate true fail-closed `scope`, `risk` (`UNKNOWN\|HIGH\|MEDIUM\|LOW`), `blast_share`, `widening`, bottleneck `hubs` and preview `commands` without touching disk |
+| `test_commands` | `base?`, `head?`, `previously_failed?`, `exclude?`, `order?`, `list_dir?`, `full_threshold?`, `build_dir?`, `build_config?`, `rust_runner?`, `no_runner_args?`, `reuse_passed?`, `limit?`, `dynamic?`, `text_only?` | after a change: the shell lines that run the affected tests (never truncated; `order="fail_fast"` runs previously-failed and 1-hop `RTP_add` tests first) |
+| `affected_tests` | `base?`, `head?`, `previously_failed?`, `exclude?`, `order?`, `reuse_passed?`, `limit?`, `dynamic?`, `compact?`, `budget_tokens?`, `text_only?` | the selection itself: tests (with reasons unless `compact=true`), widenings, warnings, narrowed units, `cached_passed` |
 | `dependents_of` | `files`, `rev?`, `limit?`, `compact?`, `budget_tokens?`, `text_only?` | before changing a source file: direct file-graph dependents, `risk`, and unresolved imports in scope |
-| `explain_selection` | `target`, `base?`, `head?`, `previously_failed?`, `exclude?`, `limit?`, `dynamic?`, `text_only?` | why a test unit is, or is not, selected, or where a changed file leads |
+| `explain_selection` | `target`, `base?`, `head?`, `previously_failed?`, `exclude?`, `reuse_passed?`, `limit?`, `dynamic?`, `text_only?` | why a test unit is, or is not, selected, or where a changed file leads |
 | `unresolved_imports` | `rev?`, `class?`, `path_prefix?`, `limit?`, `text_only?` | inspect unresolved or dynamic imports, widening scopes, `by_class` counts and ready-to-paste `bgraph.toml` `[[rule]]` / `[[config]]` / `[[dynamic]]` suggestions |
 | `repo_status` | `eco?`, `text_only?` | check repository health: `HEAD`, `default_base`, `bgraph.toml` validity, graph stats, detected ecosystems/runners, cache warnings and dynamic record stores |
 
@@ -104,8 +109,8 @@ Everything above is a library, for tools that drive agents themselves (an orches
 packages, so a host that runs its own MCP server does not depend on the MCP SDK:
 
 - [`github.com/qxbao/bgraph/agent`](https://pkg.go.dev/github.com/qxbao/bgraph/agent), no MCP dependency:
-  - `NewTools(ix)` returns the tools as typed calls (`Affected`, `TestCommands`, `Dependents`, `Explain`, `Unresolved`,
-    `RepoStatus`). Each result has a `Text()` summary for the agent.
+  - `NewTools(ix)` returns the tools as typed calls (`ImpactPreview`, `Affected`, `TestCommands`, `Dependents`, `Explain`,
+    `Unresolved`, `RepoStatus`). Each result has a `Text()` summary for the agent.
   - `Specs()` returns each tool's name, description and JSON schemas. `Tools.Call(ctx, name, args)` decodes JSON
     arguments and dispatches, so any MCP server can serve the same tools.
   - `Instructions`, `Block()` and `Skill()` are the guidance texts. `UpsertBlock` and `RemoveBlock` manage the marked
