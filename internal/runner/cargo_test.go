@@ -195,4 +195,22 @@ func TestCargoNextestAndKindDocFailClosed(t *testing.T) {
 		pWithCfg.Commands[1].Runner != "cargo" || pWithCfg.Commands[1].Argv[len(pWithCfg.Commands[1].Argv)-1] != "--doc" {
 		t.Fatalf("expected nextest + cargo test --doc with nextest.toml, got %+v", pWithCfg.Commands)
 	}
+
+	// Unsafe characters (space, backslash, quote, filterset operator) in ClassFilter names must be rejected by
+	// nextestFilterExpr and fall back fail-closed to running the whole target.
+	for _, unsafeFn := range []string{"mod::test with space", `mod::back\slash`, "mod::quote'x", "mod::pipe|inj"} {
+		if expr, ok := nextestFilterExpr([]string{unsafeFn}); ok {
+			t.Fatalf("nextestFilterExpr(%q) unexpectedly succeeded with %q", unsafeFn, expr)
+		}
+		u := cargoUnit("crates/foo::lib", "crates/foo", "foo")
+		u.ClassFilter = true
+		u.Classes = []string{unsafeFn}
+		pUnsafe, err := Commands(model.Selection{Scope: model.TierGraph, Tests: []model.SelectedTest{u}}, Options{RustRunner: "nextest"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pUnsafe.Commands) != 1 || !reflect.DeepEqual(pUnsafe.Commands[0].Argv, []string{"cargo", "nextest", "run", "-p", "foo", "--lib"}) {
+			t.Fatalf("unsafe function %q did not fall back to whole target: %+v", unsafeFn, pUnsafe.Commands)
+		}
+	}
 }

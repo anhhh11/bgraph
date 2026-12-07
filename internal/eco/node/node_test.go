@@ -190,4 +190,75 @@ func TestBunRunnerDetectionAndBuiltins(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("bunfig_classify_toplevel_extensionless_and_failclosed_preload", func(t *testing.T) {
+		baseTree := tree.NewMapTree(map[string]string{
+			"packages/b/package.json": `{"name":"b"}`,
+			"packages/b/bunfig.toml":  "preload = [\"./top-setup\"]\n[test]\npreload = [\"./dir-setup\"]\n",
+		})
+		headWithoutBunfig := tree.NewMapTree(map[string]string{
+			"packages/b/package.json":       `{"name":"b"}`,
+			"packages/b/top-setup.ts":       `export const top = 1;`,
+			"packages/b/dir-setup/index.ts": `export const dir = 2;`,
+			"packages/b/src/a.test.ts":      `import { test } from "bun:test"; test("a", () => {});`,
+		})
+		e := New(nil)
+		aHead, err := e.Analyze(t.Context(), headWithoutBunfig, scancache.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Deleting bunfig.toml (absent from head tc.files) must still classify as test_config_changed scoped to packages/b.
+		ws, ok := e.ClassifyChange("packages/b/bunfig.toml", baseTree, headWithoutBunfig, aHead)
+		if !ok || len(ws) != 1 || ws[0].Reason != model.ReasonTestConfig || ws[0].Tier != model.TierModule || ws[0].Scope != "packages/b" {
+			t.Fatalf("ClassifyChange(deleted bunfig.toml) = (%+v, %v), want TierModule test_config_changed@packages/b", ws, ok)
+		}
+
+		// Top-level preload + extensionless & index preload resolution.
+		withPreloads := tree.NewMapTree(map[string]string{
+			"package.json":       `{"name":"b","devDependencies":{"happy-dom":"^15.0.0"}}`,
+			"bunfig.toml":        "preload = [\"./top-setup\", \"happy-dom\"]\n[test]\npreload = [\"./dir-setup\"]\n",
+			"top-setup.ts":       `export const top = 1;`,
+			"dir-setup/index.ts": `export const dir = 2;`,
+			"src/a.test.ts":      `test("a", () => {});`,
+		})
+		aPre, err := e.Analyze(t.Context(), withPreloads, scancache.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(aPre.Unresolved) != 0 {
+			t.Fatalf("expected 0 unresolved for resolved preloads, got %+v", aPre.Unresolved)
+		}
+		for _, wantPre := range []string{"top-setup.ts", "dir-setup/index.ts"} {
+			found := false
+			for _, ed := range aPre.Edges {
+				if ed.From == "src/a.test.ts" && ed.To == wantPre && ed.Kind == model.EdgeImplicit {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("missing implicit edge to %s: %+v", wantPre, aPre.Edges)
+			}
+		}
+
+		// Unresolvable relative preload fails closed via config_is_code widening.
+		missingPreload := tree.NewMapTree(map[string]string{
+			"package.json":  `{"name":"b"}`,
+			"bunfig.toml":   "[test]\npreload = [\"./does-not-exist\"]\n",
+			"src/a.test.ts": `test("a", () => {});`,
+		})
+		aMiss, err := e.Analyze(t.Context(), missingPreload, scancache.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawOpaque := false
+		for _, u := range aMiss.Unresolved {
+			if strings.Contains(u.Detail, model.ReasonConfigIsCode+": bunfig.toml: preload") && u.ScopeTier == model.TierModule {
+				sawOpaque = true
+			}
+		}
+		if !sawOpaque {
+			t.Fatalf("expected fail-closed config_is_code unresolved for missing preload, got %+v", aMiss.Unresolved)
+		}
+	})
 }

@@ -90,7 +90,7 @@ func configKind(p string) string {
 	switch base {
 	case ".babelrc", ".babelrc.json", ".babelrc.js", ".babelrc.cjs", ".swcrc", ".mocharc", ".mocharc.json", ".mocharc.yml", ".mocharc.yaml", ".mocharc.js", ".mocharc.cjs",
 		"vitest.workspace.ts", "vitest.workspace.js", "vitest.workspace.json", ".c8rc", ".c8rc.json", ".nycrc", ".nycrc.json", "jest.preset.js", "jest-preset.js",
-		"node.config.json", ".browserslistrc", "browserslist":
+		"node.config.json", "bunfig.toml", ".browserslistrc", "browserslist":
 		return base
 	}
 	return ""

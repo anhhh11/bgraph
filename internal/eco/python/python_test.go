@@ -169,4 +169,30 @@ func TestUnittestRunnerDetection(t *testing.T) {
 			t.Fatalf("expected RunnerPytest when pytest is declared, got %+v", a.Tests)
 		}
 	})
+
+	t.Run("requirements_subdir_pytest_and_sibling_conftest_isolation", func(t *testing.T) {
+		// pytest declared in requirements/test.txt under root project "." must keep RunnerPytest.
+		aReq := analyze(t, map[string]string{
+			"requirements/test.txt": "pytest>=8.0\n",
+			"tests/test_legacy.py":  "import unittest\nclass Legacy(unittest.TestCase): pass\n",
+		})
+		if len(aReq.Tests) != 1 || aReq.Tests[0].Runner != RunnerPytest {
+			t.Fatalf("expected RunnerPytest when requirements/test.txt declares pytest, got %+v", aReq.Tests)
+		}
+
+		// A conftest.py inside a separate nested subproject must not force root "." unittest tests onto pytest.
+		aSub := analyze(t, map[string]string{
+			"tests/test_root.py":    "import unittest\nclass RootCase(unittest.TestCase): pass\n",
+			"sub/pyproject.toml":    "[project]\nname = 'sub'\n",
+			"sub/tests/conftest.py": "pass\n",
+			"sub/tests/test_sub.py": "def test_s(): assert True\n",
+		})
+		got := map[string]string{}
+		for _, u := range aSub.Tests {
+			got[u.ID] = u.Runner
+		}
+		if got["tests/test_root.py"] != RunnerUnittest || got["sub/tests/test_sub.py"] != RunnerPytest {
+			t.Fatalf("unexpected runners with sibling conftest: %v", got)
+		}
+	})
 }

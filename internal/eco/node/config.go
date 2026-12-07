@@ -129,7 +129,7 @@ var resolutionKeys = []string{"moduleNameMapper", "alias", "modulePaths", "modul
 var strLit = regexp.MustCompile(`'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|` + "`([^`$\\\\]*)`")
 
 // readTestConfig reads the runner config files cfgFiles of project dir (and the "jest" key in package.json).
-func readTestConfig(t tree.Tree, dir string, pkgJest []byte, cfgFiles []string) testConfig {
+func readTestConfig(t tree.Tree, dir string, pkgs map[string]*pkgInfo, workspaces map[string]string, pkgJest []byte, cfgFiles []string) testConfig {
 	var tc testConfig
 	type item struct {
 		path      string
@@ -156,7 +156,7 @@ func readTestConfig(t tree.Tree, dir string, pkgJest []byte, cfgFiles []string) 
 		}
 		tc.files = append(tc.files, p)
 		if path.Base(p) == "bunfig.toml" {
-			tc.readBunfig(t, dir, p, b)
+			tc.readBunfig(t, dir, p, b, pkgs, workspaces)
 			continue
 		}
 		src := string(b)
@@ -173,51 +173,177 @@ func readTestConfig(t tree.Tree, dir string, pkgJest []byte, cfgFiles []string) 
 
 var bunTestSectionRe = regexp.MustCompile(`(?m)^\s*\[test(?:\s*\]|\.)`)
 
-func (tc *testConfig) readBunfig(t tree.Tree, dir, file string, raw []byte) {
+var bunPreloadExts = []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"}
+
+var bunPreloadExtSubs = map[string][]string{
+	".js":  {".ts", ".tsx"},
+	".jsx": {".tsx"},
+	".mjs": {".mts"},
+	".cjs": {".cts"},
+}
+
+func (tc *testConfig) readBunfig(t tree.Tree, dir, file string, raw []byte, pkgs map[string]*pkgInfo, workspaces map[string]string) {
 	var doc map[string]any
 	if err := toml.Unmarshal(raw, &doc); err != nil {
 		if bunTestSectionRe.Match(raw) {
 			tc.hasBunTest = true
-			tc.opaque = append(tc.opaque, file+": test")
 		}
+		tc.opaque = append(tc.opaque, file+": "+err.Error())
 		return
 	}
-	tv, hasTest := doc["test"]
-	if !hasTest {
-		return
-	}
-	tc.hasBunTest = true
-	rc := runnerCfg{file: file, runner: "bun", configDir: path.Dir(file)}
-	if tm, ok := tv.(map[string]any); ok {
-		if rootStr, ok := tm["root"].(string); ok && rootStr != "" {
-			td := path.Clean(path.Join(path.Dir(file), strings.ReplaceAll(rootStr, "\\", "/")))
-			if td != ".." && !strings.HasPrefix(td, "../") && !strings.HasPrefix(td, "/") {
-				rc.testDirs = append(rc.testDirs, td)
-			}
+
+	var preloads []string
+	preloadOpaque := false
+	collectPreloads := func(v any) {
+		if v == nil {
+			return
 		}
-		var preloads []string
-		switch pv := tm["preload"].(type) {
+		switch pv := v.(type) {
 		case string:
-			preloads = []string{pv}
+			preloads = append(preloads, pv)
 		case []any:
 			for _, elem := range pv {
 				if s, ok := elem.(string); ok {
 					preloads = append(preloads, s)
+				} else {
+					preloadOpaque = true
+				}
+			}
+		default:
+			preloadOpaque = true
+		}
+	}
+
+	// Bun loads both top-level `preload = [...]` and `[test].preload = [...]` before executing tests.
+	collectPreloads(doc["preload"])
+
+	tv, hasTest := doc["test"]
+	if hasTest {
+		tc.hasBunTest = true
+		rc := runnerCfg{file: file, runner: "bun", configDir: path.Dir(file)}
+		if tm, ok := tv.(map[string]any); ok {
+			if rootStr, ok := tm["root"].(string); ok && rootStr != "" {
+				td := path.Clean(path.Join(path.Dir(file), strings.ReplaceAll(rootStr, "\\", "/")))
+				if td != ".." && !strings.HasPrefix(td, "../") && !strings.HasPrefix(td, "/") {
+					rc.testDirs = append(rc.testDirs, td)
+				} else {
+					tc.opaque = append(tc.opaque, file+": test.root")
+				}
+			} else if _, hasRoot := tm["root"]; hasRoot {
+				tc.opaque = append(tc.opaque, file+": test.root")
+			}
+			collectPreloads(tm["preload"])
+		} else if tv != nil {
+			tc.opaque = append(tc.opaque, file+": test")
+		}
+		tc.runners = append(tc.runners, rc)
+	}
+
+	for _, s := range preloads {
+		if !tc.resolveBunPreload(t, dir, file, s, pkgs, workspaces) {
+			preloadOpaque = true
+		}
+	}
+	if preloadOpaque {
+		tc.opaque = append(tc.opaque, file+": preload")
+	}
+}
+
+func (tc *testConfig) resolveBunPreload(t tree.Tree, dir, file, s string, pkgs map[string]*pkgInfo, workspaces map[string]string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "node:") || strings.HasPrefix(s, "bun:") {
+		return true
+	}
+	norm := strings.ReplaceAll(s, "\\", "/")
+	if !strings.HasPrefix(norm, "/") && !strings.Contains(norm, ":") && !strings.ContainsAny(norm, "\n*?|^$") {
+		var matched []string
+		addMatch := func(p string) {
+			for _, m := range matched {
+				if m == p {
+					return
+				}
+			}
+			matched = append(matched, p)
+		}
+		bases := []string{path.Dir(file)}
+		if dir != path.Dir(file) {
+			bases = append(bases, dir)
+		}
+		for _, base := range bases {
+			c := path.Clean(path.Join(base, strings.ReplaceAll(norm, "<rootDir>", ".")))
+			if c == ".." || strings.HasPrefix(c, "../") || strings.HasPrefix(c, "/") {
+				continue
+			}
+			if t.Has(c) {
+				addMatch(c)
+			}
+			for _, ext := range bunPreloadExts {
+				if t.Has(c + ext) {
+					addMatch(c + ext)
+				}
+			}
+			if subs, ok := bunPreloadExtSubs[path.Ext(c)]; ok {
+				stem := strings.TrimSuffix(c, path.Ext(c))
+				for _, sub := range subs {
+					if t.Has(stem + sub) {
+						addMatch(stem + sub)
+					}
+				}
+			}
+			for _, ext := range bunPreloadExts {
+				if ext == ".json" {
+					continue
+				}
+				idx := path.Join(c, "index"+ext)
+				if t.Has(idx) {
+					addMatch(idx)
 				}
 			}
 		}
-		for _, s := range preloads {
-			for _, cand := range configPathCandidates(dir, file, s) {
-				if t.Has(cand) {
-					tc.implicit = append(tc.implicit, cand)
-					tc.preloads = append(tc.preloads, cand)
-				} else if t.IsDir(cand) && cand != "." && cand != dir {
-					tc.implicitGlobs = append(tc.implicitGlobs, escapeGlob(cand)+"/**")
-				}
+		if len(matched) > 0 {
+			for _, m := range matched {
+				tc.implicit = append(tc.implicit, m)
+				tc.preloads = append(tc.preloads, m)
+			}
+			return true
+		}
+	}
+
+	// Bare package specifier: check workspace packages first, then declared external dependencies.
+	if isBareSpec(norm) {
+		pkgName := barePkgName(norm)
+		if wsDir, ok := workspaces[pkgName]; ok && wsDir != "" {
+			if wsDir == "." {
+				return false // fail closed rather than silently missing root workspace files
+			}
+			tc.implicitGlobs = append(tc.implicitGlobs, escapeGlob(wsDir)+"/**")
+			return true
+		}
+		for d := dir; ; d = path.Dir(d) {
+			if pi, ok := pkgs[d]; ok && (pi.Dependencies[pkgName] != "" || pi.DevDependencies[pkgName] != "") {
+				return true
+			}
+			if d == "." || d == "/" || d == "" {
+				break
 			}
 		}
 	}
-	tc.runners = append(tc.runners, rc)
+	return false
+}
+
+func barePkgName(spec string) string {
+	if strings.HasPrefix(spec, "@") {
+		parts := strings.SplitN(spec, "/", 3)
+		if len(parts) >= 2 {
+			return parts[0] + "/" + parts[1]
+		}
+		return spec
+	}
+	name, _, _ := strings.Cut(spec, "/")
+	return name
 }
 
 func configRunnerName(file, strippedSrc, inherited string) string {

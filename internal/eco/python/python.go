@@ -254,12 +254,13 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 		}
 	}
 
-	// Per-project pytest declaration check (manifest/requirements in the project or an ancestor directory, plus pytest11 plugins).
+	// Per-project pytest declaration check (manifest/requirements owned by the project or an ancestor directory, plus pytest11 plugins).
 	allProjDirs := append([]string{"."}, markerDirs...)
 	for _, pd := range allProjDirs {
 		var pMeta []string
 		for _, m := range meta {
-			if eco.Within(pd, path.Dir(m)) {
+			mdir := path.Dir(m)
+			if b.project(mdir) == pd || eco.Within(pd, mdir) {
 				pMeta = append(pMeta, m)
 			}
 		}
@@ -657,7 +658,7 @@ func (b *builder) unitFor(p string, fileHasUnittest bool) *unitInfo {
 
 func (b *builder) hasConftestFor(dir, proj string) bool {
 	for cdir := range b.conftestDirs {
-		if eco.Within(dir, cdir) || eco.Within(cdir, proj) {
+		if eco.Within(dir, cdir) || b.project(cdir) == proj {
 			return true
 		}
 	}

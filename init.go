@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/qxbao/bgraph/internal/classify"
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/graph"
 	"github.com/qxbao/bgraph/internal/model"
@@ -129,7 +130,7 @@ func (ix *Index) Init(ctx context.Context, opt InitOptions) (InitReport, error) 
 		g = graph.Build(append(slices.Clip(analyses), eco.LinkAnalysis(wt))...)
 	}
 
-	excludes := detectArtifactExcludes(ix.repo.Root, wt, analyses, allProjects, dedupUnits)
+	excludes := detectArtifactExcludes(ix.repo.Root, wt, g, analyses, allProjects, dedupUnits)
 	nestedGlobal := ""
 	if countUniqueProjectDirs(allProjects) > 1 || len(allProjects) > 1 {
 		nestedGlobal = rules.NestedGlobalSubtree
@@ -196,7 +197,7 @@ func countUniqueProjectDirs(projects []eco.Project) int {
 	return len(seen)
 }
 
-func detectArtifactExcludes(root string, wt tree.Tree, analyses []*eco.Analysis, projects []eco.Project, units []model.TestUnit) []string {
+func detectArtifactExcludes(root string, wt tree.Tree, g *graph.Graph, analyses []*eco.Analysis, projects []eco.Project, units []model.TestUnit) []string {
 	bases := []string{"."}
 	for _, pr := range projects {
 		if pr.Dir != "" && pr.Dir != "." && !slices.Contains(bases, pr.Dir) {
@@ -205,9 +206,20 @@ func detectArtifactExcludes(root string, wt tree.Tree, analyses []*eco.Analysis,
 	}
 	sort.Strings(bases)
 
-	// Fail-closed guard: never exclude a directory that contains test units or files imported/referenced by analyzed code
-	// (excluding an imported source tree would stop scanning its transitive imports).
-	dirUsedByTestsOrGraph := func(dir string) bool {
+	var wtFiles []string
+	if wt != nil {
+		wtFiles = wt.Files()
+	}
+
+	// Fail-closed guard: never auto-exclude a directory that contains nested subprojects, test units, files depended on
+	// via direct or EdgePattern globs (g.HasDependents), global widening inputs (Dockerfile, Makefile, .env...),
+	// manifests/configs/lockfiles, or tracked source/script files (especially ambiguous directories such as `build/`).
+	dirUnsafeToExclude := func(dir, cand string) bool {
+		for _, pr := range projects {
+			if pr.Dir != "." && eco.Within(pr.Dir, dir) {
+				return true
+			}
+		}
 		for _, u := range units {
 			if doctorRuleTargetMatches(u, dir) {
 				return true
@@ -223,6 +235,29 @@ func detectArtifactExcludes(root string, wt tree.Tree, analyses []*eco.Analysis,
 				if eco.Within(ed.To, dir) || eco.Within(ed.From, dir) {
 					return true
 				}
+			}
+		}
+		for _, f := range wtFiles {
+			if !eco.Within(f, dir) {
+				continue
+			}
+			if g != nil {
+				if g.HasDependents(f) {
+					return true
+				}
+				switch g.Role(f) {
+				case model.RoleTest, model.RoleManifest, model.RoleConfig, model.RoleLock:
+					return true
+				}
+			}
+			if _, isGlob := classify.Global(f); isGlob {
+				return true
+			}
+			if cand == "build" && !classify.Harmless(f) {
+				return true
+			}
+			if isHandwrittenSourceOrScript(f) {
+				return true
 			}
 		}
 		return false
@@ -244,10 +279,10 @@ func detectArtifactExcludes(root string, wt tree.Tree, analyses []*eco.Analysis,
 			if base != "." {
 				rel = base + "/" + cand
 			}
-			if seen[rel] || !dirExists(rel) || dirUsedByTestsOrGraph(rel) {
+			if seen[rel] || !dirExists(rel) || dirUnsafeToExclude(rel, cand) {
 				continue
 			}
-			pat := rel + "/**"
+			pat := escapeInitGlob(rel) + "/**"
 			if pat == rules.FileName {
 				continue
 			}
@@ -257,6 +292,32 @@ func detectArtifactExcludes(root string, wt tree.Tree, analyses []*eco.Analysis,
 	}
 	sort.Strings(out)
 	return out
+}
+
+func isHandwrittenSourceOrScript(p string) bool {
+	if strings.HasSuffix(p, ".d.ts") || strings.HasSuffix(p, ".d.mts") || strings.HasSuffix(p, ".d.cts") {
+		return false
+	}
+	switch path.Ext(p) {
+	case ".go", ".rs", ".py", ".pyi", ".rb", ".rake", ".java", ".kt", ".kts", ".scala", ".groovy",
+		".cs", ".fs", ".vb", ".php", ".swift", ".zig", ".ex", ".exs", ".dart",
+		".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp",
+		".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte",
+		".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd":
+		return true
+	}
+	return false
+}
+
+func escapeInitGlob(s string) string {
+	var b strings.Builder
+	for _, c := range s {
+		if strings.ContainsRune(`*?[]{}\`, c) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
 }
 
 func hasNodeLockfileForL2(root string, wt tree.Tree) bool {
@@ -556,7 +617,7 @@ func buildZeroPlaceholderSnippet(wt tree.Tree, projects []eco.Project, units []m
 		baseDir := cleanOwnerDir(wt, projects, a.scopeDir, a.key.file)
 		loadGlob := "**/" + ext
 		if baseDir != "" && baseDir != "." {
-			loadGlob = baseDir + "/**/" + ext
+			loadGlob = escapeInitGlob(baseDir) + "/**/" + ext
 		}
 		var b strings.Builder
 		b.WriteString("[[dynamic]]\n")
@@ -569,14 +630,15 @@ func buildZeroPlaceholderSnippet(wt tree.Tree, projects []eco.Project, units []m
 		return b.String()
 	case "generated":
 		owner := a.key.file
+		escOwner := escapeInitGlob(owner)
 		outGlob := "dist/**"
 		srcGlob := "src/**"
 		if owner != "." {
-			outGlob = owner + "/dist/**"
+			outGlob = escOwner + "/dist/**"
 			if wt.IsDir(owner + "/src") {
-				srcGlob = owner + "/src/**"
+				srcGlob = escOwner + "/src/**"
 			} else {
-				srcGlob = owner + "/**"
+				srcGlob = escOwner + "/**"
 			}
 		} else if !wt.IsDir("src") {
 			srcGlob = "**/*"
@@ -584,15 +646,20 @@ func buildZeroPlaceholderSnippet(wt tree.Tree, projects []eco.Project, units []m
 		return fmt.Sprintf("[[generated]]\nowner = %s\noutputs = %s\nsources = %s",
 			tomlQuote(owner), tomlStringArray([]string{outGlob}), tomlStringArray([]string{srcGlob}))
 	case "rule":
+		escFile := escapeInitGlob(a.key.file)
 		target := realRuleTargetDir(projects, units, a.scopeDir, a.key.file)
 		if target == "" {
 			return fmt.Sprintf("[[rule]]\npaths = %s\naffects = \"all\"\nreason = %s",
-				tomlStringArray([]string{a.key.file}),
+				tomlStringArray([]string{escFile}),
 				tomlQuote("unresolved import in "+a.key.file+" requires full verification"))
 		}
+		targetExpr := target
+		if target != "." && strings.ContainsAny(target, `*?[]{}\`) {
+			targetExpr = escapeInitGlob(target) + "/**"
+		}
 		return fmt.Sprintf("[[rule]]\npaths = %s\naffects = %s\nreason = %s",
-			tomlStringArray([]string{a.key.file}),
-			tomlStringArray([]string{target}),
+			tomlStringArray([]string{escFile}),
+			tomlStringArray([]string{targetExpr}),
 			tomlQuote("scope unresolved imports in "+a.key.file+" to project "+target))
 	}
 	return ""

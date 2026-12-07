@@ -111,7 +111,7 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 	var aliases []resolve.Alias
 	for _, pr := range projDirs {
 		dir, pi := pr.Dir, pkgs[pr.Dir]
-		tc := readTestConfig(t, dir, pi.Jest, cfgByProj[dir])
+		tc := readTestConfig(t, dir, pkgs, workspaces, pi.Jest, cfgByProj[dir])
 		configs[dir] = tc
 		aliases = append(aliases, tc.aliases...)
 		for _, f := range tc.files {

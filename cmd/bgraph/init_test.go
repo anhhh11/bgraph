@@ -147,14 +147,15 @@ func TestCLIInitZeroPlaceholderWriteForceAndAgent(t *testing.T) {
 	write(t, root, ".config/nextest.toml", "[profile.default]\n")
 	write(t, root, "packages/web/package.json", `{"name":"@demo/web","devDependencies":{"vitest":"^2.0.0"}}`)
 	write(t, root, "packages/web/vitest.config.ts", "export default { resolve: { alias: computeAliases() } };\n")
-	write(t, root, "packages/web/src/app.ts", "import { ver } from '../../../build/meta';\nexport const ok = ver;\n")
-	write(t, root, "build/meta.ts", "export const ver = '1.0';\n")
+	write(t, root, "packages/web/src/app.ts", "export const fixtures = import.meta.glob('../../../coverage/*.json');\nexport const ok = true;\n")
+	write(t, root, "build/Dockerfile", "FROM scratch\n")
+	write(t, root, "coverage/sample.json", "{\"ok\":true}\n")
 	write(t, root, "packages/web/src/app.test.ts", "import { ok } from './app';\nconsole.log(ok);\n")
 	write(t, root, "packages/web/src/b.test.ts", "import { ok } from './app';\nconsole.log(ok);\n")
 
 	write(t, root, "packages/api/package.json", `{"name":"@demo/api","devDependencies":{"vitest":"^2.0.0"}}`)
-	write(t, root, "packages/api/src/dyn.ts", "export const load = (p: string) => import(p);\n")
-	write(t, root, "packages/api/src/api.test.ts", "import { load } from './dyn';\nvoid load;\n")
+	write(t, root, "packages/api/routes/[id]/[...slug]/dyn.ts", "export const load = (p: string) => import(p);\n")
+	write(t, root, "packages/api/src/api.test.ts", "import { load } from '../routes/[id]/[...slug]/dyn';\nvoid load;\n")
 
 	write(t, root, "services/py/pyproject.toml", "[project]\nname = \"pysvc\"\nversion = \"0.1.0\"\n[dependency-groups]\ndev = [\"pytest>=8.0\"]\n")
 	write(t, root, "services/py/loader.py", "import importlib\n\ndef plug(name):\n    return importlib.import_module(name)\n")
@@ -199,7 +200,10 @@ func TestCLIInitZeroPlaceholderWriteForceAndAgent(t *testing.T) {
 		t.Errorf("Index.RawExclude = %v, want dist/** and packages/web/.next/**", parsedPreview.Index.RawExclude)
 	}
 	if slices.Contains(parsedPreview.Index.RawExclude, "build/**") {
-		t.Errorf("Index.RawExclude must not exclude graph-imported build/** directory: %v", parsedPreview.Index.RawExclude)
+		t.Errorf("Index.RawExclude must not exclude build/** containing tracked global input Dockerfile: %v", parsedPreview.Index.RawExclude)
+	}
+	if slices.Contains(parsedPreview.Index.RawExclude, "coverage/**") {
+		t.Errorf("Index.RawExclude must not exclude EdgePattern-referenced coverage/** directory: %v", parsedPreview.Index.RawExclude)
 	}
 
 	// 2. Write + Agent + JSON mode, then verify via rules.Parse and Index.Doctor.
@@ -236,8 +240,13 @@ func TestCLIInitZeroPlaceholderWriteForceAndAgent(t *testing.T) {
 		}
 		uncommented.WriteString("\n" + h.Snippet + "\n")
 	}
-	if _, err := rules.Parse("bgraph.toml", []byte(uncommented.String())); err != nil {
+	uncommentedRules, err := rules.Parse("bgraph.toml", []byte(uncommented.String()))
+	if err != nil {
 		t.Fatalf("uncommented hotspots failed rules.Parse: %v\n%s", err, uncommented.String())
+	}
+	// Bracket route `[id]/[...slug]` must be escaped in [[rule]].paths so Match hits the literal route file.
+	if len(uncommentedRules.Match("packages/api/routes/[id]/[...slug]/dyn.ts")) == 0 {
+		t.Fatalf("uncommented [[rule]] failed to match literal route path packages/api/routes/[id]/[...slug]/dyn.ts:\n%s", uncommented.String())
 	}
 	if err := os.WriteFile(filepath.Join(root, "bgraph.toml"), []byte(uncommented.String()), 0o644); err != nil {
 		t.Fatal(err)

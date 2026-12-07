@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/qxbao/bgraph/internal/eco/rust"
 	"github.com/qxbao/bgraph/internal/model"
@@ -224,19 +225,36 @@ func hasNextestConfigOnDisk(root, dir string) bool {
 }
 
 // nextestFilterExpr builds a Nextest filterset expression `test(=fn1) | test(=fn2)`.
-// Returns false if any test name contains characters that cannot be embedded safely inside `test(=...)`.
+// Returns false if any test name contains whitespace, backslashes, quotes, filterset operators, or any other non-identifier
+// character that could alter `cargo nextest`'s filterset parser (falling back fail-closed to running the whole target).
 func nextestFilterExpr(fns []string) (string, bool) {
 	if len(fns) == 0 {
 		return "", false
 	}
 	parts := make([]string, len(fns))
 	for i, fn := range fns {
-		if fn == "" || strings.ContainsAny(fn, "()\r\n\x00") {
+		if fn == "" {
 			return "", false
+		}
+		for _, r := range fn {
+			if !isSafeNextestFuncChar(r) {
+				return "", false
+			}
 		}
 		parts[i] = "test(=" + fn + ")"
 	}
 	return strings.Join(parts, " | "), true
+}
+
+func isSafeNextestFuncChar(r rune) bool {
+	if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+		return true
+	}
+	switch r {
+	case '_', ':', '#':
+		return true
+	}
+	return r > 0x7f && (unicode.IsLetter(r) || unicode.IsDigit(r))
 }
 
 func cargoPkgSel(dir, name string) []string {
