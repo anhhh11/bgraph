@@ -12,6 +12,7 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic/dotnetdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/jvmdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/phpdyn"
+	"github.com/qxbao/bgraph/internal/dynamic/rustdyn"
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/eco/cpp"
 	"github.com/qxbao/bgraph/internal/eco/dotnet"
@@ -29,6 +30,9 @@ type unitMatch struct {
 	unit  model.TestUnit
 	file  string // repo-relative test file when known
 	class string // top-level class name when known (JVM / .NET ClassFilter)
+	// tests are the libtest names the failed test function may have (Rust: the case name, and the classname-qualified
+	// name), matched against the kept and removed test functions of a narrowed Cargo target.
+	tests []string
 	// weak marks a heuristic attribution (bare names, substring search, results-directory scoping). resolve uses weak
 	// matches only when no ecosystem produced a precise one, so a loose guess in one ecosystem cannot outvote or
 	// muddy a precise attribution in another.
@@ -913,6 +917,36 @@ var (
 )
 
 func (ix *virtualAuditIndex) resolveRust(f audit.Failure, resDir string) ([]unitMatch, bool) {
+	ms, amb := ix.resolveRustUnits(f, resDir)
+	if names := rustTestNames(f); len(names) > 0 {
+		for i := range ms {
+			ms[i].tests = names
+		}
+	}
+	return ms, amb
+}
+
+// rustTestNames are the libtest names a failure may stand for: the case (nextest and libtest's integration tests report
+// the full path) and, when the classname is a module path (libtest's JUnit splits a unit test's path into classname and
+// name), the qualified name.
+func rustTestNames(f audit.Failure) []string {
+	var out []string
+	for _, s := range []string{f.Case, f.Test} {
+		if s = strings.TrimSpace(s); s != "" && !strings.ContainsAny(s, " \t") {
+			out = addUniqueStr(out, s)
+		}
+	}
+	if cls, c := strings.TrimSpace(f.Classname), strings.TrimSpace(f.Case); cls != "" && c != "" && !strings.ContainsAny(cls, " \t/") {
+		switch cls {
+		case "crate", "integration", "unknown":
+		default:
+			out = addUniqueStr(out, cls+"::"+c)
+		}
+	}
+	return out
+}
+
+func (ix *virtualAuditIndex) resolveRustUnits(f audit.Failure, resDir string) ([]unitMatch, bool) {
 	if len(ix.rustUnits) == 0 || ix.rustAnalysis == nil {
 		return nil, false
 	}
@@ -1614,6 +1648,23 @@ func (ix *virtualAuditIndex) evaluateMatch(m unitMatch, sel Selection, unitEco m
 		}
 		return verdictMissed, narrowedSubReason(sel.Narrowed, st.Unit+"#"+m.class,
 			"selected package, but its test function "+m.class+" was removed by the dynamic layer")
+
+	case rust.Name:
+		// The Rust layer runs only the kept test functions of a narrowed Cargo target (`-- --exact <name>...`); every removed
+		// one is in Narrowed as <unit>#<name>. A name in neither is not judged.
+		for _, n := range m.tests {
+			if slices.Contains(st.Classes, n) {
+				return verdictCovered, ""
+			}
+		}
+		for _, n := range m.tests {
+			sub := rustdyn.SubID(st.Unit, n)
+			if slices.ContainsFunc(sel.Narrowed, func(nt NarrowedTest) bool { return nt.Unit == sub }) {
+				return verdictMissed, narrowedSubReason(sel.Narrowed, sub,
+					"selected Cargo target, but its test function "+n+" was removed by the dynamic layer")
+			}
+		}
+		return verdictUncertain, ""
 	}
 
 	return verdictCovered, ""

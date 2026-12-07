@@ -578,3 +578,56 @@ func TestAuditGradleRootAndJVMTypeStemCollision(t *testing.T) {
 		t.Errorf("missed[1] = %+v, want gradle::sub mapped to sub/src/test/kotlin/com/fx/MultiTestSuite.kt with ClassFilter reason", rep.Missed[1])
 	}
 }
+
+// A failure of a test function the Rust layer removed from a narrowed Cargo target is missed (with the narrowing reason); a
+// kept one is covered; a name the narrowing does not know is unmapped.
+func TestAuditRustNarrowedTarget(t *testing.T) {
+	root := initAuditTestRepo(t, map[string]string{
+		"Cargo.toml":   "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"src/lib.rs":   "pub fn one() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept() {}\n    #[test]\n    fn gone() {}\n}\n",
+		"tests/api.rs": "#[test]\nfn api_kept() {}\n",
+	})
+	editRepoFile(t, root, "src/lib.rs", "pub fn one() -> i32 { 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept() {}\n    #[test]\n    fn gone() {}\n}\n")
+	ctx := context.Background()
+	ix, err := Open(ctx, root, Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	an, err := ix.analyzeRev(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel := Selection{
+		Scope:   TierGraph,
+		Changed: []string{"src/lib.rs"},
+		Tests: []SelectedTest{
+			{Unit: ".::lib", Project: ".", Runner: "cargo", ClassFilter: true, Classes: []string{"tests::kept"}},
+			{Unit: ".::test:api", Project: ".", Runner: "cargo"},
+		},
+		Narrowed: []NarrowedTest{{Unit: ".::lib#tests::gone", Reason: "executed no changed function"}},
+	}
+	for _, tc := range []struct {
+		name, junit      string
+		missed, unmapped int
+		reason           string
+	}{
+		// nextest: classname is the binary ID, name the full test path.
+		{name: "nextest removed", junit: `<testsuite name="fx"><testcase classname="fx" name="tests::gone"><failure/></testcase></testsuite>`, missed: 1, reason: "tests::gone was removed by the dynamic layer: executed no changed function"},
+		{name: "nextest kept", junit: `<testsuite name="fx"><testcase classname="fx" name="tests::kept"><failure/></testcase></testsuite>`},
+		// libtest JUnit: classname is the module path, name the function.
+		{name: "libtest removed", junit: `<testsuite name="test"><testcase classname="tests" name="gone"><failure/></testcase></testsuite>`, missed: 1, reason: "tests::gone"},
+		{name: "libtest kept", junit: `<testsuite name="test"><testcase classname="tests" name="kept"><failure/></testcase></testsuite>`},
+		{name: "unknown name", junit: `<testsuite name="fx"><testcase classname="fx" name="tests::other::gone"><failure/></testcase></testsuite>`, unmapped: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := ix.auditSelection(sel, false, 1, an, []AuditResult{mustParseAudit(t, tc.junit, "junit")})
+			if len(rep.Missed) != tc.missed || len(rep.Unmapped) != tc.unmapped {
+				t.Fatalf("report %+v", rep)
+			}
+			if tc.missed > 0 && (rep.Missed[0].Unit != ".::lib" || !strings.Contains(rep.Missed[0].Reason, tc.reason)) {
+				t.Fatalf("missed %+v", rep.Missed[0])
+			}
+		})
+	}
+}
