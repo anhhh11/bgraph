@@ -1688,6 +1688,11 @@ narrowable test file in its own isolated process tree (`Setpgid` + negative-PID 
 - **Flutter packages**: `<flutter> test --coverage --coverage-path=<tmp>/lcov.info --coverage-package=.* --reporter json [runner_args...] <file>`,
   parsing LCOV and the JSONL test reporter.
 
+Before the parallel phase, each Dart package is resolved and its test runner precompiled once (`<dart> run test --version`,
+what the first `dart test` does implicitly), so parallel runs do not race on `.dart_tool`; when that fails, every unit of the
+package gets the error and an incomplete record. The `flutter test` runs of one package run one at a time (they share its
+`build/` and `.dart_tool` directories); different packages still run in parallel.
+
 Because Dart VM coverage observes executed Dart source lines and does not intercept filesystem, process, native, isolate, or
 Flutter asset I/O, **every recorded dependency is audited statically** and the record is marked **incomplete** whenever any
 recorded `.dart` file in `deps`:

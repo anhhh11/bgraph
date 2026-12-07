@@ -68,6 +68,10 @@ func main() {
 		fmt.Println("Dart SDK version: 3.13.2 (stable) on \"linux_x64\"")
 		return
 	}
+	if len(args) == 3 && args[0] == "run" && args[1] == "test" && args[2] == "--version" {
+		fmt.Println("package:test 1.25.0") // the collector's prepare step
+		return
+	}
 	if len(args) >= 1 && args[0] == "analyze" {
 		// Fail if any analyzed file contains the sentinel "COMPILE_ERROR_SENTINEL".
 		wd, _ := os.Getwd()

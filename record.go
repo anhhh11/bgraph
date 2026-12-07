@@ -572,7 +572,7 @@ func reasonKey(why string) string {
 		"reads Flutter assets or goldens (unobserved by Dart VM coverage): ", "executed untracked repository file ",
 		"missing coverage canary for ", "missing test suite canary for ", "empty LCOV coverage report for ",
 		"non-VM test platform ", "uncertain scan of ", "escaped import URI (unobserved by Dart VM coverage): ",
-		"reads sources or goldens through package:", "coverage:ignore markers hide lines from coverage: "} {
+		"reads sources or goldens through package:", "coverage:ignore markers hide lines from coverage: ", "prepare package "} {
 		if strings.HasPrefix(why, pre) {
 			return strings.TrimSpace(pre)
 		}

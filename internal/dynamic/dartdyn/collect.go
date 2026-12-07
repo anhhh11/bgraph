@@ -152,6 +152,48 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 	finished := make([]bool, len(units))
 	var mu sync.Mutex
 	done := 0
+
+	// `dart test` resolves the package and precompiles the test runner into .dart_tool on first use; parallel first runs
+	// race on those files. Do it once per Dart package before the parallel phase; a failure is every unit's error.
+	prepErr := map[string]string{}
+	for _, u := range units {
+		if u.Runner == RunnerFlutter {
+			continue
+		}
+		if _, ok := prepErr[u.Project]; ok {
+			continue
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		prepErr[u.Project] = prepareDart(ctx, opt, u.Project)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	// `flutter test` runs of one package share its build/ and .dart_tool directories and the tool's own lock: run them one
+	// at a time (packages still run in parallel).
+	flutterLocks := map[string]*sync.Mutex{}
+	for _, u := range units {
+		if u.Runner == RunnerFlutter && flutterLocks[u.Project] == nil {
+			flutterLocks[u.Project] = &sync.Mutex{}
+		}
+	}
+	run := func(i int, udir string) Outcome {
+		u := units[i]
+		if u.Runner == RunnerFlutter {
+			l := flutterLocks[u.Project]
+			l.Lock()
+			defer l.Unlock()
+			if ctx.Err() != nil {
+				return Outcome{Unit: u.ID, CoverageFormat: "lcov", Err: ctx.Err().Error()}
+			}
+		} else if e := prepErr[u.Project]; e != "" {
+			return Outcome{Unit: u.ID, CoverageFormat: "vm-json", Err: e}
+		}
+		return runUnit(ctx, opt, udir, u)
+	}
+
 	idx := make(chan int)
 	var wg sync.WaitGroup
 	for range min(jobs, len(units)) {
@@ -163,7 +205,7 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 					continue
 				}
 				udir := filepath.Join(dir, strconv.Itoa(i))
-				o := runUnit(ctx, opt, udir, units[i])
+				o := run(i, udir)
 				_ = os.RemoveAll(udir)
 				mu.Lock()
 				out[i] = o
@@ -204,6 +246,43 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 	return out, nil
 }
 
+// projectDir is the directory of package project on disk.
+func projectDir(root, project string) string {
+	if project != "" && project != "." {
+		return filepath.Join(root, filepath.FromSlash(project))
+	}
+	return root
+}
+
+// prepareDart resolves Dart package project and precompiles its test runner (`dart run test --version`, what the first
+// `dart test` does implicitly), returning "" or the error the package's units get.
+func prepareDart(ctx context.Context, opt RunOptions, project string) string {
+	if opt.Dart == "" {
+		return "" // Argv reports the missing executable per unit
+	}
+	pctx, cancel := context.WithTimeout(ctx, opt.Timeout)
+	defer cancel()
+	cmd := exec.CommandContext(pctx, opt.Dart, "run", "test", "--version")
+	cmd.Dir = projectDir(opt.Root, project)
+	cmd.Env = mergeEnv(os.Environ(), opt.Env)
+	var outb tailBuffer
+	cmd.Stdout, cmd.Stderr = &outb, &outb
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error { return killTree(cmd) }
+	cmd.WaitDelay = 10 * time.Second
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err().Error()
+		}
+		msg := strings.TrimSpace(outb.String())
+		if len(msg) > 300 {
+			msg = msg[len(msg)-300:]
+		}
+		return fmt.Sprintf("prepare package %s (dart run test --version): %v: %s", project, err, msg)
+	}
+	return ""
+}
+
 func runUnit(ctx context.Context, opt RunOptions, udir string, u Unit) (o Outcome) {
 	t0 := time.Now()
 	defer func() { o.Elapsed = time.Since(t0) }()
@@ -226,10 +305,7 @@ func runUnit(ctx context.Context, opt RunOptions, udir string, u Unit) (o Outcom
 		o.Err = err.Error()
 		return o
 	}
-	projDir := opt.Root
-	if u.Project != "" && u.Project != "." {
-		projDir = filepath.Join(opt.Root, filepath.FromSlash(u.Project))
-	}
+	projDir := projectDir(opt.Root, u.Project)
 
 	rctx, cancel := context.WithTimeout(ctx, opt.Timeout)
 	defer cancel()
