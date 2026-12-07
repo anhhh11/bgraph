@@ -105,6 +105,10 @@ type Options struct {
 	Order string
 	// StripCoverage: strip repo-wide coverage gates (--no-cov, --coverage=false) on narrowed non-full plans.
 	StripCoverage bool
+	// RustRunner: "", RustRunnerAuto, RustRunnerCargo or RustRunnerNextest.
+	RustRunner string
+	// PythonLauncher: "", PythonLauncherPython, PythonLauncherUV or PythonLauncherPoetry.
+	PythonLauncher string
 }
 
 // Values of [options] order and --order.
@@ -143,6 +147,20 @@ const (
 	NestedGlobalSubtree = "subtree"
 )
 
+// Values of [options] rust_runner.
+const (
+	RustRunnerAuto    = "auto"
+	RustRunnerCargo   = "cargo"
+	RustRunnerNextest = "nextest"
+)
+
+// Values of [options] python_launcher and [runner_launcher].
+const (
+	PythonLauncherPython = "python"
+	PythonLauncherUV     = "uv"
+	PythonLauncherPoetry = "poetry"
+)
+
 // NestedGlobal returns the configured nested_global_inputs mode (NestedGlobalFull when f is nil or the key is not set).
 func (f *File) NestedGlobal() string {
 	if f == nil || f.Options.NestedGlobalInputs == "" {
@@ -154,6 +172,22 @@ func (f *File) NestedGlobal() string {
 // StripCoverage returns the configured [options] strip_coverage setting (false when f is nil or unset).
 func (f *File) StripCoverage() bool {
 	return f != nil && f.Options.StripCoverage
+}
+
+// RustRunner returns the configured [options] rust_runner ("" when f is nil or the key is not set).
+func (f *File) RustRunner() string {
+	if f == nil {
+		return ""
+	}
+	return f.Options.RustRunner
+}
+
+// PythonLauncher returns the configured [options] python_launcher ("" when f is nil or the key is not set).
+func (f *File) PythonLauncher() string {
+	if f == nil {
+		return ""
+	}
+	return f.Options.PythonLauncher
 }
 
 // Index is the [index] table.
@@ -257,11 +291,20 @@ type File struct {
 	Dynamic      DynamicLayer // [dynamic_layer]
 	Lockfile     Lockfile     // [lockfile]
 	Precision    Precision    // [precision]
-	// RunnerArgs and RunnerEnv: [runner_args] and [runner_env], by "<runner>" or "<runner>@<project directory>" (see
-	// bgraph.Options.RunnerArgs).
-	RunnerArgs map[string][]string
-	RunnerEnv  map[string][]string
-	Path       string // path of the file read; empty if there is no file
+	// RunnerArgs, RunnerEnv and RunnerLauncher: [runner_args], [runner_env] and [runner_launcher], by "<runner>" or
+	// "<runner>@<project directory>" (see bgraph.Options.RunnerArgs).
+	RunnerArgs     map[string][]string
+	RunnerEnv      map[string][]string
+	RunnerLauncher map[string]string
+	Path           string // path of the file read; empty if there is no file
+}
+
+// RunnerLauncherTable returns [runner_launcher] (nil when f is nil).
+func (f *File) RunnerLauncherTable() map[string]string {
+	if f == nil {
+		return nil
+	}
+	return f.RunnerLauncher
 }
 
 // RunnerArgsTable returns [runner_args] (nil when f is nil).
@@ -331,6 +374,31 @@ func parseRunnerTable(name, table string, m map[string][]string, env bool) (map[
 	return out, nil
 }
 
+// parseRunnerLauncherTable validates a [runner_launcher] table ("<runner>" or "<runner>@<project>" -> "python" | "uv" | "poetry").
+func parseRunnerLauncherTable(name string, m map[string]string) (map[string]string, error) {
+	if len(m) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		run, proj, at := strings.Cut(k, "@")
+		if !ValidRunnerName(run) || at && NormRunnerProject(proj) == "" {
+			return nil, fmt.Errorf("%s: runner_launcher: invalid key %q (want <runner> or <runner>@<project directory>)", name, k)
+		}
+		if at {
+			k = run + "@" + NormRunnerProject(proj)
+		}
+		switch v {
+		case PythonLauncherPython, PythonLauncherUV, PythonLauncherPoetry:
+		default:
+			return nil, fmt.Errorf("%s: runner_launcher.%s: %q is not a launcher (%q, %q or %q)",
+				name, k, v, PythonLauncherPython, PythonLauncherUV, PythonLauncherPoetry)
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
 // Lockfile levels (docs/lockfiles.md).
 const (
 	LockL0 = "L0" // every project of the lockfile's directory
@@ -389,6 +457,8 @@ type rawFile struct {
 		NestedGlobalInputs string `toml:"nested_global_inputs"`
 		Order              string `toml:"order"`
 		StripCoverage      *bool  `toml:"strip_coverage"`
+		RustRunner         string `toml:"rust_runner"`
+		PythonLauncher     string `toml:"python_launcher"`
 	} `toml:"options"`
 	Index struct {
 		Exclude []string `toml:"exclude"`
@@ -414,8 +484,9 @@ type rawFile struct {
 		IgnoreLineShifts bool `toml:"ignore_line_shifts"`
 		BarrelNarrowing  bool `toml:"barrel_narrowing"`
 	} `toml:"precision"`
-	RunnerArgs map[string][]string `toml:"runner_args"`
-	RunnerEnv  map[string][]string `toml:"runner_env"`
+	RunnerArgs     map[string][]string `toml:"runner_args"`
+	RunnerEnv      map[string][]string `toml:"runner_env"`
+	RunnerLauncher map[string]string   `toml:"runner_launcher"`
 }
 
 // Load reads <root>/bgraph.toml. No file → an empty File with defaults, no error.
@@ -662,6 +733,18 @@ func Parse(name string, data []byte) (*File, error) {
 	if sc := raw.Options.StripCoverage; sc != nil {
 		f.Options.StripCoverage = *sc
 	}
+	switch v := raw.Options.RustRunner; v {
+	case "", RustRunnerAuto, RustRunnerCargo, RustRunnerNextest:
+		f.Options.RustRunner = v
+	default:
+		return nil, fmt.Errorf("%s: options.rust_runner: %q is not a runner (%q, %q or %q)", name, v, RustRunnerAuto, RustRunnerCargo, RustRunnerNextest)
+	}
+	switch v := raw.Options.PythonLauncher; v {
+	case "", PythonLauncherPython, PythonLauncherUV, PythonLauncherPoetry:
+		f.Options.PythonLauncher = v
+	default:
+		return nil, fmt.Errorf("%s: options.python_launcher: %q is not a launcher (%q, %q or %q)", name, v, PythonLauncherPython, PythonLauncherUV, PythonLauncherPoetry)
+	}
 	if ix := raw.Index; len(ix.Exclude) > 0 || ix.Reason != "" {
 		if len(ix.Exclude) == 0 {
 			return nil, fmt.Errorf("%s: index: 'exclude' is required with 'reason' (globs of the files bgraph must not analyze)", name)
@@ -693,6 +776,9 @@ func Parse(name string, data []byte) (*File, error) {
 		return nil, err
 	}
 	if f.RunnerEnv, err = parseRunnerTable(name, "runner_env", raw.RunnerEnv, true); err != nil {
+		return nil, err
+	}
+	if f.RunnerLauncher, err = parseRunnerLauncherTable(name, raw.RunnerLauncher); err != nil {
 		return nil, err
 	}
 	dl := raw.DynamicLayer

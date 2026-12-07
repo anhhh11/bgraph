@@ -446,6 +446,7 @@ type SelectedTest struct {
 	// in Classes run (none when Classes is empty).
 	ClassFilter bool     `json:"class_filter,omitempty"`
 	Classes     []string `json:"classes,omitempty"`     // binary names of the top-level test classes to run (with ClassFilter)
+	Launcher    string   `json:"launcher,omitempty"`    // resolved runner variant/launcher (e.g. "nextest" for cargo, "uv"/"poetry" for python)
 	RunnerArgs  []string `json:"runner_args,omitempty"` // resolved [runner_args] / Options.RunnerArgs for this unit
 	RunnerEnv   []string `json:"runner_env,omitempty"`  // resolved [runner_env] / Options.RunnerEnv (KEY=VALUE) for this unit
 	// Flaky: durable audit history recorded both pass and fail on an identical git tree (or a runner <flakyFailure>);

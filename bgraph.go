@@ -289,7 +289,7 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 		selector.OrderFailFast(&sel, res, ch.PreviouslyFailed)
 		sel.Order = rules.OrderFailFast
 	}
-	ix.attachRunnerSetup(rf, &sel)
+	ix.attachRunnerSetup(rf, in.HeadTree, &sel)
 	sel.ConfigStripCoverage = rf.StripCoverage()
 	ix.annotateKnownFlaky(&sel)
 	return sel, nil

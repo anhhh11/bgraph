@@ -6,9 +6,10 @@
 //   - vitest: a substring of the path → over-selection (aa.test.ts matches a.test.ts) is acceptable.
 //   - jest: uses --runTestsByPath, so it is an exact path, not a regex.
 //   - playwright: a regex → escaped with regexp.QuoteMeta; prefers --test-list when ListDir is set.
+//   - bun: a regex → escaped with regexp.QuoteMeta (`bun test` matches positional filters as regular expressions).
 //   - mocha, ava: paths/globs; a file name with glob characters → fall back to a whole-project command.
-//   - pytest, django: see python.go (rootdir/config pinned, @argfile for long lists, dotted labels).
-//   - cargo: units are Cargo targets addressed by package (-p) and target flags (--lib, --test, ...); see cargo.go.
+//   - pytest, django, unittest: see python.go (rootdir/config pinned, @argfile for long lists, dotted labels/modules, optional uv/poetry launcher).
+//   - cargo, nextest: units are Cargo targets addressed by package (-p) and target flags (--lib, --test, ...); see cargo.go.
 //   - dotnet: units are MSBuild projects, one `dotnet test <project>` each; see dotnet.go.
 //   - maven, gradle: units are modules/projects built by the build tool; see maven.go and gradle.go.
 //   - go: units are package directories, one `go test ./<dir> ./<dir2>` per module (run in the module directory); see gotest.go.
@@ -58,6 +59,9 @@ type Options struct {
 	UnitDurations   map[string]float64 // optional historical median unit durations (seconds) for LPT shard balancing
 	StripCoverage   bool               // inject coverage-disabling flags (--no-cov, --coverage=false) on narrowed non-full plans
 	NoStripCoverage bool               // override Selection.ConfigStripCoverage when --strip-coverage=false is passed explicitly
+	RustRunner      string             // "" (follow SelectedTest.Launcher / default "cargo") | "auto" | "cargo" | "nextest"
+	PythonLauncher  string             // "" (follow SelectedTest.Launcher / default "python") | "python" | "uv" | "poetry"
+	Root            string             // optional repository root on disk (used by RustRunner="auto" to detect .config/nextest.toml)
 }
 
 // Command is one test-run command.
@@ -236,8 +240,8 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 			rbTests = append(rbTests, t) // dedicated adapter: bundle exec, minitest loader, -I directories (ruby.go)
 			continue
 		}
-		if t.Runner == "pytest" || t.Runner == "django" {
-			pyTests = append(pyTests, t) // dedicated adapter: rootdir/config pinning, dotted labels
+		if t.Runner == "pytest" || t.Runner == "django" || t.Runner == "unittest" {
+			pyTests = append(pyTests, t) // dedicated adapter: rootdir/config pinning, dotted labels/modules, uv/poetry launchers
 			continue
 		}
 		proj := cleanProject(t.Project)
@@ -405,6 +409,22 @@ var specs = map[string]spec{
 	"node-test": {whole: []string{"node", "--test"}, globby: true,
 		build: positional([]string{"node", "--test"}, true, "node --test: positional arguments are globs (Node >= 21); the selected paths contain no glob characters")},
 	"playwright": {whole: []string{"npx", "playwright", "test"}, build: buildPlaywright},
+	"bun":        {whole: []string{"bun", "test"}, build: buildBun},
+}
+
+// buildBun escapes regex metacharacters in file paths cleanly because `bun test` treats positional filters as regular
+// expressions matched against test file paths (Windows may use "\", so "/" becomes [\\/]).
+func buildBun(project, runner, _ string, paths, runnerArgs, runnerEnv []string, opt Options) ([]Command, []string, error) {
+	args := make([]string, len(paths))
+	for i, p := range paths {
+		q := strings.ReplaceAll(regexp.QuoteMeta(p), "/", `[\\/]`)
+		if strings.HasPrefix(q, "-") {
+			q = "[-]" + q[1:]
+		}
+		args[i] = q
+	}
+	cmds, notes := batchWith(runner, project, []string{"bun", "test"}, args, runnerArgs, runnerEnv, opt.MaxArgChars)
+	return cmds, append(notes, "bun: the argument is a regex (QuoteMeta'd, unanchored): may over-select"), nil
 }
 
 // buildPlaywright: prefers positional arguments. The argument is a regex matched against the absolute path of the test file (Windows uses "\"),
@@ -489,10 +509,10 @@ func argLen(args []string) int {
 }
 
 func setupKey(t model.SelectedTest) string {
-	if len(t.RunnerArgs) == 0 && len(t.RunnerEnv) == 0 {
+	if len(t.RunnerArgs) == 0 && len(t.RunnerEnv) == 0 && t.Launcher == "" {
 		return ""
 	}
-	return "a\x1f" + strings.Join(t.RunnerArgs, "\x1f") + "\x00e\x1f" + strings.Join(t.RunnerEnv, "\x1f")
+	return "l\x1f" + t.Launcher + "\x00a\x1f" + strings.Join(t.RunnerArgs, "\x1f") + "\x00e\x1f" + strings.Join(t.RunnerEnv, "\x1f")
 }
 
 func setupSlug(sk string) string {

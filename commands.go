@@ -18,8 +18,9 @@ type (
 	Command = runner.Command
 	// CommandOptions configures Commands: ListDir (where list files are written; "" passes arguments directly),
 	// MaxArgChars (default 8000), FullThreshold (0 = off; a selected/total unit ratio above it makes the plan full),
-	// NoRunnerArgs (true omits [runner_args] and [runner_env]), ShardIndex/ShardTotal, StripCoverage, and the native
-	// runner options BuildDir and BuildConfig.
+	// NoRunnerArgs (true omits [runner_args] and [runner_env]), ShardIndex/ShardTotal, StripCoverage,
+	// RustRunner ("auto"|"cargo"|"nextest"), PythonLauncher ("python"|"uv"|"poetry"), and the native runner
+	// options BuildDir and BuildConfig.
 	CommandOptions = runner.Options
 	// ShardInfo describes a single CI shard in Plan.Shard.
 	ShardInfo = runner.ShardInfo

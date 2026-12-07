@@ -284,6 +284,7 @@ type TestCommandsInput struct {
 	FullThreshold    float64  `json:"full_threshold,omitempty" jsonschema:"ratio in [0, 1] above which selected/total units switches the plan to scope=full (0 = off)"`
 	BuildDir         string   `json:"build_dir,omitempty" jsonschema:"configured CTest or Meson build directory, relative to each project or absolute; default build"`
 	BuildConfig      string   `json:"build_config,omitempty" jsonschema:"CMake build configuration for multi-config generators"`
+	RustRunner       string   `json:"rust_runner,omitempty" jsonschema:"Rust test runner: auto, cargo or nextest (overrides bgraph.toml [options] rust_runner)"`
 	NoRunnerArgs     bool     `json:"no_runner_args,omitempty" jsonschema:"do not apply [runner_args] and [runner_env] from bgraph.toml"`
 	TextOnly         bool     `json:"text_only,omitempty" jsonschema:"omit duplicate structuredContent JSON on the MCP wire and return concise TextContent only"`
 }
@@ -324,6 +325,11 @@ func (t *Tools) TestCommands(ctx context.Context, in TestCommandsInput) (TestCom
 	if _, ok := bgraph.NormalizeOrder(in.Order); !ok {
 		return TestCommandsOutput{}, fmt.Errorf("invalid order %q (want alpha or fail_fast)", in.Order)
 	}
+	switch in.RustRunner {
+	case "", "auto", "cargo", "nextest":
+	default:
+		return TestCommandsOutput{}, fmt.Errorf("rust_runner must be auto, cargo or nextest (got %q)", in.RustRunner)
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	sel, notes, err := t.selection(ctx, in.Base, in.Head, in.PreviouslyFailed, in.Exclude, in.Dynamic, in.Order)
@@ -341,6 +347,8 @@ func (t *Tools) TestCommands(ctx context.Context, in TestCommandsInput) (TestCom
 		BuildConfig:   in.BuildConfig,
 		NoRunnerArgs:  in.NoRunnerArgs,
 		Order:         in.Order,
+		RustRunner:    in.RustRunner,
+		Root:          t.ix.Root(),
 	})
 	if err != nil {
 		return TestCommandsOutput{}, err

@@ -48,7 +48,7 @@ Usage:
   bgraph affected   [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--order alpha|fail-fast] [--json] [--failed ID,...] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
   bgraph explain    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] <test|file>
   bgraph unresolved [--root DIR] [--state-dir DIR] [--rev REF] [--class unknown|dynamic|ambiguous|uncertain_scan] [--json]
-  bgraph command    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--order alpha|fail-fast] [--failed ID,...] [--full-threshold RATIO] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--no-runner-args] [--strip-coverage[=false]] [--shard I/N | --matrix-json [--max-shards K] [--min-units-per-shard M]] [--json] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
+  bgraph command    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--order alpha|fail-fast] [--failed ID,...] [--full-threshold RATIO] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--rust-runner auto|cargo|nextest] [--no-runner-args] [--strip-coverage[=false]] [--shard I/N | --matrix-json [--max-shards K] [--min-units-per-shard M]] [--json] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
   bgraph impact     [--root DIR] [--state-dir DIR] [--rev REF] [--status M|A|D] [--order alpha|fail-fast] [--json] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] <file> [<file> ...]
   bgraph dependents [--root DIR] [--state-dir DIR] [--rev REF] [--json] <file> [<file> ...]
   bgraph index      [--root DIR] [--state-dir DIR] [--rev REF] [--json]
@@ -63,6 +63,7 @@ Usage:
   bgraph dynamic status [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust|dart] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--json]
   bgraph update     [--check] [--version VERSION] [--force]
   bgraph doctor     [--root DIR] [--state-dir DIR] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--json]
+  bgraph init       [--root DIR] [--state-dir DIR] [--write] [--force] [--agent] [--json]
   bgraph version | --version | help
 `
 
@@ -96,6 +97,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runDoctor(rest, stdout, stderr)
 	case "impact":
 		return runImpact(rest, stdout, stderr)
+	case "init":
+		return runInit(rest, stdout, stderr)
 	case "affected", "explain", "unresolved", "command", "dependents", "index":
 	default:
 		fmt.Fprintf(stderr, "invalid command: %q\n\n%s", cmd, usage)
@@ -106,7 +109,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
 	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
-	var base, head, rev, failed, class, order, listDir, buildDir, buildConfig, shardSpec, python, nodeExe, rubyExe, phpExe, goExe, cargoExe, dartExe, flutterExe string
+	var base, head, rev, failed, class, order, listDir, buildDir, buildConfig, rustRunner, shardSpec, python, nodeExe, rubyExe, phpExe, goExe, cargoExe, dartExe, flutterExe string
 	var fullThreshold float64
 	var asJSON, noRunnerArgs, matrixJSON bool
 	var maxShards, minUnitsPerShard int
@@ -158,6 +161,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fs.StringVar(&listDir, "list-dir", "", "directory to write the list file to")
 		fs.StringVar(&buildDir, "build-dir", "", "configured CTest or Meson build directory (default: build relative to each project)")
 		fs.StringVar(&buildConfig, "build-config", "", "CMake build configuration for multi-config generators")
+		fs.StringVar(&rustRunner, "rust-runner", "", "Rust test runner: auto, cargo or nextest (overrides bgraph.toml [options] rust_runner)")
 		fs.BoolVar(&noRunnerArgs, "no-runner-args", false, "do not apply [runner_args] and [runner_env] from bgraph.toml")
 		stripCov.register(fs, "strip-coverage", "disable repo-wide coverage gates (--no-cov, --coverage=false) on narrowed non-full plans; =false overrides bgraph.toml")
 		fs.StringVar(&shardSpec, "shard", "", "1-indexed CI shard I/N (e.g. 1/4), partitioned via timing-aware LPT")
@@ -210,6 +214,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if !ok {
 			return 2
 		}
+	}
+	if cmd == "command" && rustRunner != "" && !slices.Contains([]string{rules.RustRunnerAuto, rules.RustRunnerCargo, rules.RustRunnerNextest}, rustRunner) {
+		fmt.Fprintf(stderr, "invalid --rust-runner: %q (want auto, cargo or nextest)\n", rustRunner)
+		return 2
 	}
 
 	ctx := context.Background()
@@ -359,6 +367,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 			UnitDurations:   durations,
 			StripCoverage:   stripCov.forceOn(),
 			NoStripCoverage: stripCov.forceOff(),
+			RustRunner:      rustRunner,
+			Root:            ix.Root(),
 		})
 		if err != nil {
 			return fail(err)

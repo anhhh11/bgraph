@@ -290,7 +290,7 @@ func (ix *Index) ImpactPreview(ctx context.Context, opt ImpactOptions) (ImpactRe
 		selector.OrderFailFast(&sel, res, nil)
 		sel.Order = rules.OrderFailFast
 	}
-	ix.attachRunnerSetup(rf, &sel)
+	ix.attachRunnerSetup(rf, headTree, &sel)
 	sel.ConfigStripCoverage = rf.StripCoverage()
 	ix.annotateKnownFlaky(&sel)
 
