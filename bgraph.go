@@ -220,7 +220,8 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 		}
 		in.HeadTree = ht
 	}
-	bt, err := ix.memo.commitTree(ctx, ix.repo, base)
+	// in.Head (a commit head fetched above) must survive an eviction triggered by fetching the base.
+	bt, err := ix.memo.commitTree(ctx, ix.repo, base, in.Head)
 	if err != nil {
 		return Selection{}, err
 	}

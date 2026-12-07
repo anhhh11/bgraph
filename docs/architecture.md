@@ -287,7 +287,7 @@ bgraph keeps three kinds of state, all outside the repository, in the user cache
 | Store | Content | Keyed by |
 |---|---|---|
 | `scan.sqlite` | per-file import scan results | file content (blob OID) and the scanner version |
-| `analysis/` | per-ecosystem analysis of commit trees (newest 32 kept) | ecosystem and its version, scanner version, commit, `bgraph.toml` content |
+| `analysis/` | per-ecosystem analysis of commit trees (least recently used evicted beyond 220 files or 512 MiB; an empty analysis is a zero-byte `.empty` marker) | ecosystem and its version, scanner version, commit, `bgraph.toml` content |
 | `dynamic/<eco>.jsonl` | records of the [dynamic layer](dynamic-layer.md) | unit and environment |
 
 The caches are accelerators only: a locked, corrupt or unwritable store degrades to memory with a warning and never
