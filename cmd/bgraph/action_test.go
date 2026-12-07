@@ -694,7 +694,8 @@ func TestActionInstallToolCache(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fake curl on PATH that logs downloads and serves local archive/checksums.txt (or fails when FAIL_CURL=1).
+	// Fake curl on PATH that logs downloads and serves local archive/checksums.txt. FAIL_ASSET=1 makes the archive
+	// download fail (checksums.txt still works), to prove a cache hit does not download it.
 	fakeBin := filepath.Join(work, "fake-bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
 		t.Fatal(err)
@@ -704,7 +705,6 @@ func TestActionInstallToolCache(t *testing.T) {
 	curlScript := fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 echo "$*" >> %q
-if [ "${FAIL_CURL:-0}" = "1" ]; then exit 22; fi
 out=""
 url=""
 while [ $# -gt 0 ]; do
@@ -718,7 +718,7 @@ while [ $# -gt 0 ]; do
 done
 case "$url" in
   *checksums.txt) cp %q "$out" ;;
-  *%s) cp %q "$out" ;;
+  *%s) [ "${FAIL_ASSET:-0}" = "1" ] && exit 22; cp %q "$out" ;;
   *) exit 22 ;;
 esac
 `, curlCalls, checksumsPath, assetName, archivePath)
@@ -731,19 +731,21 @@ esac
 	ghOut := filepath.Join(work, "gh_out.txt")
 	runnerTemp := filepath.Join(work, "runner_temp")
 
-	runInstall := func(failCurl bool) (string, error) {
-		fc := "0"
-		if failCurl {
-			fc = "1"
+	runInstall := func(repo string, failAsset bool) (string, error) {
+		fa := "0"
+		if failAsset {
+			fa = "1"
 		}
+		_ = os.Remove(curlCalls)
+		_ = os.Remove(ghOut)
 		cmd := exec.Command(bash, installSh)
 		cmd.Env = append(os.Environ(),
 			"PATH="+fakeBin+":"+os.Getenv("PATH"),
-			"FAIL_CURL="+fc,
+			"FAIL_ASSET="+fa,
 			"RUNNER_OS=Linux",
 			"RUNNER_ARCH=X64",
 			"BGRAPH_VERSION=v1.2.3",
-			"BGRAPH_REPO=qxbao/bgraph",
+			"BGRAPH_REPO="+repo,
 			"RUNNER_TOOL_CACHE="+toolCache,
 			"RUNNER_TEMP="+runnerTemp,
 			"GITHUB_PATH="+ghPath,
@@ -752,38 +754,84 @@ esac
 		b, err := cmd.CombinedOutput()
 		return string(b), err
 	}
+	assetDownloads := func() int {
+		b, _ := os.ReadFile(curlCalls)
+		return strings.Count(string(b), "/releases/download/v1.2.3/"+assetName)
+	}
+	installedBin := func() string {
+		for _, ln := range strings.Split(string(mustRead(t, ghOut)), "\n") {
+			if p, ok := strings.CutPrefix(ln, "path="); ok {
+				return p
+			}
+		}
+		t.Fatalf("no path= in GITHUB_OUTPUT: %s", mustRead(t, ghOut))
+		return ""
+	}
 
-	// 1. Cold install: downloads, verifies checksum, populates $RUNNER_TOOL_CACHE/bgraph/1.2.3/amd64/bgraph.
-	out1, err := runInstall(false)
+	// 1. Cold install: downloads, verifies the checksum, keeps the verified archive in
+	// $RUNNER_TOOL_CACHE/bgraph/<owner>/<name>/<version>/<arch>/.
+	out1, err := runInstall("qxbao/bgraph", false)
 	if err != nil {
 		t.Fatalf("cold install failed: %v\n%s", err, out1)
 	}
-	cachedBin := filepath.Join(toolCache, "bgraph", "1.2.3", "amd64", "bgraph")
-	if _, err := os.Stat(cachedBin); err != nil {
-		t.Fatalf("expected cached binary at %s: %v", cachedBin, err)
+	cachedArchive := filepath.Join(toolCache, "bgraph", "qxbao", "bgraph", "1.2.3", "amd64", assetName)
+	if _, err := os.Stat(cachedArchive); err != nil {
+		t.Fatalf("expected the verified archive at %s: %v", cachedArchive, err)
 	}
-	if !strings.Contains(string(mustRead(t, ghOut)), "path="+cachedBin+"\n") {
-		t.Fatalf("unexpected GITHUB_OUTPUT: %s", mustRead(t, ghOut))
+	if !strings.Contains(out1, "Installing bgraph from github.com/qxbao/bgraph") || assetDownloads() != 1 {
+		t.Fatalf("cold install must name the repository and download once:\n%s", out1)
+	}
+	if b := installedBin(); strings.HasPrefix(b, toolCache) {
+		t.Fatalf("the binary must be extracted outside the tool cache, got %s", b)
 	}
 
-	// 2. Warm install with FAIL_CURL=1: must hit RUNNER_TOOL_CACHE with zero curl invocations!
-	_ = os.Remove(curlCalls)
-	out2, err := runInstall(true)
+	// 2. Warm install: the archive is not downloaded again (the download would fail), but checksums.txt is, and the
+	// cached archive is verified against it.
+	out2, err := runInstall("qxbao/bgraph", true)
 	if err != nil {
 		t.Fatalf("warm install from RUNNER_TOOL_CACHE failed: %v\n%s", err, out2)
 	}
-	if !strings.Contains(out2, "Using cached bgraph v1.2.3") {
-		t.Errorf("expected cached notice, got:\n%s", out2)
+	if !strings.Contains(out2, "Using cached "+assetName) || assetDownloads() != 0 {
+		t.Errorf("expected a verified cache hit without downloading the archive, got:\n%s", out2)
 	}
-	if _, err := os.Stat(curlCalls); err == nil {
-		t.Fatalf("expected 0 curl calls on warm tool-cache hit, got:\n%s", mustRead(t, curlCalls))
+	if !strings.Contains(string(mustRead(t, curlCalls)), "checksums.txt") {
+		t.Errorf("a cache hit must still fetch checksums.txt")
+	}
+	if b, err := exec.Command(installedBin(), "version").Output(); err != nil || !strings.Contains(string(b), "bgraph 1.2.3") {
+		t.Errorf("installed binary does not run: %v %s", err, b)
 	}
 
-	// 3. Incomplete cache entry (missing .complete marker) must re-download instead of trusting partial directory.
-	_ = os.Remove(filepath.Join(toolCache, "bgraph", "1.2.3", "amd64", ".complete"))
-	out3, err := runInstall(false)
-	if err != nil || !strings.Contains(out3, "Checksum OK") {
-		t.Fatalf("expected re-download when .complete is missing: err=%v\n%s", err, out3)
+	// 3. A replaced (or truncated) cached archive fails verification: warn, download again, and fix the cache.
+	if err := os.WriteFile(cachedArchive, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out3, err := runInstall("qxbao/bgraph", false)
+	if err != nil || !strings.Contains(out3, "does not match checksums.txt") || !strings.Contains(out3, "Checksum OK") || assetDownloads() != 1 {
+		t.Fatalf("expected a re-download when the cached archive does not verify: err=%v\n%s", err, out3)
+	}
+	if b := mustRead(t, cachedArchive); !bytes.Equal(b, tgz.Bytes()) {
+		t.Fatal("the tool cache must hold the verified archive again")
+	}
+	// ...and with the download failing, a bad cached archive is an error, never run.
+	if err := os.WriteFile(cachedArchive, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runInstall("qxbao/bgraph", true); err == nil {
+		t.Fatalf("a cached archive that does not verify must not be used:\n%s", out)
+	}
+
+	// 4. Another repository's release with the same tag does not reuse the cache entry.
+	out4, err := runInstall("someone/bgraph", false)
+	if err != nil || strings.Contains(out4, "Using cached") || assetDownloads() != 1 {
+		t.Fatalf("a different repository must download its own release: err=%v\n%s", err, out4)
+	}
+	if _, err := os.Stat(filepath.Join(toolCache, "bgraph", "someone", "bgraph", "1.2.3", "amd64", assetName)); err != nil {
+		t.Fatalf("expected a separate cache entry per repository: %v", err)
+	}
+
+	// 5. An invalid repository is refused before any download.
+	if out, err := runInstall("../../etc", false); err == nil || !strings.Contains(out, "invalid repository") {
+		t.Fatalf("expected an invalid repository error, got err=%v\n%s", err, out)
 	}
 }
 

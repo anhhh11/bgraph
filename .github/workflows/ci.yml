@@ -343,11 +343,10 @@ jobs:
       - name: Action with the latest release
         id: release
         if: steps.release_check.outputs.available == 'true'
-        env:
-          BGRAPH_REPO: ${{ steps.release_check.outputs.repo }}
         uses: ./
         with:
           version: latest
+          repository: ${{ steps.release_check.outputs.repo }}
 
       - name: Check the release install
         if: steps.release_check.outputs.available == 'true'
