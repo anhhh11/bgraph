@@ -2,6 +2,8 @@ package zig
 
 import (
 	"path"
+	"slices"
+	"strconv"
 	"strings"
 
 	zigscan "github.com/qxbao/bgraph/internal/scan/zig"
@@ -34,6 +36,7 @@ type testDecl struct {
 type buildManifest struct {
 	modules          map[string]string // public module name → relative root .zig file
 	varModules       map[string]string // local variable name → relative root .zig file
+	varArtifacts     map[string]string // addExecutable/addLibrary/... variable → relative root .zig file of its root module
 	varImports       map[string]map[string]moduleRef
 	anonymousImports map[string]string // addAnonymousImport name → relative file
 	tests            []testDecl
@@ -128,6 +131,7 @@ func parseBuildZig(src []byte) *buildManifest {
 	m := &buildManifest{
 		modules:          map[string]string{},
 		varModules:       map[string]string{},
+		varArtifacts:     map[string]string{},
 		varImports:       map[string]map[string]moduleRef{},
 		anonymousImports: map[string]string{},
 		canonical:        canonicalTokens(lx.Tokens),
@@ -136,6 +140,8 @@ func parseBuildZig(src []byte) *buildManifest {
 		m.opaque = "build.zig lexical scan uncertain: " + lx.UncertainReason
 		return m
 	}
+	bname := buildParamName(lx.Tokens)
+	pathOf := func(toks []zigscan.Token) string { return extractPathExpr(toks, bname) }
 
 	// Capture any relative @import(...) inside build.zig itself.
 	sr := zigscan.Scan(src)
@@ -152,6 +158,8 @@ func parseBuildZig(src []byte) *buildManifest {
 	runOfTest := map[string]int{}       // runVarName → index in m.tests
 	stepNameOf := map[string]string{}   // stepVarName → step name from b.step("test-x", ...)
 	stepTests := map[string][]int{}     // stepName → indices in m.tests
+	stepDeps := map[string][]string{}   // stepName → names of the steps it depends on
+	stepUnknown := map[string]string{}  // stepName → a dependency that is not a statically resolved addTest (or step)
 
 	addImportTo := func(owner, alias string, ref moduleRef) {
 		if alias == "" {
@@ -176,7 +184,14 @@ func parseBuildZig(src []byte) *buildManifest {
 		if len(expr) == 0 {
 			return moduleRef{unknown: true}
 		}
-		// Local module variable: `core_mod` or `core_mod.root_module`.
+		// The root module of an artifact: `exe.root_module` (the `zig init` template tests the executable's module this way).
+		if art, ok := rootModuleOwner(expr); ok {
+			if f, ok := m.varArtifacts[art]; ok {
+				return moduleRef{localFile: f}
+			}
+			return moduleRef{unknown: true}
+		}
+		// Local module variable: `core_mod`.
 		if len(expr) == 1 && expr[0].Kind == zigscan.Word {
 			v := expr[0].Text
 			if f, ok := m.varModules[v]; ok {
@@ -205,7 +220,7 @@ func parseBuildZig(src []byte) *buildManifest {
 		if idx := findMethodCall(expr, "createModule"); idx >= 0 {
 			if pOpen := idx + 1; pOpen < len(expr) && expr[pOpen].Text == "(" {
 				if pEnd := matchingParen(expr, pOpen); pEnd > pOpen {
-					if rf, ok := extractRootSourceFile(expr[pOpen+1 : pEnd]); ok {
+					if rf, ok := extractRootSourceFile(expr[pOpen+1:pEnd], bname); ok {
 						return moduleRef{localFile: rf}
 					}
 				}
@@ -228,7 +243,7 @@ func parseBuildZig(src []byte) *buildManifest {
 			name = extractString(v)
 		}
 		if v, ok := fields["root_source_file"]; ok {
-			rootFile = extractPathExpr(v)
+			rootFile = pathOf(v)
 		}
 		if v, ok := fields["root_module"]; ok {
 			rootModExpr = v
@@ -243,6 +258,52 @@ func parseBuildZig(src []byte) *buildManifest {
 			hasOpts = true
 		}
 		return rootFile, rootModExpr, name, imports, hasOpts
+	}
+
+	// rootOf resolves the root module of a compile step (addTest, addExecutable...): a literal root_source_file, or a
+	// root_module expression (a module variable, `<artifact>.root_module`, or an inline b.createModule(...)). It returns the root
+	// file ("" when not statically known), the module's import bindings, and whether running it needs `zig build` (imports,
+	// link options, or a module shared with an artifact, which carries that artifact's target and options).
+	rootOf := func(rf string, rmExpr []zigscan.Token, imps map[string]moduleRef, hasOpts bool) (string, map[string]moduleRef, bool) {
+		needsBuild := hasOpts || len(imps) > 0
+		if rf != "" || len(rmExpr) == 0 {
+			return rf, imps, needsBuild
+		}
+		ref := resolveModExpr(rmExpr)
+		if ref.localFile == "" {
+			return "", imps, needsBuild
+		}
+		merge := func(src map[string]moduleRef) {
+			for k, v := range src {
+				if imps == nil {
+					imps = map[string]moduleRef{}
+				}
+				imps[k] = v
+			}
+		}
+		rmTrim := trimExpr(rmExpr)
+		if art, ok := rootModuleOwner(rmTrim); ok {
+			// `exe.root_module`: the artifact's bindings (`exe.root_module.addImport`, inline .imports) are the module's.
+			merge(m.varImports[art])
+			needsBuild = true
+		} else if len(rmTrim) == 1 && rmTrim[0].Kind == zigscan.Word {
+			// Inherit any imports attached to the root module variable.
+			if vImps := m.varImports[rmTrim[0].Text]; len(vImps) > 0 {
+				merge(vImps)
+				needsBuild = true
+			}
+		}
+		// Inline imports from b.createModule(.{ .imports = ... }).
+		if idx := findMethodCall(rmExpr, "createModule"); idx >= 0 && idx+1 < len(rmExpr) && rmExpr[idx+1].Text == "(" {
+			if ce := matchingParen(rmExpr, idx+1); ce > idx+1 {
+				_, _, _, cImps, cOpts := parseModuleFields(rmExpr[idx+2 : ce])
+				if cOpts || len(cImps) > 0 {
+					needsBuild = true
+				}
+				merge(cImps)
+			}
+		}
+		return ref.localFile, imps, needsBuild
 	}
 
 	// Single sequential pass over statements/method calls in build.zig.
@@ -302,6 +363,18 @@ func parseBuildZig(src []byte) *buildManifest {
 					}
 				}
 
+			case "addExecutable", "addLibrary", "addStaticLibrary", "addSharedLibrary", "addObject":
+				// Record the artifact's root module so `addTest(.{ .root_module = exe.root_module })` resolves.
+				if assignedVar != "" && len(args) >= 1 {
+					rf, rmExpr, _, imps, _ := parseModuleFields(args[0])
+					if root, rImps, _ := rootOf(rf, rmExpr, imps, false); root != "" {
+						m.varArtifacts[assignedVar] = root
+						for k, v := range rImps {
+							addImportTo(assignedVar, k, v)
+						}
+					}
+				}
+
 			case "addAnonymousImport":
 				if len(args) >= 2 {
 					name := extractString(args[0])
@@ -317,41 +390,7 @@ func parseBuildZig(src []byte) *buildManifest {
 					continue
 				}
 				rf, rmExpr, name, imps, hasOpts := parseModuleFields(args[0])
-				needsBuild := hasOpts || len(imps) > 0
-				if rf == "" && len(rmExpr) > 0 {
-					ref := resolveModExpr(rmExpr)
-					if ref.localFile != "" {
-						rf = ref.localFile
-						// Inherit any imports attached to the root module variable.
-						rmTrim := trimExpr(rmExpr)
-						if len(rmTrim) == 1 && rmTrim[0].Kind == zigscan.Word {
-							if vImps := m.varImports[rmTrim[0].Text]; len(vImps) > 0 {
-								if imps == nil {
-									imps = map[string]moduleRef{}
-								}
-								for k, v := range vImps {
-									imps[k] = v
-								}
-								needsBuild = true
-							}
-						}
-						// Also extract inline imports from b.createModule(.{ .imports = ... }).
-						if idx := findMethodCall(rmExpr, "createModule"); idx >= 0 && idx+1 < len(rmExpr) && rmExpr[idx+1].Text == "(" {
-							if ce := matchingParen(rmExpr, idx+1); ce > idx+1 {
-								_, _, _, cImps, cOpts := parseModuleFields(rmExpr[idx+2 : ce])
-								if cOpts || len(cImps) > 0 {
-									needsBuild = true
-								}
-								for k, v := range cImps {
-									if imps == nil {
-										imps = map[string]moduleRef{}
-									}
-									imps[k] = v
-								}
-							}
-						}
-					}
-				}
+				rf, imps, needsBuild := rootOf(rf, rmExpr, imps, hasOpts)
 				if rf == "" {
 					m.opaque = "computed addTest target in build.zig"
 					continue
@@ -392,7 +431,7 @@ func parseBuildZig(src []byte) *buildManifest {
 
 			case "addIncludePath":
 				if len(args) >= 1 {
-					if dir := extractPathExpr(args[0]); dir != "" {
+					if dir := pathOf(args[0]); dir != "" {
 						m.includeDirs = append(m.includeDirs, dir)
 					}
 				}
@@ -412,7 +451,7 @@ func parseBuildZig(src []byte) *buildManifest {
 					if end := matchingBrace(args[0], open); end > open {
 						fs := parseStructFields(args[0], open, end)
 						if fToks, ok := fs["file"]; ok {
-							if p := extractPathExpr(fToks); p != "" {
+							if p := pathOf(fToks); p != "" {
 								m.cSourceFiles = append(m.cSourceFiles, p)
 								parsed = true
 							}
@@ -429,7 +468,7 @@ func parseBuildZig(src []byte) *buildManifest {
 				}
 
 			case "addCSourceFiles":
-				if files, ok := parseCSourceFilesArgs(args); ok {
+				if files, ok := parseCSourceFilesArgs(args, bname); ok {
 					m.cSourceFiles = append(m.cSourceFiles, files...)
 				} else if m.opaque == "" {
 					m.opaque = "computed addCSourceFiles in build.zig"
@@ -453,7 +492,7 @@ func parseBuildZig(src []byte) *buildManifest {
 			case "step":
 				if len(args) >= 1 {
 					stepName := extractString(args[0])
-					if stepName == "test" || strings.HasPrefix(stepName, "test-") || strings.HasPrefix(stepName, "test_") {
+					if isTestStepName(stepName) {
 						m.hasTestStep = true
 					}
 					if assignedVar != "" && stepName != "" {
@@ -466,23 +505,74 @@ func parseBuildZig(src []byte) *buildManifest {
 					stepName := stepNameOf[receiverVar]
 					if stepName != "" {
 						arg := trimExpr(args[0])
-						// `&b.addRunArtifact(tests).step` or `&run_tests.step`
+						known := false
+						// `&b.addRunArtifact(tests).step`, `&run_tests.step`, `&tests.step` (compile only), or another step `other_step`.
 						if rIdx := findMethodCall(arg, "addRunArtifact"); rIdx >= 0 && rIdx+1 < len(arg) && arg[rIdx+1].Text == "(" {
 							if rEnd := matchingParen(arg, rIdx+1); rEnd > rIdx+2 {
 								inner := trimExpr(arg[rIdx+2 : rEnd])
 								if len(inner) == 1 && inner[0].Kind == zigscan.Word {
 									if idx, ok := varTestIdx[inner[0].Text]; ok {
 										stepTests[stepName] = append(stepTests[stepName], idx)
+										known = true
 									}
 								}
 							}
-						} else if len(arg) >= 3 && arg[0].Text == "&" && arg[1].Kind == zigscan.Word && arg[2].Text == "." {
+						} else if len(arg) == 4 && arg[0].Text == "&" && arg[1].Kind == zigscan.Word && arg[2].Text == "." && arg[3].Text == "step" {
 							if idx, ok := runOfTest[arg[1].Text]; ok {
 								stepTests[stepName] = append(stepTests[stepName], idx)
+								known = true
+							} else if _, ok := varTestIdx[arg[1].Text]; ok {
+								known = true
 							}
+						} else if len(arg) == 1 && arg[0].Kind == zigscan.Word {
+							if other := stepNameOf[arg[0].Text]; other != "" {
+								stepDeps[stepName] = append(stepDeps[stepName], other)
+								known = true
+							}
+						} else if len(arg) == 5 && arg[0].Text == bname && arg[1].Text == "." && arg[2].Text == "getInstallStep" &&
+							arg[3].Text == "(" && arg[4].Text == ")" {
+							known = true // installing builds artifacts, it runs nothing
+						}
+						if !known && stepUnknown[stepName] == "" {
+							stepUnknown[stepName] = tokensText(arg)
 						}
 					}
 				}
+			}
+		}
+	}
+
+	// A step that depends on another step runs that step's tests (and anything else it runs) too.
+	for changed := true; changed; {
+		changed = false
+		for s, deps := range stepDeps {
+			for _, d := range deps {
+				for _, idx := range stepTests[d] {
+					if !slices.Contains(stepTests[s], idx) {
+						stepTests[s] = append(stepTests[s], idx)
+						changed = true
+					}
+				}
+				if stepUnknown[s] == "" && stepUnknown[d] != "" {
+					stepUnknown[s] = stepUnknown[d]
+					changed = true
+				}
+			}
+		}
+	}
+
+	// A test step that also runs something other than a statically resolved addTest (an executable's run, a system command...)
+	// runs code whose inputs bgraph does not model: those files would reach no unit, so the project is opaque.
+	if m.opaque == "" {
+		names := make([]string, 0, len(stepUnknown))
+		for s := range stepUnknown {
+			names = append(names, s)
+		}
+		sortStrings(names)
+		for _, s := range names {
+			if isTestStepName(s) || len(stepTests[s]) > 0 {
+				m.opaque = "test step " + strconv.Quote(s) + " in build.zig depends on " + stepUnknown[s] + ", which is not a statically resolved addTest"
+				break
 			}
 		}
 	}
@@ -535,7 +625,7 @@ func sortStrings(s []string) {
 
 // parseCSourceFilesArgs parses Zig's addCSourceFiles(.{ .root = b.path("..."), .files = &.{ "a.c", "b.c" } })
 // (and legacy addCSourceFiles(&.{ "a.c" }, flags)). Returns ok=false on any non-literal root or file element.
-func parseCSourceFilesArgs(args [][]zigscan.Token) ([]string, bool) {
+func parseCSourceFilesArgs(args [][]zigscan.Token, bname string) ([]string, bool) {
 	if len(args) == 0 {
 		return nil, false
 	}
@@ -546,7 +636,7 @@ func parseCSourceFilesArgs(args [][]zigscan.Token) ([]string, bool) {
 			if filesToks, hasFiles := fs["files"]; hasFiles {
 				root := ""
 				if rootToks, hasRoot := fs["root"]; hasRoot {
-					root = extractPathExpr(rootToks)
+					root = extractPathExpr(rootToks, bname)
 					if root == "" {
 						return nil, false
 					}
@@ -743,12 +833,13 @@ func extractIdentOrString(toks []zigscan.Token) string {
 	return ""
 }
 
-// extractPathExpr extracts a literal relative path from Zig LazyPath forms:
-//   - `b.path("src/main.zig")`
-//   - `.{ .path = "src/main.zig" }`
-//   - `.{ .cwd_relative = "src/main.zig" }`
+// extractPathExpr extracts a literal relative path when toks is exactly one of the Zig LazyPath forms:
+//   - `b.path("src/main.zig")` (b: the build function's parameter, bname; `dep.path(...)` is a path in a dependency)
+//   - `.{ .path = "src/main.zig" }` or `.{ .cwd_relative = "src/main.zig" }`
 //   - `"src/main.zig"`
-func extractPathExpr(toks []zigscan.Token) string {
+//
+// Anything else (a conditional, a concatenation, b.pathJoin, a path of another package) returns "", so callers fail closed.
+func extractPathExpr(toks []zigscan.Token, bname string) string {
 	toks = trimExpr(toks)
 	if len(toks) == 0 {
 		return ""
@@ -756,32 +847,52 @@ func extractPathExpr(toks []zigscan.Token) string {
 	if s := extractString(toks); s != "" {
 		return s
 	}
-	// `b.path("...")` (reject computed `b.pathJoin(...)`)
-	for i := 0; i+2 < len(toks); i++ {
-		if toks[i].Text == "." && toks[i+1].Kind == zigscan.Word && toks[i+1].Text == "path" && toks[i+2].Text == "(" {
-			if end := matchingParen(toks, i+2); end > i+3 {
-				if s := extractString(toks[i+3 : end]); s != "" {
-					return s
-				}
-			}
+	// `b.path("...")`, nothing before or after it.
+	if len(toks) >= 6 && toks[0].Kind == zigscan.Word && toks[0].Text == bname && toks[1].Text == "." &&
+		toks[2].Kind == zigscan.Word && toks[2].Text == "path" && toks[3].Text == "(" && matchingParen(toks, 3) == len(toks)-1 {
+		inner := toks[4 : len(toks)-1]
+		if n := len(inner); n > 0 && inner[n-1].Kind == zigscan.Punct && inner[n-1].Text == "," {
+			inner = inner[:n-1]
 		}
+		return extractString(inner)
 	}
-	if open := findTopStructOpen(toks); open >= 0 {
-		if end := matchingBrace(toks, open); end > open {
-			fs := parseStructFields(toks, open, end)
-			for _, k := range []string{"path", "cwd_relative", "src_path"} {
-				if v, ok := fs[k]; ok {
-					if s := extractString(v); s != "" {
-						return s
-					}
-				}
+	// `.{ .path = "..." }` with that single field.
+	if len(toks) >= 3 && toks[0].Kind == zigscan.Punct && toks[0].Text == "." && toks[1].Kind == zigscan.Punct && toks[1].Text == "{" &&
+		matchingBrace(toks, 1) == len(toks)-1 {
+		fs := parseStructFields(toks, 1, len(toks)-1)
+		if len(fs) != 1 {
+			return ""
+		}
+		for _, k := range []string{"path", "cwd_relative"} {
+			if v, ok := fs[k]; ok {
+				return extractString(v)
 			}
 		}
 	}
 	return ""
 }
 
-func extractRootSourceFile(argToks []zigscan.Token) (string, bool) {
+// buildParamName is the name of build()'s *std.Build parameter (`pub fn build(b: *std.Build)`), "b" when not found.
+func buildParamName(toks []zigscan.Token) string {
+	for i := 0; i+4 < len(toks); i++ {
+		if toks[i].Kind == zigscan.Word && toks[i].Text == "fn" && toks[i+1].Text == "build" && toks[i+2].Text == "(" &&
+			toks[i+3].Kind == zigscan.Word && toks[i+4].Text == ":" {
+			return toks[i+3].Text
+		}
+	}
+	return "b"
+}
+
+// rootModuleOwner reports whether expr is `<var>.root_module` and returns var.
+func rootModuleOwner(expr []zigscan.Token) (string, bool) {
+	expr = trimExpr(expr)
+	if len(expr) == 3 && expr[0].Kind == zigscan.Word && expr[1].Text == "." && expr[2].Kind == zigscan.Word && expr[2].Text == "root_module" {
+		return expr[0].Text, true
+	}
+	return "", false
+}
+
+func extractRootSourceFile(argToks []zigscan.Token, bname string) (string, bool) {
 	open := findTopStructOpen(argToks)
 	if open < 0 {
 		return "", false
@@ -792,7 +903,7 @@ func extractRootSourceFile(argToks []zigscan.Token) (string, bool) {
 	}
 	fs := parseStructFields(argToks, open, end)
 	if v, ok := fs["root_source_file"]; ok {
-		if p := extractPathExpr(v); p != "" {
+		if p := extractPathExpr(v, bname); p != "" {
 			return p, true
 		}
 	}
@@ -898,4 +1009,26 @@ func findReceiverVar(toks []zigscan.Token, dotIdx int) string {
 		return toks[j].Text
 	}
 	return ""
+}
+
+// isTestStepName reports whether a build step name is a test step bgraph runs: "test", "test-*" or "test_*".
+func isTestStepName(s string) bool {
+	return s == "test" || strings.HasPrefix(s, "test-") || strings.HasPrefix(s, "test_")
+}
+
+// tokensText renders an expression for a message (tokens joined without spaces; at most 60 bytes).
+func tokensText(toks []zigscan.Token) string {
+	var sb strings.Builder
+	for _, tk := range toks {
+		if tk.Kind == zigscan.String {
+			sb.WriteString(strconv.Quote(tk.Decoded))
+		} else {
+			sb.WriteString(tk.Text)
+		}
+	}
+	s := sb.String()
+	if len(s) > 60 {
+		s = s[:57] + "..."
+	}
+	return s
 }
