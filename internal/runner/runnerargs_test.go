@@ -498,3 +498,33 @@ func TestRunnerArgsReviewFixes(t *testing.T) {
 		}
 	})
 }
+
+// TestGradleUserTestsOption: a user --tests is a Test task option, so it follows every test task (never the testClasses
+// task of a project the class layer emptied) instead of preceding the task list, where Gradle rejects it. The class layer's
+// init script stays: Gradle ANDs command-line --tests with build-script includes, so both narrowings apply.
+func TestGradleUserTestsOption(t *testing.T) {
+	oldGOOS := jvmGOOS
+	jvmGOOS = "linux"
+	defer func() { jvmGOOS = oldGOOS }()
+	listDir := t.TempDir()
+	p, err := Commands(model.Selection{Scope: model.TierGraph, Tests: []model.SelectedTest{
+		{Unit: "gradle::a", Project: "a", Package: ":a", Runner: "gradle", ClassFilter: true, Classes: []string{"p.ATest"},
+			RunnerArgs: []string{"--offline", "--tests", "*Smoke*", "--tests=*Fast*"}},
+		{Unit: "gradle::b", Project: "b", Package: ":b", Runner: "gradle",
+			RunnerArgs: []string{"--offline", "--tests", "*Smoke*", "--tests=*Fast*"}},
+		{Unit: "gradle::c", Project: "c", Package: ":c", Runner: "gradle", ClassFilter: true,
+			RunnerArgs: []string{"--offline", "--tests", "*Smoke*", "--tests=*Fast*"}},
+	}}, Options{ListDir: listDir})
+	if err != nil || len(p.Commands) != 1 {
+		t.Fatalf("gradle: %+v, %v", p, err)
+	}
+	argv := p.Commands[0].Argv
+	if argv[0] != "gradle" || argv[1] != "-I" || p.Commands[0].ListFile == "" {
+		t.Fatalf("class filter init script missing: %v", argv)
+	}
+	tsts := []string{"--tests", "*Smoke*", "--tests", "*Fast*"}
+	want := append(append(append(append([]string{"--offline", ":a:test"}, tsts...), ":b:test"), tsts...), ":c:testClasses")
+	if got := argv[3:]; !reflect.DeepEqual(got, want) {
+		t.Errorf("gradle argv tail = %v, want %v", got, want)
+	}
+}

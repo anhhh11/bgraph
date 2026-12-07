@@ -357,6 +357,9 @@ Placement details:
   `-a`/`--arch`, `--os`, `-v`, `-p:`, `--no-restore`, MSBuild switches...).
 - `maven`: with a `-Dtest` of your own (in `[runner_args]` or `MAVEN_ARGS`), the class layer does not add its class list;
   narrowed modules run with your `-Dtest`.
+- `gradle`: `--tests` is an option of the test task, so it is repeated after every `:<project>:test` task (not after the
+  `testClasses` task of a project with no affected class). Gradle requires both the command-line `--tests` patterns and
+  the class layer's build-script filter to match a test, so both narrowings apply.
 - `cargo`: target selectors (`--lib`, `--bins`, `--all-targets`...) are left out of the separate `cargo test --doc` command.
 - `ctest`: arguments after `--` go to the test executables (CTest 4.4 or later). `meson`: they are passed as
   `--test-args`.
