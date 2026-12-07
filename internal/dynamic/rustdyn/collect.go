@@ -3,6 +3,7 @@ package rustdyn
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -55,6 +56,8 @@ type Target struct {
 	Outside    []string // path dependencies outside the repository
 	Incomplete []string // target-level incomplete reasons (e.g. missing .d dep-info for compiled repo artifacts)
 	bin        string
+	cargoArgs  []string // `test <selection>` of the build (without --no-run), to run the binary through cargo
+	cargoEnv   []string // environment of the build
 	Elapsed    time.Duration
 }
 
@@ -204,14 +207,15 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 		tg.Err = "unsupported target kind " + u.Kind
 		return
 	}
-	args := []string{"test", "--no-run", "--message-format=json-render-diagnostics", "--target-dir", targetDir}
+	sel := []string{"--message-format=json-render-diagnostics", "--target-dir", targetDir}
 	if u.Package != "" {
-		args = append(args, "-p", u.Package)
+		sel = append(sel, "-p", u.Package)
 	} else {
-		args = append(args, "--manifest-path", "Cargo.toml")
+		sel = append(sel, "--manifest-path", "Cargo.toml")
 	}
-	args = append(args, tf...)
-	args = append(args, opt.BuildArgs...)
+	sel = append(sel, tf...)
+	sel = append(sel, opt.BuildArgs...)
+	args := append([]string{"test", "--no-run"}, sel...)
 
 	pkgAbs := opt.abs(u.Dir)
 	cmd := exec.CommandContext(ctx, opt.Cargo, args...)
@@ -224,6 +228,9 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 		return
 	}
 	cmd.Env = append(buildEnv, "LLVM_PROFILE_FILE="+discardProfile)
+	// Cargo passes --quiet on to libtest, whose terse output names no test: the runs leave it out (it changes no artifact).
+	tg.cargoArgs = append([]string{"test"}, slices.DeleteFunc(slices.Clone(sel), func(a string) bool { return a == "-q" || a == "--quiet" })...)
+	tg.cargoEnv = buildEnv
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	setProcessGroup(cmd)
@@ -361,19 +368,19 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 	// binary's atexit profile dump never writes default_*.profraw into pkgAbs).
 	lctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	lcmd := exec.CommandContext(lctx, tg.bin, "--list", "--format=terse")
-	lcmd.Dir = pkgAbs
-	lcmd.Env = testProcessEnv(opt.Env, pkgAbs, u.Package, discardProfile)
+	lcmd := tg.cargoRun(lctx, opt, discardProfile, "--list", "--format=terse")
 	var lout, lerr bytes.Buffer
 	lcmd.Stdout, lcmd.Stderr = &lout, &lerr
-	setProcessGroup(lcmd)
-	lcmd.Cancel = func() error { return killTree(lcmd) }
-	lcmd.WaitDelay = 10 * time.Second
 	if err := lcmd.Run(); err != nil {
 		tg.Err = fmt.Sprintf("--list: %v %s", err, firstN(strings.TrimSpace(lerr.String()+" "+lout.String()), 300))
 		return
 	}
-	names, err := ParseTestList(lout.String())
+	listed, rebuilt := cargoRunOutput(lout.String())
+	if rebuilt != "" {
+		tg.Err = "--list: " + rebuilt
+		return
+	}
+	names, err := ParseTestList(listed)
 	if err != nil {
 		tg.Err = "--list: " + err.Error()
 		return
@@ -381,26 +388,52 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 	tg.Names = names
 }
 
-func testProcessEnv(extra []string, manifestDir, pkgName, profPattern string) []string {
-	env := rustEnv(extra)
-	set := func(k, v string) {
-		if v == "" {
-			return
+// cargoRun returns the command running the target's test binary through `cargo test <the build's selection> -- <libtest>`,
+// with the build's environment (so that Cargo finds the binary fresh and runs it as is) and LLVM_PROFILE_FILE. Cargo, not
+// bgraph, gives the test process what `cargo test` gives it: the variables Cargo sets for crates (CARGO, CARGO_MANIFEST_DIR,
+// CARGO_PKG_*...) and build scripts' rustc-env, the dynamic library search path (target/*/deps, build-script link-search
+// directories, the sysroot) and target.<triple>.runner. Reproducing those by hand would miss some, and a test reading one
+// would be recorded on another path than in the project's runs. The cost is Cargo's start-up and freshness check per run.
+func (tg *Target) cargoRun(ctx context.Context, opt RunOptions, profile string, libtest ...string) *exec.Cmd {
+	args := append(slices.Clone(tg.cargoArgs), "--")
+	args = append(args, libtest...)
+	cmd := exec.CommandContext(ctx, opt.Cargo, args...)
+	cmd.Dir = opt.abs(tg.Unit.Dir)
+	cmd.Env = append(slices.Clone(tg.cargoEnv), "LLVM_PROFILE_FILE="+profile)
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error { return killTree(cmd) }
+	cmd.WaitDelay = 10 * time.Second
+	return cmd
+}
+
+// cargoRunOutput splits the stdout of a cargoRun into the test binary's output (Cargo's JSON messages removed) and why
+// the run cannot be used ("" when it can): Cargo rebuilt an artifact, so the binary that ran is not the one whose
+// coverage mapping llvm-cov reads.
+func cargoRunOutput(out string) (string, string) {
+	var b strings.Builder
+	rebuilt := ""
+	for _, line := range strings.SplitAfter(out, "\n") {
+		t := strings.TrimSpace(line)
+		if !strings.HasPrefix(t, "{\"reason\":") {
+			b.WriteString(line)
+			continue
 		}
-		out := env[:0]
-		for _, kv := range env {
-			n, _, _ := strings.Cut(kv, "=")
-			if n == k || runtime.GOOS == "windows" && strings.EqualFold(n, k) {
-				continue
-			}
-			out = append(out, kv)
+		var msg struct {
+			Reason string `json:"reason"`
+			Fresh  *bool  `json:"fresh"`
+			Target struct {
+				Name string `json:"name"`
+			} `json:"target"`
 		}
-		env = append(out, k+"="+v)
+		if json.Unmarshal([]byte(t), &msg) != nil {
+			b.WriteString(line)
+			continue
+		}
+		if msg.Reason == "compiler-artifact" && msg.Fresh != nil && !*msg.Fresh && rebuilt == "" {
+			rebuilt = "cargo rebuilt " + msg.Target.Name + " between the build and the run: the binary that ran is not the one recorded"
+		}
 	}
-	set("CARGO_MANIFEST_DIR", manifestDir)
-	set("CARGO_PKG_NAME", pkgName)
-	set("LLVM_PROFILE_FILE", profPattern)
-	return env
+	return b.String(), rebuilt
 }
 
 // Collect builds every target's instrumented test binary, lists its test functions, then runs each kept test function alone in
@@ -520,22 +553,22 @@ func runTest(ctx context.Context, opt RunOptions, profDir string, tg *Target, na
 	defer cancel()
 	runArgs := append([]string{"--exact", "--test-threads=1"}, opt.TestArgs...)
 	runArgs = append(runArgs, name)
-	pkgAbs := opt.abs(tg.Unit.Dir)
 	profPattern := filepath.Join(profDir, "bgraph-%p-%m.profraw")
-	cmd := exec.CommandContext(rctx, tg.bin, runArgs...)
-	cmd.Dir = pkgAbs
-	cmd.Env = testProcessEnv(opt.Env, pkgAbs, tg.Unit.Package, profPattern)
+	cmd := tg.cargoRun(rctx, opt, profPattern, runArgs...)
 	var tb tailBuffer
 	var fullOut bytes.Buffer
 	mw := &multiLimitedWriter{tail: &tb, buf: &fullOut, max: 256 * 1024}
 	cmd.Stdout, cmd.Stderr = mw, mw
-	setProcessGroup(cmd)
-	cmd.Cancel = func() error { return killTree(cmd) }
-	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()
 	o.Tail = tb.String()
 	// Include o.Tail so tests printing >256 KiB (e.g. under --nocapture) do not lose libtest's trailing verdict line.
-	v := ParseTestOutput(fullOut.String()+"\n"+o.Tail, name)
+	full, rebuilt := cargoRunOutput(fullOut.String())
+	tail, _ := cargoRunOutput(o.Tail)
+	if rebuilt != "" {
+		o.Err = rebuilt
+		return o
+	}
+	v := ParseTestOutput(full+"\n"+tail, name)
 	o.Ran, o.Ignored, o.NoTests = v.Ran, v.Ignored, v.NoTests
 	if rctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 		o.TimedOut = true

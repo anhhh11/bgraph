@@ -129,6 +129,25 @@ func runFakeRustE2E(role string, args []string) int {
 				return 1
 			}
 			depsDir := filepath.Join(targetDir, "debug", "deps")
+			if !slices.Contains(args, "--no-run") {
+				// cargo test <selection> -- <libtest>: run the built binary.
+				if i := slices.Index(args, "--"); i >= 0 && (slices.Contains(args[:i], "-q") || slices.Contains(args[:i], "--quiet")) {
+					fmt.Fprintln(os.Stderr, "fake cargo: --quiet makes libtest output terse")
+					return 2
+				}
+				i := slices.Index(args, "--")
+				exe := filepath.Join(depsDir, strings.NewReplacer(":", "_", "/", "_").Replace(key), "fake-rust-testbin"+ext)
+				cmd := exec.Command(exe, args[i+1:]...)
+				cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+				if err := cmd.Run(); err != nil {
+					if ee, ok := err.(*exec.ExitError); ok {
+						return ee.ExitCode()
+					}
+					fmt.Fprintln(os.Stderr, err)
+					return 2
+				}
+				return 0
+			}
 			_ = os.MkdirAll(depsDir, 0o755)
 			for rel, content := range tg.DepFiles {
 				_ = os.WriteFile(filepath.Join(depsDir, rel), []byte(content), 0o644)

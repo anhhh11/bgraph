@@ -1706,9 +1706,15 @@ would be recorded taking a different branch than in the project's own runs:
 cargo test --no-run --message-format=json-render-diagnostics --target-dir <tmp>/target -p <pkg> <target-flag>
 ```
 
-lists tests via `<binary> --list --format=terse` (refusing custom harnesses and benchmark items), then runs each kept test
-function alone in an isolated process tree with `LLVM_PROFILE_FILE=<tmp>/bgraph-%p-%m.profraw`, `CARGO_MANIFEST_DIR`,
-`CARGO_PKG_NAME` and `<binary> --exact --test-threads=1 <name>`. Profiles are merged with `llvm-profdata merge -sparse` and
+lists tests with `cargo test <same selection> -- --list --format=terse` (refusing custom harnesses and benchmark items),
+then runs each kept test function alone in an isolated process tree with
+`LLVM_PROFILE_FILE=<tmp>/bgraph-%p-%m.profraw cargo test <same selection> -- --exact --test-threads=1 <name>`, with the
+build's environment so that Cargo finds the binary fresh and runs it as is. Running through Cargo gives the test process
+what `cargo test` gives it — the variables Cargo sets for crates (`CARGO`, `CARGO_MANIFEST_DIR`, `CARGO_PKG_*`...) and
+build scripts' `rustc-env`, the dynamic library search path (`target/*/deps`, build-script `rustc-link-search` directories,
+the sysroot) and `target.<triple>.runner` — which bgraph would otherwise have to reproduce. A run in which Cargo reports a rebuilt
+artifact (`"fresh": false`) is not used: the binary that ran would not be the one whose coverage mapping is exported.
+Profiles are merged with `llvm-profdata merge -sparse` and
 exported with `llvm-cov export --format=text --summary-only=false`. Recording requires `llvm-profdata` and `llvm-cov`
 (`rustup component add llvm-tools-preview`); selection time with imported records needs only `cargo` and `rustc`.
 
