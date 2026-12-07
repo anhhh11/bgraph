@@ -438,6 +438,25 @@ func Narrow(sel model.Selection, p Params) model.Selection {
 	out.Tests = slices.Clone(sel.Tests)
 	out.Narrowed = slices.Clone(sel.Narrowed)
 	removedTotal := 0
+	// The targets of a package (lib, bins, integration tests) share its directory: scan each tree's sources once per directory.
+	type readsKey struct {
+		head bool
+		dir  string
+	}
+	readsCache := map[readsKey]string{}
+	readsOwn := func(head bool, dir string) string {
+		k := readsKey{head, dir}
+		if why, ok := readsCache[k]; ok {
+			return why
+		}
+		t := p.Base
+		if head {
+			t = p.Head
+		}
+		why := ReadsOwnSources(t, dir, TargetRsFiles(t, dir))
+		readsCache[k] = why
+		return why
+	}
 	for i, t := range out.Tests {
 		if !Narrowable(t, p.UnitEco[t.Unit]) {
 			continue
@@ -456,11 +475,11 @@ func Narrow(sel model.Selection, p Params) model.Selection {
 			keep("the static graph reaches it from a changed file through an include!, build script, binary-dependency or unowned-file edge")
 			continue
 		}
-		if why := ReadsOwnSources(p.Base, dir, TargetRsFiles(p.Base, dir)); why != "" {
+		if why := readsOwn(false, dir); why != "" {
 			keep("its tests may read the package's Rust sources as data (" + why + ")")
 			continue
 		}
-		if why := ReadsOwnSources(p.Head, dir, TargetRsFiles(p.Head, dir)); why != "" {
+		if why := readsOwn(true, dir); why != "" {
 			keep("its tests may read the package's Rust sources as data (" + why + ")")
 			continue
 		}
