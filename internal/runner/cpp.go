@@ -101,6 +101,8 @@ func cppCommands(tests []model.SelectedTest, opt Options) ([]Command, error) {
 		if strings.HasPrefix(buildDir, "-") {
 			buildDir = "./" + buildDir
 		}
+		// Arguments after `--` are for the test executables: ctest (4.4 or later) forwards them from the end of its
+		// command line, meson takes them through --test-args.
 		preDash, postDash := splitAtToken(g.rArgs, "--")
 		cmd := Command{Runner: k.runner, Project: k.project, Env: mergeEnv(g.rEnv)}
 		var build []string
@@ -114,7 +116,13 @@ func cppCommands(tests []model.SelectedTest, opt Options) ([]Command, error) {
 			}
 			cmd.Argv = append(cmd.Argv, preDash...)
 		case cpp.MesonRunner:
+			// meson test has no `--` pass-through (its positional arguments are test names): arguments for the test
+			// executables go through --test-args, which meson splits with shlex.
 			cmd.Argv = append([]string{"meson", "test", "-C", buildDir, "--print-errorlogs"}, preDash...)
+			if len(postDash) > 1 {
+				cmd.Argv = append(cmd.Argv, "--test-args="+posixQuoteJoin(postDash[1:])) // "=": argparse reads a separate "-..." value as an option
+			}
+			postDash = nil
 		}
 		wholeArgv := append(slices.Clone(cmd.Argv), postDash...)
 		if !cppLineFits(k.project, wholeArgv, maxArgs(opt)) || (build != nil && !cppLineFits(k.project, build, maxArgs(opt))) {

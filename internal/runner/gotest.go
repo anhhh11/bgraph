@@ -12,6 +12,10 @@ import (
 // goNote is attached to every plan that contains go commands.
 const goNote = "go: one `go test` per module, run in the module directory with package paths relative to it (a go.work above it still applies); go test has no argument file, so long lists are split into batches"
 
+// goArgsSeps are the tokens after which `go test` passes every argument to the test binary (cmd/go testflag.go: -args and
+// --args, and a `--` terminator, which go test keeps with the arguments that follow it). Package paths must come before them.
+var goArgsSeps = []string{"-args", "--args", "--"}
+
 // goRunFilter returns the -run value that runs exactly the given top-level test functions ("^$": none, the package is still
 // compiled and vetted).
 func goRunFilter(names []string) string {
@@ -56,7 +60,7 @@ func goCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) {
 			continue
 		}
 		if t.ClassFilter {
-			preArgs, postArgs := splitAtToken(g.rArgs, "-args")
+			preArgs, postArgs := splitAtToken(g.rArgs, goArgsSeps...)
 			argv := make([]string, 0, 5+len(preArgs)+len(postArgs))
 			argv = append(argv, "go", "test")
 			argv = append(argv, preArgs...)
@@ -83,7 +87,7 @@ func goCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) {
 	var cmds []Command
 	for _, k := range keys {
 		g := groups[k]
-		preArgs, postArgs := splitAtToken(g.rArgs, "-args")
+		preArgs, postArgs := splitAtToken(g.rArgs, goArgsSeps...)
 		prefix := append([]string{"go", "test"}, preArgs...)
 		if g.whole {
 			argv := append(append([]string(nil), prefix...), "./...")

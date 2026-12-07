@@ -1,7 +1,9 @@
 package runner
 
 import (
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -280,7 +282,7 @@ func TestRunnerArgsAndEnvPlacementAcrossEcosystems(t *testing.T) {
 				},
 				{
 					Unit: "dart/test/a_test.dart", Project: "dart", Runner: "dart", Files: []string{"dart/test/a_test.dart"},
-					RunnerArgs: []string{"-t", "fast", "--", "--vm"},
+					RunnerArgs: []string{"-t", "fast", "--reporter", "expanded"},
 				},
 			},
 		}
@@ -297,10 +299,10 @@ func TestRunnerArgsAndEnvPlacementAcrossEcosystems(t *testing.T) {
 		if want := []string{"swift", "test", "--skip", `^(?:BetaTests)\.`, "--parallel"}; !reflect.DeepEqual(xp.Commands[2].Argv, want) {
 			t.Errorf("swift: %+v", xp.Commands[2])
 		}
-		if want := []string{"meson", "test", "-C", "build", "--print-errorlogs", "--suite", "unit", "one", "--", "--verbose"}; !reflect.DeepEqual(xp.Commands[3].Argv, want) {
+		if want := []string{"meson", "test", "-C", "build", "--print-errorlogs", "--suite", "unit", "--test-args=--verbose", "one"}; !reflect.DeepEqual(xp.Commands[3].Argv, want) {
 			t.Errorf("meson: %+v", xp.Commands[3])
 		}
-		if want := []string{"dart", "test", "-t", "fast", "test/a_test.dart", "--", "--vm"}; !reflect.DeepEqual(xp.Commands[4].Argv, want) {
+		if want := []string{"dart", "test", "-t", "fast", "--reporter", "expanded", "test/a_test.dart"}; !reflect.DeepEqual(xp.Commands[4].Argv, want) {
 			t.Errorf("dart: %+v", xp.Commands[4])
 		}
 	})
@@ -317,7 +319,7 @@ func TestRunnerArgsAndEnvPlacementAcrossEcosystems(t *testing.T) {
 					"--logger", "trx", "-l:console;verbosity=detailed", "--results-directory", "TestResults",
 					"--no-build", "--blame-hang", "--blame-hang-timeout", "5m", "--filter=Category=Fast",
 					"--collect:XPlat Code Coverage", "-s", "test.runsettings", "-d", "diag.log",
-					"-a", "adapters", "-e", "FOO=1", "-t", "--report-trx", "--", "RunConfiguration.MaxCpuCount=1",
+					"--test-adapter-path", "adapters", "-a", "x64", "-e", "FOO=1", "-t", "--report-trx", "--", "RunConfiguration.MaxCpuCount=1",
 				},
 				RunnerEnv: []string{"DOTNET_NOLOGO=1"},
 			}},
@@ -326,7 +328,7 @@ func TestRunnerArgsAndEnvPlacementAcrossEcosystems(t *testing.T) {
 		if err != nil || len(dp.Commands) != 1 {
 			t.Fatalf("dotnet 0-class build: %+v, %v", dp, err)
 		}
-		wantDotnetBuild := []string{"dotnet", "build", "App.Tests/App.Tests.csproj", "-c", "Release", "-r", "linux-x64", "-p:TreatWarningsAsErrors=true", "--no-restore"}
+		wantDotnetBuild := []string{"dotnet", "build", "App.Tests/App.Tests.csproj", "-c", "Release", "-r", "linux-x64", "-p:TreatWarningsAsErrors=true", "--no-restore", "-a", "x64"}
 		if !reflect.DeepEqual(dp.Commands[0].Argv, wantDotnetBuild) || !reflect.DeepEqual(dp.Commands[0].Env, []string{"DOTNET_NOLOGO=1"}) {
 			t.Errorf("dotnet 0-class build got %+v, want argv %v", dp.Commands[0], wantDotnetBuild)
 		}
@@ -383,6 +385,116 @@ func TestRunnerArgsAndEnvPlacementAcrossEcosystems(t *testing.T) {
 		}
 		if want := []string{"ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error", "-j8", "-R", "^(fast)$"}; !reflect.DeepEqual(cp.Commands[2].Argv, want) {
 			t.Errorf("cpp fast ctest step: %+v", cp.Commands[2])
+		}
+	})
+}
+
+// TestRunnerArgsReviewFixes pins the runner_args handling fixed after review: go test terminators, the dotnet build-only
+// allowlist (MTP switches, -a = --arch), a user --filter combined with the class filter, a user -Dtest with the Maven class
+// layer, cargo target selectors on the --doc command, meson --test-args, and dart arguments before the test paths.
+func TestRunnerArgsReviewFixes(t *testing.T) {
+	run := func(t *testing.T, tests ...model.SelectedTest) Plan {
+		t.Helper()
+		p, err := Commands(model.Selection{Scope: model.TierGraph, Tests: tests}, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("go terminators", func(t *testing.T) {
+		for _, sep := range []string{"-args", "--args", "--"} {
+			p := run(t,
+				model.SelectedTest{Unit: "go:a", Project: ".", Runner: "go", RunnerArgs: []string{"-count=1", sep, "-update"}},
+				model.SelectedTest{Unit: "go:b", Project: ".", Runner: "go", RunnerArgs: []string{"-count=1", sep, "-update"}},
+				model.SelectedTest{Unit: "go:c", Project: ".", Runner: "go", ClassFilter: true, Classes: []string{"TestC"}, RunnerArgs: []string{"-count=1", sep, "-update"}},
+			)
+			if want := []string{"go", "test", "-count=1", "./a", "./b", sep, "-update"}; !reflect.DeepEqual(p.Commands[0].Argv, want) {
+				t.Errorf("%s: packages after the terminator: %v", sep, p.Commands[0].Argv)
+			}
+			if want := []string{"go", "test", "-count=1", "-run", "^(TestC)$", "./c", sep, "-update"}; !reflect.DeepEqual(p.Commands[1].Argv, want) {
+				t.Errorf("%s: filtered package after the terminator: %v", sep, p.Commands[1].Argv)
+			}
+		}
+	})
+
+	t.Run("dotnet build-only MTP switches", func(t *testing.T) {
+		p := run(t, model.SelectedTest{
+			Unit: "dotnet:P/P.csproj", Project: "P", Package: "P/P.csproj", Runner: "dotnet", Config: "global.json",
+			ClassFilter: true,
+			RunnerArgs: []string{"--coverage", "--crashdump", "--hangdump", "--hangdump-timeout", "5m", "--timeout", "10m",
+				"--retry-failed-tests", "3", "--output", "Detailed", "-c", "Release", "--arch", "x64", "-bl", "/p:CI=true"},
+		})
+		want := []string{"dotnet", "build", "P/P.csproj", "-c", "Release", "--arch", "x64", "-bl", "/p:CI=true"}
+		if !reflect.DeepEqual(p.Commands[0].Argv, want) || !strings.Contains(p.Commands[0].Note, "left out") {
+			t.Errorf("dotnet MTP build-only: %+v, want %v", p.Commands[0], want)
+		}
+	})
+
+	t.Run("dotnet user filter", func(t *testing.T) {
+		p := run(t, model.SelectedTest{
+			Unit: "dotnet:P/P.csproj", Project: "P", Package: "P/P.csproj", Runner: "dotnet",
+			ClassFilter: true, Classes: []string{"N.A", "N.B"},
+			RunnerArgs: []string{"--filter", "Category!=Slow", "-c", "Release"},
+		})
+		want := []string{"dotnet", "test", "P/P.csproj", "--filter", "(Category!=Slow)&(FullyQualifiedName~N.A|FullyQualifiedName~N.B)", "-c", "Release"}
+		if !reflect.DeepEqual(p.Commands[0].Argv, want) {
+			t.Errorf("dotnet filters: %v, want %v", p.Commands[0].Argv, want)
+		}
+		long := make([]string, 0, 400)
+		for i := range 400 {
+			long = append(long, fmt.Sprintf("N.Class%03d", i))
+		}
+		p = run(t, model.SelectedTest{
+			Unit: "dotnet:P/P.csproj", Project: "P", Package: "P/P.csproj", Runner: "dotnet",
+			ClassFilter: true, Classes: long, RunnerArgs: []string{"-c", "Release"},
+		})
+		if !slices.ContainsFunc(p.Notes, func(n string) bool { return strings.Contains(n, "and its runner_args are longer") }) {
+			t.Errorf("dotnet long filter note: %v", p.Notes)
+		}
+	})
+
+	t.Run("maven user -Dtest", func(t *testing.T) {
+		p := run(t, model.SelectedTest{
+			Unit: "jvm:m", Project: "m", Runner: "maven", ClassFilter: true, Classes: []string{"p.ATest"},
+			RunnerArgs: []string{"-Dtest=Smoke*"},
+		})
+		for _, c := range p.Commands {
+			for _, kv := range c.Env {
+				if strings.HasPrefix(kv, "MAVEN_ARGS=") && strings.Contains(kv, "-Dtest=") {
+					t.Errorf("class list added next to the user's -Dtest: %+v", c)
+				}
+			}
+		}
+		if last := p.Commands[len(p.Commands)-1]; !reflect.DeepEqual(last.Argv, []string{"mvn", "-Dtest=Smoke*", "-pl", "m", "verify"}) {
+			t.Errorf("maven step 2: %v", last.Argv)
+		}
+		if !slices.ContainsFunc(p.Notes, func(n string) bool { return strings.Contains(n, "already set -Dtest") }) {
+			t.Errorf("maven note missing: %v", p.Notes)
+		}
+	})
+
+	t.Run("cargo doc command", func(t *testing.T) {
+		p := run(t,
+			model.SelectedTest{Unit: ".::lib", Project: ".", Package: "c", Runner: "cargo", RunnerArgs: []string{"--all-targets", "--bin", "tool", "--features", "x", "--", "--nocapture"}},
+			model.SelectedTest{Unit: ".::doc", Project: ".", Package: "c", Runner: "cargo", RunnerArgs: []string{"--all-targets", "--bin", "tool", "--features", "x", "--", "--nocapture"}},
+		)
+		var doc []string
+		for _, c := range p.Commands {
+			if slices.Contains(c.Argv, "--doc") {
+				doc = c.Argv
+			}
+		}
+		if want := []string{"cargo", "test", "-p", "c", "--doc", "--features", "x", "--", "--nocapture"}; !reflect.DeepEqual(doc, want) {
+			t.Errorf("cargo --doc: %v, want %v (all: %+v)", doc, want, p.Commands)
+		}
+	})
+
+	t.Run("meson test args quoting", func(t *testing.T) {
+		p := run(t, model.SelectedTest{Unit: "cpp:meson:.::test:one", Project: ".", Runner: "meson", RunnerArgs: []string{"--", "--gtest_filter=A.*", "it's"}})
+		want := []string{"meson", "test", "-C", "build", "--print-errorlogs", `--test-args='--gtest_filter=A.*' 'it'"'"'s'`, "one"}
+		if !reflect.DeepEqual(p.Commands[0].Argv, want) {
+			t.Errorf("meson: %v, want %v", p.Commands[0].Argv, want)
 		}
 	})
 }

@@ -441,13 +441,29 @@ func mergeEnv(base []string, extra ...string) []string {
 	return out
 }
 
-func splitAtToken(args []string, sep string) (before, after []string) {
+// splitAtToken splits args at the first token equal to one of seps; after starts with that token.
+func splitAtToken(args []string, seps ...string) (before, after []string) {
 	for i, a := range args {
-		if a == sep {
+		if slices.Contains(seps, a) {
 			return args[:i], args[i:]
 		}
 	}
 	return args, nil
+}
+
+// posixQuoteJoin joins args into one string that a POSIX shell lexer (Python's shlex.split) splits back into args.
+func posixQuoteJoin(args []string) string {
+	parts := make([]string, len(args))
+	for i, s := range args {
+		if s != "" && strings.IndexFunc(s, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_./:=@+,", r))
+		}) < 0 {
+			parts[i] = s
+			continue
+		}
+		parts[i] = "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+	}
+	return strings.Join(parts, " ")
 }
 
 func cleanProject(p string) string {

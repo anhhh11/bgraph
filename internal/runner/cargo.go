@@ -3,6 +3,7 @@ package runner
 import (
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/qxbao/bgraph/internal/eco/rust"
 	"github.com/qxbao/bgraph/internal/model"
@@ -81,12 +82,40 @@ func cargoCommands(tests []model.SelectedTest) ([]Command, []string) {
 		if g.doc {
 			argv := append([]string{"cargo", "test"}, sel...)
 			argv = append(argv, "--doc")
-			argv = append(argv, g.rArgs...)
+			argv = append(argv, cargoDocArgs(g.rArgs)...)
 			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: argv, Env: env,
 				Note: "cargo cannot combine --doc with other target selectors"})
 		}
 	}
 	return cmds, []string{cargoNote}
+}
+
+// cargoTargetFlags are cargo's target selectors; cargo rejects them next to --doc ("Can't mix --doc with other target
+// selecting options"). The singular ones take an optional target name.
+var cargoTargetFlags = map[string]bool{
+	"--lib": false, "--bins": false, "--tests": false, "--examples": false, "--benches": false, "--all-targets": false, "--doc": false,
+	"--bin": true, "--test": true, "--example": true, "--bench": true,
+}
+
+// cargoDocArgs drops target selectors (and their names) from runner_args before `--`, for the `cargo test --doc` command.
+func cargoDocArgs(args []string) []string {
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return append(out, args[i:]...)
+		}
+		name, _, inline := strings.Cut(a, "=")
+		named, ok := cargoTargetFlags[name]
+		if !ok {
+			out = append(out, a)
+			continue
+		}
+		if named && !inline && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			i++
+		}
+	}
+	return out
 }
 
 func manifestPath(dir string) string {
