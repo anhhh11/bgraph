@@ -68,6 +68,8 @@ type Result struct {
 	Total    int    // test cases seen
 	Failures []Failure
 	Passed   []PassedCase
+	Flaky    []Failure // retried-and-passed / flaky test cases (never in Failures or Passed)
+	Skipped  []Failure // skipped / pending / disabled / not-executed test cases (never in Failures or Passed)
 }
 
 // Parse reads and parses a results file. format is one of Formats.

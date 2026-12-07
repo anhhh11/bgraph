@@ -29,6 +29,8 @@ type trxRun struct {
 			Aborted             int `xml:"aborted,attr"`
 			Disconnected        int `xml:"disconnected,attr"`
 			PassedButRunAborted int `xml:"passedButRunAborted,attr"`
+			NotExecuted         int `xml:"notExecuted,attr"`
+			Inconclusive        int `xml:"inconclusive,attr"`
 		} `xml:"Counters"`
 		RunInfos []struct {
 			Outcome string `xml:"outcome,attr"`
@@ -106,17 +108,28 @@ func parseTRX(data []byte) (Result, error) {
 		}
 		r.Total++
 		if !trxFailedOutcome(ur.Outcome) {
-			if strings.TrimSpace(ur.Outcome) == "Passed" {
-				def := defs[ur.TestID]
-				caseName := firstNonEmpty(ur.TestName, def.method)
-				full := caseName
-				if def.className != "" && caseName != "" && !strings.HasPrefix(caseName, def.className+".") {
-					full = def.className + "." + caseName
-				} else if full == "" {
-					full = firstNonEmpty(def.className, "(unknown test)")
-				}
+			def := defs[ur.TestID]
+			caseName := firstNonEmpty(ur.TestName, def.method)
+			full := caseName
+			if def.className != "" && caseName != "" && !strings.HasPrefix(caseName, def.className+".") {
+				full = def.className + "." + caseName
+			} else if full == "" {
+				full = firstNonEmpty(def.className, "(unknown test)")
+			}
+			outcome := strings.TrimSpace(ur.Outcome)
+			if outcome == "Passed" {
 				r.Passed = append(r.Passed, PassedCase{
 					Test:       full,
+					Candidates: nonEmpty(def.className, caseName),
+					Classname:  def.className,
+					Case:       caseName,
+					Storage:    def.storage,
+				})
+			} else {
+				// NotExecuted, Skipped, Inconclusive, Pending, empty, or non-Passed Completed
+				r.Skipped = append(r.Skipped, Failure{
+					Test:       full,
+					Message:    clip(outcome),
 					Candidates: nonEmpty(def.className, caseName),
 					Classname:  def.className,
 					Case:       caseName,
@@ -160,6 +173,14 @@ func parseTRX(data []byte) (Result, error) {
 				Storage: soleStorage,
 			})
 		}
+	}
+	// If ResultSummary counters report NotExecuted/Inconclusive tests without individual skipped UnitTestResults, record a skipped entry.
+	if c := run.Summary.Counters; (c.NotExecuted > 0 || c.Inconclusive > 0) && len(r.Skipped) == 0 {
+		r.Skipped = append(r.Skipped, Failure{
+			Test:    "(skipped tests in run summary)",
+			Message: fmt.Sprintf("notExecuted=%d inconclusive=%d", c.NotExecuted, c.Inconclusive),
+			Storage: soleStorage,
+		})
 	}
 	return r, nil
 }

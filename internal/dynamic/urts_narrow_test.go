@@ -108,3 +108,79 @@ func TestURTSNarrowingAndFailClosedGuards(t *testing.T) {
 		t.Fatalf("expected dynamic_skipped warning, got %+v", outFailClosed.Warnings)
 	}
 }
+
+func TestURTSFailClosedOnUnapplicableEnvAndOtherFileConfigKeys(t *testing.T) {
+	// Hole 4a: test reads os.getenv("TZ") (EnvKeys: ["TZ"], ConfigKeys: nil) AND opens config/limits.json raw.
+	// Editing max_retries in config/limits.json MUST keep the test (never drop fail-open).
+	diffLimits, err := urts.Diff("config/limits.json", []byte(`{"max_retries":3}`), []byte(`{"max_retries":5}`))
+	if err != nil {
+		t.Fatalf("urts.Diff limits: %v", err)
+	}
+	// Hole 4b: test tracks config/a.json:foo AND opens config/b.json raw.
+	// Editing bar in config/b.json MUST keep the test (never drop fail-open).
+	diffB, err := urts.Diff("config/b.json", []byte(`{"bar":1}`), []byte(`{"bar":2}`))
+	if err != nil {
+		t.Fatalf("urts.Diff b: %v", err)
+	}
+
+	now := time.Now().UTC()
+	sel4a := model.Selection{
+		Scope:   model.TierModule,
+		Changed: []string{"config/limits.json"},
+		Widening: []model.Widening{
+			{Tier: model.TierModule, Reason: model.ReasonUnknownFile, Path: "config/limits.json", Scope: "."},
+		},
+		Tests: []model.SelectedTest{
+			{Unit: "tests/test_raw_json.py", Files: []string{"tests/test_raw_json.py"}, Widened: true},
+		},
+	}
+	out4a := Narrow(sel4a, []Change{{Path: "config/limits.json", Status: 'M', OldMode: "100644", NewMode: "100644"}}, Params{
+		Eco:       "python",
+		Collector: "python-audit-1",
+		Env:       "env1",
+		BaseOID: func(p string) string {
+			return map[string]string{"tests/test_raw_json.py": "t1", "config/limits.json": "cfg1"}[p]
+		},
+		Records: []Record{{
+			Eco: "python", Unit: "tests/test_raw_json.py", Collector: "python-audit-1", Env: "env1",
+			Complete: true, Pass: true, Recorded: now,
+			Deps:    map[string]string{"tests/test_raw_json.py": "t1", "config/limits.json": "cfg1"},
+			EnvKeys: []string{"TZ"},
+		}},
+		UnitEco:     map[string]string{"tests/test_raw_json.py": "python"},
+		ConfigDiffs: map[string][]string{"config/limits.json": diffLimits.ChangedKeys},
+	})
+	if len(out4a.Tests) != 1 || out4a.Tests[0].Unit != "tests/test_raw_json.py" || len(out4a.Narrowed) != 0 {
+		t.Fatalf("Hole 4a failed open: EnvKeys-only record reading limits.json must be kept, got tests=%+v narrowed=%+v", out4a.Tests, out4a.Narrowed)
+	}
+
+	sel4b := model.Selection{
+		Scope:   model.TierModule,
+		Changed: []string{"config/b.json"},
+		Widening: []model.Widening{
+			{Tier: model.TierModule, Reason: model.ReasonUnknownFile, Path: "config/b.json", Scope: "."},
+		},
+		Tests: []model.SelectedTest{
+			{Unit: "tests/test_other_cfg.py", Files: []string{"tests/test_other_cfg.py"}, Widened: true},
+		},
+	}
+	out4b := Narrow(sel4b, []Change{{Path: "config/b.json", Status: 'M', OldMode: "100644", NewMode: "100644"}}, Params{
+		Eco:       "python",
+		Collector: "python-audit-1",
+		Env:       "env1",
+		BaseOID: func(p string) string {
+			return map[string]string{"tests/test_other_cfg.py": "t2", "config/b.json": "cfgb"}[p]
+		},
+		Records: []Record{{
+			Eco: "python", Unit: "tests/test_other_cfg.py", Collector: "python-audit-1", Env: "env1",
+			Complete: true, Pass: true, Recorded: now,
+			Deps:       map[string]string{"tests/test_other_cfg.py": "t2", "config/b.json": "cfgb"},
+			ConfigKeys: []string{"config/a.json:foo"},
+		}},
+		UnitEco:     map[string]string{"tests/test_other_cfg.py": "python"},
+		ConfigDiffs: map[string][]string{"config/b.json": diffB.ChangedKeys},
+	})
+	if len(out4b.Tests) != 1 || out4b.Tests[0].Unit != "tests/test_other_cfg.py" || len(out4b.Narrowed) != 0 {
+		t.Fatalf("Hole 4b failed open: ConfigKeys scoped only to config/a.json must keep test reading config/b.json, got tests=%+v narrowed=%+v", out4b.Tests, out4b.Narrowed)
+	}
+}

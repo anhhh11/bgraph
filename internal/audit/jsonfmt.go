@@ -74,6 +74,7 @@ func parseJest(data []byte) (Result, error) {
 	for _, f := range doc.TestResults {
 		failedHere := 0
 		passedHere := 0
+		skippedHere := 0
 		var durMs int64
 		for _, a := range f.Assertions {
 			r.Total++
@@ -84,14 +85,21 @@ func parseJest(data []byte) (Result, error) {
 				}
 				continue
 			}
-			if a.Status != "failed" {
-				continue
-			}
-			failedHere++
 			name := string(a.FullName)
 			if name == "" {
 				name = string(a.Title)
 			}
+			if a.Status != "failed" {
+				// pending, skipped, todo, disabled, or any other non-passed assertion status
+				skippedHere++
+				r.Skipped = append(r.Skipped, Failure{
+					Test:       firstNonEmpty(name, f.Name, "(skipped test)"),
+					Message:    clip(a.Status),
+					Candidates: nonEmpty(f.Name),
+				})
+				continue
+			}
+			failedHere++
 			msg := ""
 			if len(a.Messages) > 0 {
 				msg = string(a.Messages[0])
@@ -101,7 +109,7 @@ func parseJest(data []byte) (Result, error) {
 		// A suite that failed without any failed assertion (syntax error, import error, setup crash) is a failure too.
 		if f.Status == "failed" && failedHere == 0 {
 			add(f.Name, "(test suite failed to run)", f.Message)
-		} else if f.Status == "passed" && failedHere == 0 && passedHere > 0 && f.Name != "" {
+		} else if f.Status == "passed" && failedHere == 0 && skippedHere == 0 && passedHere > 0 && f.Name != "" {
 			if durMs == 0 && f.EndTime > f.StartTime {
 				durMs = int64(f.EndTime - f.StartTime)
 			}
@@ -109,6 +117,12 @@ func parseJest(data []byte) (Result, error) {
 				Test:       f.Name,
 				Candidates: nonEmpty(f.Name),
 				DurationMs: durMs,
+			})
+		} else if f.Status != "passed" && f.Status != "failed" && failedHere == 0 && skippedHere == 0 {
+			r.Skipped = append(r.Skipped, Failure{
+				Test:       firstNonEmpty(f.Name, "(skipped suite)"),
+				Message:    clip(f.Status),
+				Candidates: nonEmpty(f.Name),
 			})
 		}
 	}
@@ -159,7 +173,8 @@ func parsePlaywright(data []byte) (Result, error) {
 		for _, sp := range s.Specs {
 			r.Total++
 			failed := !sp.OK
-			flakyOrSkipped := false
+			flaky := false
+			skipped := false
 			expectedPassed := 0
 			var durMs int64
 			msg := ""
@@ -167,17 +182,29 @@ func parsePlaywright(data []byte) (Result, error) {
 				switch t.Status {
 				case "unexpected":
 					failed = true
-				case "flaky", "skipped":
-					flakyOrSkipped = true
+				case "flaky":
+					flaky = true
+				case "skipped":
+					skipped = true
 				case "expected":
 					expectedPassed++
+				default:
+					skipped = true
 				}
 				for _, res := range t.Results {
 					if res.Duration > 0 {
 						durMs += int64(res.Duration)
 					}
-					if (res.Status == "failed" || res.Status == "timedOut") && msg == "" {
-						msg = res.Error.Message
+					switch res.Status {
+					case "failed", "timedOut":
+						if msg == "" {
+							msg = res.Error.Message
+						}
+						if !failed {
+							flaky = true
+						}
+					case "skipped", "interrupted":
+						skipped = true
 					}
 				}
 			}
@@ -192,7 +219,12 @@ func parsePlaywright(data []byte) (Result, error) {
 			}
 			cands = append(cands, nonEmpty(f)...)
 			if !failed {
-				if !flakyOrSkipped && expectedPassed > 0 {
+				switch {
+				case flaky:
+					r.Flaky = append(r.Flaky, Failure{Test: titles + sp.Title, Message: clip(firstNonEmpty(msg, "flaky")), Candidates: cands})
+				case skipped || expectedPassed == 0:
+					r.Skipped = append(r.Skipped, Failure{Test: titles + sp.Title, Message: "skipped", Candidates: cands})
+				default:
 					r.Passed = append(r.Passed, PassedCase{Test: titles + sp.Title, Candidates: cands, DurationMs: durMs})
 				}
 				continue

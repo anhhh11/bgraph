@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -72,9 +73,36 @@ func walkSuite(s xmlSuite, r *Result) {
 			cls = c.Class
 		}
 		if len(probs) == 0 {
-			// Only clean passes (never skipped or flaky-retried) qualify for result caching.
-			if len(c.Skipped) == 0 && len(c.FlakyFailures) == 0 && len(c.FlakyErrors) == 0 &&
-				len(c.RerunFailures) == 0 && len(c.RerunErrors) == 0 {
+			// Classify flaky-retried and skipped cases explicitly so result caching poisons flaky units and excludes partial/skipped units.
+			flakyProbs := slices.Concat(c.FlakyFailures, c.FlakyErrors, c.RerunFailures, c.RerunErrors)
+			switch {
+			case len(flakyProbs) > 0:
+				msg := flakyProbs[0].Message
+				if msg == "" {
+					msg = flakyProbs[0].Text
+				}
+				r.Flaky = append(r.Flaky, Failure{
+					Test:       name,
+					Message:    clip(msg),
+					Candidates: nonEmpty(c.File, s.File, c.Classname, s.Name),
+					Classname:  cls,
+					Suite:      s.Name,
+					Case:       c.Name,
+				})
+			case len(c.Skipped) > 0:
+				msg := c.Skipped[0].Message
+				if msg == "" {
+					msg = c.Skipped[0].Text
+				}
+				r.Skipped = append(r.Skipped, Failure{
+					Test:       name,
+					Message:    clip(msg),
+					Candidates: nonEmpty(c.File, s.File, c.Classname, s.Name),
+					Classname:  cls,
+					Suite:      s.Name,
+					Case:       c.Name,
+				})
+			default:
 				r.Passed = append(r.Passed, PassedCase{
 					Test:       name,
 					Candidates: nonEmpty(c.File, s.File, c.Classname, s.Name),

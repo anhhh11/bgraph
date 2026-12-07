@@ -147,12 +147,18 @@ func TestDiffFormatsAndSiblingIsolation(t *testing.T) {
 				t.Errorf("expected sibling/unrelated configKey %q to NOT match %v (got %q)", tc.missKey, d.ChangedKeys, why)
 			}
 			if tc.hitEnv != "" {
-				if keep, _ := Match(tc.path, d.ChangedKeys, []string{tc.hitEnv}, nil, false); !keep {
+				// Env overlap keeps conservatively even when an applicable non-overlapping configKey is also present.
+				if keep, _ := Match(tc.path, d.ChangedKeys, []string{tc.hitEnv}, []string{tc.missKey}, false); !keep {
 					t.Errorf("expected envKey %q to match %v", tc.hitEnv, d.ChangedKeys)
 				}
 			}
 			if tc.missEnv != "" {
-				if keep, why := Match(tc.path, d.ChangedKeys, []string{tc.missEnv}, nil, false); keep {
+				var cfgKeys []string
+				if Format(tc.path) != "env" {
+					// Non-.env configs require at least one applicable tracked config key before narrowing is allowed.
+					cfgKeys = []string{tc.missKey}
+				}
+				if keep, why := Match(tc.path, d.ChangedKeys, []string{tc.missEnv}, cfgKeys, false); keep {
 					t.Errorf("expected envKey %q to NOT match %v (got %q)", tc.missEnv, d.ChangedKeys, why)
 				}
 			}
@@ -216,11 +222,35 @@ func TestMatchFailClosedGuards(t *testing.T) {
 		t.Fatalf("empty delta must fail closed")
 	}
 
-	// Scoped key matches only its own config path.
-	if keep, _ := Match("config/app.yaml", delta, nil, []string{"config/other.yaml:server.timeout"}, false); keep {
-		t.Fatalf("scoped key for another file should not match")
+	// Hole 4a: EnvKeys alone on a non-.env file (e.g. reading os.getenv("TZ") while opening limits.json raw)
+	// MUST fail closed and keep the test even though "TZ" does not overlap "max_retries".
+	if keep, why := Match("config/limits.json", []string{"max_retries"}, []string{"TZ"}, nil, false); !keep || !strings.Contains(why, "applicable") {
+		t.Fatalf("EnvKeys alone on non-.env config must fail closed, got keep=%v why=%q", keep, why)
+	}
+
+	// Hole 4b: ConfigKeys scoped only to a DIFFERENT config file MUST fail closed when config/b.json changes.
+	if keep, why := Match("config/b.json", []string{"bar"}, nil, []string{"config/a.json:foo"}, false); !keep || !strings.Contains(why, "applicable") {
+		t.Fatalf("ConfigKeys scoped only to another file must fail closed, got keep=%v why=%q", keep, why)
+	}
+	if keep, why := Match("config/app.yaml", delta, nil, []string{"config/other.yaml:server.timeout"}, false); !keep || !strings.Contains(why, "applicable") {
+		t.Fatalf("ConfigKeys scoped only to another file must fail closed, got keep=%v why=%q", keep, why)
+	}
+
+	// When an applicable scoped key for the SAME file exists alongside a key for another file:
+	// - non-overlapping applicable key narrows (keep=false)
+	// - overlapping applicable key keeps (keep=true)
+	if keep, why := Match("config/app.yaml", delta, nil, []string{"config/other.yaml:server.timeout", "config/app.yaml:database.pool"}, false); keep {
+		t.Fatalf("non-overlapping applicable key for same file should narrow, got keep=%v why=%q", keep, why)
 	}
 	if keep, _ := Match("config/app.yaml", delta, nil, []string{"config/app.yaml:server.timeout"}, false); !keep {
 		t.Fatalf("scoped key for same file must match")
+	}
+
+	// For .env files, EnvKeys alone ARE applicable: unrelated env key narrows, while empty env+config keys keep.
+	if keep, why := Match(".env", []string{"MAX_RETRIES"}, []string{"TZ"}, nil, false); keep {
+		t.Fatalf(".env with unrelated EnvKeys should narrow, got keep=%v why=%q", keep, why)
+	}
+	if keep, _ := Match(".env", []string{"MAX_RETRIES"}, nil, []string{"config/a.json:foo"}, false); !keep {
+		t.Fatalf(".env with no EnvKeys and only another file's ConfigKeys must fail closed")
 	}
 }

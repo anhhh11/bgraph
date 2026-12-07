@@ -29,8 +29,13 @@ func parseGoJSON(data []byte) (Result, error) {
 	var r Result
 	var order []goKey
 	failed := map[goKey]bool{}
+	var skipOrder []goKey
+	skipped := map[goKey]bool{}
 	var passOrder []goKey
 	passed := map[goKey]int64{}
+	pkgFailed := map[string]bool{}
+	pkgSkipped := map[string]bool{}
+	pkgPassed := map[string]bool{}
 	msg := map[goKey]string{}
 	events := 0
 	sc := bufio.NewScanner(bytes.NewReader(data))
@@ -60,6 +65,8 @@ func parseGoJSON(data []byte) (Result, error) {
 		case "pass":
 			if ev.Test != "" {
 				r.Total++
+			} else {
+				pkgPassed[ev.Package] = true
 			}
 			if _, ok := passed[k]; !ok {
 				passOrder = append(passOrder, k)
@@ -72,11 +79,17 @@ func parseGoJSON(data []byte) (Result, error) {
 		case "skip":
 			if ev.Test != "" {
 				r.Total++
+				pkgSkipped[ev.Package] = true
+				if !skipped[k] {
+					skipped[k] = true
+					skipOrder = append(skipOrder, k)
+				}
 			}
 		case "fail":
 			if ev.Test != "" {
 				r.Total++
 			}
+			pkgFailed[ev.Package] = true
 			if !failed[k] {
 				failed[k] = true
 				order = append(order, k)
@@ -108,9 +121,21 @@ func parseGoJSON(data []byte) (Result, error) {
 		}
 		r.Failures = append(r.Failures, Failure{Test: k.test, Message: clip(msg[k]), Package: k.pkg})
 	}
+	for _, k := range skipOrder {
+		if k.test != "" {
+			r.Skipped = append(r.Skipped, Failure{Test: k.test, Message: clip(msg[k]), Package: k.pkg})
+		}
+	}
 	for _, k := range passOrder {
-		if k.test == "" && !failed[k] {
+		if !pkgPassed[k.pkg] || pkgFailed[k.pkg] || pkgSkipped[k.pkg] {
+			continue
+		}
+		if k.test == "" {
 			r.Passed = append(r.Passed, PassedCase{Test: "(package passed)", Package: k.pkg, DurationMs: passed[k]})
+			continue
+		}
+		if !strings.Contains(k.test, "/") && !failed[k] && !skipped[k] {
+			r.Passed = append(r.Passed, PassedCase{Test: k.test, Case: k.test, Package: k.pkg, DurationMs: passed[k]})
 		}
 	}
 	return r, nil

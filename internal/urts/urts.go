@@ -593,20 +593,47 @@ func normEnvName(k string) string {
 //
 // Fail-closed contract:
 //   - WildcardEnv == true -> KEEP (enumerated env/config, e.g. os.Environ(), conf.getAll())
-//   - empty envKeys && empty configKeys -> KEEP (unit has no proven parameter key trace)
 //   - empty deltaKeys -> KEEP (unexpected empty delta)
-//   - any key overlap (exact, ancestor section, or descendant) -> KEEP with the intersecting keys
-//   - zero overlap -> narrowable (keep=false)
+//   - non-.env files (Format(configPath) != "env"): require at least one applicable configKeys entry (unscoped or
+//     explicitly scoped to configPath); EnvKeys alone or ConfigKeys scoped only to other files FAIL CLOSED (KEEP)
+//   - .env files (Format(configPath) == "env"): require at least one envKeys entry or applicable configKeys entry
+//   - any key overlap (exact, ancestor section, or descendant, plus envKeys overlap as an extra conservative check) -> KEEP
+//   - zero overlap with proven applicable tracked keys -> narrowable (keep=false)
 func Match(configPath string, deltaKeys, envKeys, configKeys []string, wildcardEnv bool) (keep bool, reason string) {
 	if wildcardEnv {
 		return true, "record performed wildcard environment/config access"
 	}
-	if len(envKeys) == 0 && len(configKeys) == 0 {
-		return true, "record has no tracked environment or config parameter keys"
-	}
 	if len(deltaKeys) == 0 {
 		return true, "declarative config diff has no verifiable parameter delta"
 	}
+
+	type applicableKey struct {
+		raw string
+		key string
+	}
+	var applicableConfigKeys []applicableKey
+	for _, ck := range configKeys {
+		key := ck
+		if f, scopedKey, scoped := strings.Cut(ck, ":"); scoped {
+			if f != configPath {
+				continue
+			}
+			key = scopedKey
+		}
+		if key == "" {
+			continue
+		}
+		applicableConfigKeys = append(applicableConfigKeys, applicableKey{raw: ck, key: key})
+	}
+
+	isEnvFile := Format(configPath) == "env"
+	if !isEnvFile && len(applicableConfigKeys) == 0 {
+		return true, "record has no tracked config keys applicable to " + configPath
+	}
+	if isEnvFile && len(envKeys) == 0 && len(applicableConfigKeys) == 0 {
+		return true, "record has no tracked environment or config parameter keys for " + configPath
+	}
+
 	deltaEnvNorms := make([]string, len(deltaKeys))
 	for i, dk := range deltaKeys {
 		deltaEnvNorms[i] = normEnvName(dk)
@@ -617,17 +644,10 @@ func Match(configPath string, deltaKeys, envKeys, configKeys []string, wildcardE
 			hits = append(hits, k)
 		}
 	}
-	for _, ck := range configKeys {
-		key := ck
-		if f, scopedKey, scoped := strings.Cut(ck, ":"); scoped {
-			if f != configPath {
-				continue
-			}
-			key = scopedKey
-		}
+	for _, ack := range applicableConfigKeys {
 		for _, dk := range deltaKeys {
-			if keysOverlap(key, dk) {
-				addHit(ck)
+			if keysOverlap(ack.key, dk) {
+				addHit(ack.raw)
 				break
 			}
 		}
