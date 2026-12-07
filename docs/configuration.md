@@ -367,3 +367,4 @@ Placement details:
 - `ctest`: arguments after `--` go to the test executables (CTest 4.4 or later). `meson`: they are passed as
   `--test-args`.
 - `dart`, `flutter`: all arguments go before the test paths (these runners have no pass-through).
+- `zig-build`, `zig-test`: arguments go after the build step or the test file (`zig build test <args>`, `zig test <file> <args>`).
