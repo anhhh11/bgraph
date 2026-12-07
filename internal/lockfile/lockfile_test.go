@@ -745,8 +745,8 @@ func BenchmarkCompareDirectChanges(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		// Reset memoized closure indices each iteration to measure cold per-commit Compare + DirectChanges cost.
-		base.closures.Store(nil)
-		head.closures.Store(nil)
+		base.ResetClosures()
+		head.ResetClosures()
 		d, err := Compare(base, head)
 		if err != nil {
 			b.Fatal(err)
@@ -754,5 +754,63 @@ func BenchmarkCompareDirectChanges(b *testing.B) {
 		for _, pr := range d.ChangedProjects() {
 			_ = d.DirectChanges(pr)
 		}
+	}
+}
+
+// Two copies of one package (same Ident) whose children swap: the set comparison sees the same packages and edges, the
+// structural comparison sees each copy depend on another version. The structural result is the intended one: the copy
+// that P imports now loads c@1.2.
+func TestClosureStructuralDuplicateIdents(t *testing.T) {
+	base := makeGraph(
+		&Node{ID: "p", Ident: "P", Project: ".", Deps: map[string]string{"a": "a", "x": "x"}},
+		&Node{ID: "a", Ident: "A", Deps: map[string]string{"c": "c1"}},
+		&Node{ID: "x", Ident: "X", Deps: map[string]string{"a": "a2"}},
+		&Node{ID: "a2", Ident: "A", Deps: map[string]string{"c": "c2"}},
+		&Node{ID: "c1", Ident: "C@1.0"},
+		&Node{ID: "c2", Ident: "C@1.2"},
+	)
+	head := makeGraph(
+		&Node{ID: "p", Ident: "P", Project: ".", Deps: map[string]string{"a": "a", "x": "x"}},
+		&Node{ID: "a", Ident: "A", Deps: map[string]string{"c": "c2"}},
+		&Node{ID: "x", Ident: "X", Deps: map[string]string{"a": "a2"}},
+		&Node{ID: "a2", Ident: "A", Deps: map[string]string{"c": "c1"}},
+		&Node{ID: "c1", Ident: "C@1.0"},
+		&Node{ID: "c2", Ident: "C@1.2"},
+	)
+	if !maps.Equal(base.Closure("p"), head.Closure("p")) {
+		t.Fatal("fixture: the Closure sets should be equal")
+	}
+	if !ClosureChanged(base, head, "p", "p") {
+		t.Fatal("ClosureChanged = false, want true: the copy of A that P imports now depends on C@1.2")
+	}
+	if !ClosureChanged(base, head, "a", "a") {
+		t.Fatal("ClosureChanged(a) = false, want true")
+	}
+	if ClosureChanged(base, head, "c1", "c1") {
+		t.Fatal("ClosureChanged(c1) = true, want false")
+	}
+	d, err := Compare(base, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.ChangedProjects(); !slices.Equal(got, []string{"."}) {
+		t.Fatalf("ChangedProjects = %v, want [.]", got)
+	}
+	if dc := d.DirectChanges("."); !slices.Contains(dc.Deps, "a") || !slices.Contains(dc.Deps, "x") {
+		t.Fatalf("DirectChanges.Deps = %v, want a and x", dc.Deps)
+	}
+}
+
+// A Graph modified after a comparison keeps its memoized hashes until ResetClosures.
+func TestResetClosures(t *testing.T) {
+	base := makeGraph(&Node{ID: "p", Ident: "P", Deps: map[string]string{"c": "c"}}, &Node{ID: "c", Ident: "C@1"})
+	head := makeGraph(&Node{ID: "p", Ident: "P", Deps: map[string]string{"c": "c"}}, &Node{ID: "c", Ident: "C@1"})
+	if ClosureChanged(base, head, "p", "p") {
+		t.Fatal("equal graphs reported changed")
+	}
+	head.Nodes["c"].Ident = "C@2"
+	head.ResetClosures()
+	if !ClosureChanged(base, head, "p", "p") {
+		t.Fatal("after ResetClosures the modified graph should compare changed")
 	}
 }

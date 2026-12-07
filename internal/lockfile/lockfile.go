@@ -9,6 +9,9 @@
 // A graph has one node per installed package and one node per project (workspace member). The closure of a project is
 // every node reachable from its project node, together with every resolved edge; two closures are equal when the same
 // packages (by full lockfile content: version, integrity, source, resolution...) are reached through the same edges.
+// The comparison is structural: it compares the reachable graph shape, not only the set of (package, edge) pairs, so
+// two copies of one package (same lockfile entry) whose dependencies differ are told apart, as when npm swaps which
+// nested copy is hoisted. Every closure equal under this comparison has the same Closure set, never the reverse.
 // A project reached through a workspace link is part of the closure of its dependents, so a dependency change of a
 // workspace package also changes the closure of every project that depends on it.
 package lockfile
@@ -73,8 +76,15 @@ type Graph struct {
 	// ScriptsKnown: the format records which packages run install scripts (pnpm 9.0 does not).
 	ScriptsKnown bool
 
+	// closures memoizes the closure hashes on the first comparison. A Graph must not be modified (Nodes, Projects, a
+	// node's Deps or Ident) after it has been compared, unless ResetClosures is called: comparisons would otherwise use
+	// stale hashes and miss a change.
 	closures atomic.Pointer[closureIndex]
 }
+
+// ResetClosures drops the memoized closure hashes, so the next comparison recomputes them. Call it after modifying a
+// Graph that has already been compared.
+func (g *Graph) ResetClosures() { g.closures.Store(nil) }
 
 // MissingID is the node ID of a dependency the lockfile does not resolve (an optional or peer dependency not installed).
 func MissingID(name string) string { return "<missing:" + name + ">" }
@@ -724,6 +734,9 @@ func join(dir, rel string) (string, bool) {
 }
 
 // ClosureChanged reports whether the closure of node bid in base differs from the closure of node hid in head.
+// The comparison is structural (see the package comment): it reports a change whenever the Closure sets differ, and
+// also when they are equal but two copies of one package swapped their dependencies. The hashes are memoized on the
+// graphs; see Graph.ResetClosures.
 func ClosureChanged(base, head *Graph, bid, hid string) bool {
 	return base.closureHash(bid) != head.closureHash(hid)
 }
