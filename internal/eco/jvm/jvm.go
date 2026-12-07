@@ -244,7 +244,7 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 		return a, nil
 	}
 	b := newBuilder(t, a)
-	b.lits = func(p string) []string { return e.pathLiterals(t, p) }
+	b.lits = func(p string) []string { return e.pathLiterals(t, sc, p) }
 	var units []*unit
 	if hasMaven {
 		m := e.mavenModel(t)
@@ -276,7 +276,7 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 		a.Tests = append(a.Tests, model.TestUnit{Eco: Name, ID: u.id, Project: u.dir, Files: []string{u.node}, Runner: u.kind,
 			Whole: u.whole, Package: u.pkg, Config: u.config})
 	}
-	e.prefetchLiterals(t, units)
+	e.prefetchLiterals(ctx, t, sc, units)
 	owners, nearOf := b.own(units)
 	if err := b.wireScannedSources(ctx, sc, units, owners, nearOf); err != nil {
 		return nil, err

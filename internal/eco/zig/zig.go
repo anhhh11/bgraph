@@ -5,6 +5,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/qxbao/bgraph/internal/classify"
 	"github.com/qxbao/bgraph/internal/eco"
@@ -13,11 +14,34 @@ import (
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
-type Eco struct{}
+type Eco struct {
+	mu    sync.Mutex
+	cache map[tree.Tree]map[string]*project
+}
 
 func New() *Eco              { return &Eco{} }
 func (*Eco) Name() string    { return Name }
 func (*Eco) Version() string { return AnalyzerVersion }
+
+func (e *Eco) projectsOf(t tree.Tree) map[string]*project {
+	if t == nil {
+		return nil
+	}
+	e.mu.Lock()
+	ps, ok := e.cache[t]
+	e.mu.Unlock()
+	if ok {
+		return ps
+	}
+	ps = loadProjects(t)
+	e.mu.Lock()
+	if e.cache == nil || len(e.cache) >= 8 {
+		e.cache = map[tree.Tree]map[string]*project{}
+	}
+	e.cache[t] = ps
+	e.mu.Unlock()
+	return ps
+}
 
 type project struct {
 	dir     string
@@ -191,9 +215,9 @@ type edgeKey struct {
 	kind     model.EdgeKind
 }
 
-func (*Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.Analysis, error) {
+func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.Analysis, error) {
 	a := &eco.Analysis{}
-	ps := loadProjects(t)
+	ps := e.projectsOf(t)
 	if len(ps) == 0 {
 		return a, nil
 	}

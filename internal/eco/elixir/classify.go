@@ -12,7 +12,7 @@ import (
 // ClassifyChange claims Mix manifests, lockfiles, Elixir configuration files, Mix-compiled Erlang/Leex/Yecc
 // sources under src/, and unreferenced templates or priv/** assets so umbrella and path consumers are never missed.
 // Source and test .ex/.exs files are left to the graph walk (and selector's unreferenced-file rule for orphans).
-func (*Eco) ClassifyChange(f string, base, head tree.Tree, a *eco.Analysis) ([]model.Widening, bool) {
+func (e *Eco) ClassifyChange(f string, base, head tree.Tree, a *eco.Analysis) ([]model.Widening, bool) {
 	if skipPath(f) {
 		return nil, false
 	}
@@ -30,7 +30,7 @@ func (*Eco) ClassifyChange(f string, base, head tree.Tree, a *eco.Analysis) ([]m
 		return nil, false
 	}
 
-	rb, rh := loadRepo(base), loadRepo(head)
+	rb, rh := e.repoOf(base), e.repoOf(head)
 	if rb == nil && rh == nil {
 		return nil, false
 	}
