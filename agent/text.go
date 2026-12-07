@@ -204,8 +204,12 @@ func (o RepoStatusOutput) Text() string {
 	if len(o.Dynamic) > 0 {
 		b.WriteString("\ndynamic layer:\n")
 		for _, d := range o.Dynamic {
-			fmt.Fprintf(&b, "  %s: enabled=%t, records=%d, usable=%d/%d test units\n",
-				d.Eco, d.Enabled, d.Records, d.Usable, d.TestUnits)
+			usable := fmt.Sprint(d.Usable)
+			if d.UsableUnknown {
+				usable = "?" // not evaluated against HEAD (see environment): not "0 usable"
+			}
+			fmt.Fprintf(&b, "  %s: enabled=%t, records=%d, usable=%s/%d test units\n",
+				d.Eco, d.Enabled, d.Records, usable, d.TestUnits)
 			if d.EnvError != "" {
 				fmt.Fprintf(&b, "    environment: %s\n", d.EnvError)
 			}

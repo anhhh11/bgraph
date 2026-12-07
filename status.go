@@ -20,6 +20,9 @@ import (
 // SupportedEcosystems lists all language ecosystems analyzed by bgraph, in analyzer order.
 var SupportedEcosystems = []string{"node", "rust", "python", "dotnet", "jvm", "go", "php", "ruby", "swift", "cpp", "dart"}
 
+// dynamicStatusTimeout bounds the environment probes of one ecosystem in RepoStatus (the HEAD analysis is not counted).
+var dynamicStatusTimeout = 30 * time.Second
+
 // SuggestRule returns a bgraph.toml snippet ([[config]], [[dynamic]] or [[rule]]) that can narrow or acknowledge u,
 // or "" when u is already a diagnostic on bgraph.toml itself.
 func SuggestRule(u UnresolvedImport) string {
@@ -119,6 +122,10 @@ func (ix *Index) RepoStatusFor(ctx context.Context, ecoFilter string) (RepoStatu
 	if herr != nil {
 		if ctx.Err() != nil {
 			return st, ctx.Err()
+		}
+		// Only a branch with no commit yet is unborn; a HEAD that cannot be read (corrupt repository, dangling ref) is an error.
+		if unborn, uerr := ix.repo.HeadUnborn(ctx); uerr != nil || !unborn {
+			return st, herr
 		}
 		st.Unborn = true
 		cfg, _ := inspectDiskConfig(ix.repo.Root)
@@ -254,6 +261,9 @@ func (ix *Index) RepoStatusFor(ctx context.Context, ecoFilter string) (RepoStatu
 	}
 	st.Stats.ElapsedMs = time.Since(start).Milliseconds()
 
+	var headAnalyzed bool
+	var headErr error
+	var unevaluated []string
 	for _, e := range rules.DynamicEcosystems {
 		if ecoFilter != "" && e != ecoFilter {
 			continue
@@ -280,9 +290,27 @@ func (ix *Index) RepoStatusFor(ctx context.Context, ecoFilter string) (RepoStatu
 			})
 			continue
 		}
-		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		ds, derr := ix.DynamicStatusOf(pctx, e)
-		cancel()
+		// The HEAD analysis DynamicStatusOf needs runs once, under the caller's context (it can take long on a large or
+		// cold repository); the deadline below then bounds only what is left, the environment probes.
+		if !headAnalyzed {
+			headAnalyzed = true
+			if _, err := ix.analyzeRev(ctx, head); err != nil {
+				if ctx.Err() != nil {
+					return st, ctx.Err()
+				}
+				headErr = err
+			}
+		}
+		derr := headErr
+		var ds DynamicStatus
+		if derr == nil {
+			pctx, cancel := context.WithTimeout(ctx, dynamicStatusTimeout)
+			ds, derr = ix.DynamicStatusOf(pctx, e)
+			cancel()
+			if derr != nil && errors.Is(derr, context.DeadlineExceeded) && ctx.Err() == nil {
+				derr = fmt.Errorf("environment probe timed out after %s", dynamicStatusTimeout)
+			}
+		}
 		if derr != nil {
 			if ctx.Err() != nil {
 				return st, ctx.Err()
@@ -292,7 +320,10 @@ func (ix *Index) RepoStatusFor(ctx context.Context, ecoFilter string) (RepoStatu
 			if storeExists {
 				recs, warn = dynamic.Load(storePath)
 			}
-			ds = storeOnlyDynamicStatus(e, storePath, enabled, wtRecordableUnits[e], recs, warn, derr.Error())
+			// The records were not checked against HEAD: usable is unknown, not 0.
+			ds = storeOnlyDynamicStatus(e, storePath, enabled, wtRecordableUnits[e], recs, warn, "usable records not evaluated: "+derr.Error())
+			ds.UsableUnknown = true
+			unevaluated = append(unevaluated, fmt.Sprintf("dynamic %s: usable records not evaluated: %v", e, derr))
 		}
 		if ds.Unusable == nil {
 			ds.Unusable = map[string]int{}
@@ -309,7 +340,7 @@ func (ix *Index) RepoStatusFor(ctx context.Context, ecoFilter string) (RepoStatu
 		st.Dynamic = append(st.Dynamic, ds)
 	}
 
-	st.Warnings = nonNilStrings(ix.Warnings())
+	st.Warnings = append(nonNilStrings(ix.Warnings()), unevaluated...)
 	return st, nil
 }
 
