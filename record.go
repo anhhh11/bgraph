@@ -571,7 +571,8 @@ func reasonKey(why string) string {
 		"spawns isolate or loads dynamic URI (unobserved by Dart VM coverage): ", "uses dart:mirrors (reflection is unobserved by Dart VM coverage): ",
 		"reads Flutter assets or goldens (unobserved by Dart VM coverage): ", "executed untracked repository file ",
 		"missing coverage canary for ", "missing test suite canary for ", "empty LCOV coverage report for ",
-		"non-VM test platform ", "uncertain scan of ", "escaped import URI (unobserved by Dart VM coverage): "} {
+		"non-VM test platform ", "uncertain scan of ", "escaped import URI (unobserved by Dart VM coverage): ",
+		"reads sources or goldens through package:", "coverage:ignore markers hide lines from coverage: "} {
 		if strings.HasPrefix(why, pre) {
 			return strings.TrimSpace(pre)
 		}

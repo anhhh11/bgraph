@@ -145,6 +145,8 @@ func TestGuardFaultInjection(t *testing.T) {
 		{"part file", makeSel("lib/math.dart"), []dynamic.Change{modChange("lib/math.dart", model.RoleSource)}, makeTree(map[string]string{"lib/math.dart": "part of 'pkg.dart';\n" + mathDart}), "part"},
 		{"declaration change", makeSel("lib/math.dart"), []dynamic.Change{modChange("lib/math.dart", model.RoleSource)}, makeTree(map[string]string{"lib/math.dart": "const k = 1;\n" + mathDart}), "outside function/method"},
 		{"unparsable head", makeSel("lib/math.dart"), []dynamic.Change{modChange("lib/math.dart", model.RoleSource)}, makeTree(map[string]string{"lib/math.dart": "int add(int a, int b) {\n  return 'unterminated;\n}\n"}), "lexer"},
+		{"unimported Dart file under test/", makeSel("test/fixtures/input.dart"), []dynamic.Change{modChange("test/fixtures/input.dart", model.RoleSource)}, head, "no file imports"},
+		{"unimported Dart file under pkg test/", makeSel("pkgs/a/test/data/x.dart"), []dynamic.Change{modChange("pkgs/a/test/data/x.dart", model.RoleSource)}, head, "no file imports"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -350,5 +352,18 @@ func TestArgvDoubleDashAndConflictingFlags(t *testing.T) {
 		if _, _, _, err := Argv(uDart, RunOptions{Dart: "dart", Args: bad}, "/tmp/cov"); err == nil || !strings.Contains(err.Error(), "conflicts") {
 			t.Errorf("Argv(%v) err = %v, want conflict error", bad, err)
 		}
+	}
+}
+
+// A helper under test/ that some file imports is judged like any library file.
+func TestGuardImportedTestHelper(t *testing.T) {
+	helper := "int helper() {\n  return 42;\n}\n"
+	base := makeTree(map[string]string{"test/helpers.dart": helper})
+	head := makeTree(map[string]string{"test/helpers.dart": strings.Replace(helper, "42", "43", 1)})
+	c := modChange("test/helpers.dart", model.RoleSource)
+	c.Referenced = true
+	ch, why := Guard(makeSel("test/helpers.dart"), []dynamic.Change{c}, base, head)
+	if why != "" || len(ch) != 1 || ch[0].Kind != KindLines {
+		t.Fatalf("Guard() = %+v, %q; want one KindLines change", ch, why)
 	}
 }

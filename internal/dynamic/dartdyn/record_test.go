@@ -108,6 +108,12 @@ func TestRecordOfCompleteAndFaultInjection(t *testing.T) {
 		{"Flutter rootBundle", "void main() { rootBundle.loadString('a.txt'); }\n", "Flutter assets"},
 		{"Flutter matchesGoldenFile", "void main() { matchesGoldenFile('g.png'); }\n", "Flutter assets"},
 		{"uncertain scan", "void main() { final s = 'unterminated;\n}\n", "uncertain scan"},
+		{"package:analyzer import", "import 'package:analyzer/dart/analysis/utilities.dart';\nvoid main() {}\n", "reads sources or goldens through package:analyzer"},
+		{"package:build_test import", "import 'package:build_test/build_test.dart';\nvoid main() {}\n", "package:build_test"},
+		{"package:source_gen_test import", "import 'package:source_gen_test/source_gen_test.dart';\nvoid main() {}\n", "package:source_gen_test"},
+		{"package:build import", "import 'package:build/build.dart';\nvoid main() {}\n", "package:build "},
+		{"package:golden_toolkit import", "import 'package:golden_toolkit/golden_toolkit.dart';\nvoid main() {}\n", "package:golden_toolkit"},
+		{"coverage:ignore marker", "void main() {\n  print(1); // coverage:ignore-line\n}\n", "coverage:ignore markers"},
 	}
 	for _, tc := range incompleteSourceCases {
 		t.Run("incomplete source/"+tc.name, func(t *testing.T) {
@@ -158,4 +164,17 @@ func TestRecordOfCompleteAndFaultInjection(t *testing.T) {
 // fileURI is the file: URI the Dart VM reports for the absolute path abs (file:///C:/x on Windows, file:///x elsewhere).
 func fileURI(abs string) string {
 	return "file:///" + strings.TrimPrefix(filepath.ToSlash(abs), "/")
+}
+
+// A package whose name only starts like a source-reading one is not flagged.
+func TestAuditDartSourcePackagePrefixes(t *testing.T) {
+	for _, src := range []string{
+		"import 'package:build_config/build_config.dart';\n",
+		"import 'package:analyzer_x/a.dart';\n",
+		"import 'package:app/build.dart';\n",
+	} {
+		if r := auditDartSource("test/a_test.dart", []byte(src)); len(r) != 0 {
+			t.Errorf("%q: unexpected reasons %v", src, r)
+		}
+	}
 }

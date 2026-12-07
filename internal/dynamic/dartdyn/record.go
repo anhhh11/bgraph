@@ -1,6 +1,7 @@
 package dartdyn
 
 import (
+	"bytes"
 	"net/url"
 	"path"
 	"path/filepath"
@@ -195,6 +196,11 @@ func RecordOf(o Outcome, u Unit, wt tree.Tree, root, env, commit string, now tim
 			continue
 		}
 		why = append(why, auditDartSource(f, src)...)
+		// package:coverage drops the lines these markers name from the report (Flutter's LCOV applies them), so an executed
+		// line could look unexecuted or uninstrumented and an edit to it would be narrowed away.
+		if bytes.Contains(src, []byte("coverage:ignore")) {
+			why = append(why, "coverage:ignore markers hide lines from coverage: "+f)
+		}
 	}
 
 	why = dedupeStrings(why)
@@ -258,6 +264,23 @@ var untraceableIOPackages = []string{
 	"flutter_goldens/",
 }
 
+// sourceReadingPackages are external pub packages that read Dart sources, generated outputs or golden images from disk
+// (static analysis, code-generation test harnesses, golden-file toolkits): what they read is not executed, so VM coverage
+// does not see it.
+var sourceReadingPackages = []string{
+	"analyzer/",
+	"analyzer_plugin/",
+	"analyzer_testing/",
+	"build/",
+	"build_runner/",
+	"build_runner_core/",
+	"build_test/",
+	"source_gen/",
+	"source_gen_test/",
+	"golden_toolkit/",
+	"alchemist/",
+}
+
 // flutterAssetIdents are identifiers indicating Flutter asset bundle or golden file I/O unobserved by VM coverage.
 var flutterAssetIdents = map[string]bool{
 	"rootBundle":           true,
@@ -308,6 +331,12 @@ func auditDartSource(file string, src []byte) []string {
 					for _, pfx := range untraceableIOPackages {
 						if strings.HasPrefix(rest, pfx) {
 							reasons = append(reasons, "uses dart:io or process I/O (unobserved by Dart VM coverage): "+file)
+							break
+						}
+					}
+					for _, pfx := range sourceReadingPackages {
+						if strings.HasPrefix(rest, pfx) {
+							reasons = append(reasons, "reads sources or goldens through package:"+strings.TrimSuffix(pfx, "/")+" (unobserved by Dart VM coverage): "+file)
 							break
 						}
 					}

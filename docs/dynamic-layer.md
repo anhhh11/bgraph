@@ -1631,7 +1631,8 @@ Per selection; any refusal keeps the static selection with a `dynamic_skipped` w
 3. Each changed file is one of:
    - **Dart library code** (`.dart`, role source at base and head, excluding generated names `*.g.dart`, `*.freezed.dart`,
      `*.mocks.dart`, `*.gr.dart`, `*.config.dart`, `*.pb*.dart`…, `hook/build.dart`, `hook/link.dart` and
-     `flutter_test_config.dart`): must pass the **body guard** (below); otherwise the selection is refused;
+     `flutter_test_config.dart`): must pass the **body guard** (below); otherwise the selection is refused. A `.dart` file
+     under a `test/` directory that no file imports refuses (analyzer and code-generator tests read such fixtures as text);
    - **a Dart test file** (`.dart`, role test at base and head): judged at file level (`KindFile`) — the changed test file
      itself and any unit that loaded it are kept, while unaffected widened units may be narrowed;
    - **documentation**: an unreferenced documentation or harmless file with no role (`KindDoc`).
@@ -1639,6 +1640,8 @@ Per selection; any refusal keeps the static selection with a `dynamic_skipped` w
    Non-`.dart` files (Flutter assets, goldens, JSON/YAML fixtures, native Android/iOS/desktop sources), additions, deletions
    and renames always refuse.
 4. **Body guard** (lexical, fail-closed, using `internal/scan/dart`'s lexer at base and head):
+   - Always refuses a change that adds, removes or edits a `// @dart=` language-version comment or a `coverage:ignore-*`
+     marker (the lexer drops comments, but these change the language rules or the coverage report).
    - Always refuses generated Dart files, `part` / `part of` / `import augment` / `augment` directives, unbalanced brackets
      or braces, and any file the lexer marks uncertain.
    - Accepts edits strictly inside multi-line `{ ... }` bodies (lines strictly between the opening `{` line and closing `}`
@@ -1664,7 +1667,7 @@ Per selection; any refusal keeps the static selection with a `dynamic_skipped` w
 
 ### 13.3 Records
 
-Collector ID `dart-vm-cov-1`; unit = the repo-relative test file path. Records use the shared `line_cov` field
+Collector ID `dart-vm-cov-2`; unit = the repo-relative test file path. Records use the shared `line_cov` field
 (`"<executed ranges>|<unexecuted instrumentable ranges>"`) and require no new schema fields:
 
 - `deps`: every tracked repository file mapped from coverage (`file://`, `package:<name>/...` via
@@ -1692,6 +1695,11 @@ recorded `.dart` file in `deps`:
 - imports `dart:io`, `dart:cli`, or filesystem/process/golden wrapper packages (`package:file/`, `package:io/`,
   `package:process/`, `package:test_process/`, `package:cli_util/`, `package:universal_io/`, `package:cross_file/`,
   `package:flutter_goldens/`), uses an escaped import URI, or calls `Process.run` / `runSync` / `start` / `TestProcess.start`;
+- imports a package that reads sources, generated outputs or golden images from disk (`package:analyzer/`,
+  `package:analyzer_plugin/`, `package:analyzer_testing/`, `package:build/`, `package:build_runner/`,
+  `package:build_runner_core/`, `package:build_test/`, `package:source_gen/`, `package:source_gen_test/`,
+  `package:golden_toolkit/`, `package:alchemist/`);
+- contains a `coverage:ignore` marker (package:coverage drops those lines from the report);
 - imports `dart:ffi` or `package:ffi/`;
 - imports `dart:isolate` or invokes `Isolate.spawnUri`, `loadUri`, `spawnHybridUri`, or `spawnHybridCode`;
 - imports `dart:mirrors`;
@@ -1706,8 +1714,8 @@ and never narrows.
 
 ### 13.5 Environment fingerprint
 
-Per package directory and runner, `sha256` of: the collector ID (`dart-vm-cov-1`), OS and architecture, `dart --version`
-(and `flutter --version --suppress-analytics` for Flutter packages, cached by executable path, modification time and size),
+Per package directory and runner, `sha256` of: the collector ID (`dart-vm-cov-2`), OS and architecture, `dart --version`
+(and the framework version and revision, engine revision, channel and Dart SDK version from `flutter --version --machine` for Flutter packages, cached by executable path, modification time and size),
 `DART_VM_OPTIONS` when set, every installed package from `.dart_tool/package_config.json` (walking up to workspace roots),
 and the content keys of `dart_test.yaml`, `l10n.yaml`, `melos.yaml`, `pubspec_overrides.yaml`, `build.yaml` and
 `build.<name>.yaml` in the tree. Packages without `.dart_tool/package_config.json` on disk have no fingerprint and are not
