@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -142,7 +143,8 @@ func runProbe(ctx context.Context, exe string, flutter bool) (Probe, error) {
 	defer cancel()
 	args := []string{"--version"}
 	if flutter {
-		args = append(args, "--suppress-analytics")
+		// --machine prints JSON with stable fields; the human output has a relative age ("(3 weeks ago)") that changes daily.
+		args = append(args, "--machine", "--suppress-analytics")
 	}
 	cmd := exec.CommandContext(pctx, exe, args...)
 	if tmp, err := os.MkdirTemp("", "bgraph-dartprobe-"); err == nil {
@@ -154,12 +156,43 @@ func runProbe(ctx context.Context, exe string, flutter bool) (Probe, error) {
 	if err := cmd.Run(); err != nil {
 		return Probe{}, fmt.Errorf("probe %s %s: %w (%s)", exe, strings.Join(args, " "), err, strings.TrimSpace(out.String()))
 	}
-	ver := parseVersionOutput(out.String(), flutter)
+	ver := ""
+	if flutter {
+		ver = parseFlutterMachine(out.String())
+	}
+	if ver == "" {
+		ver = parseVersionOutput(out.String(), flutter)
+	}
 	if ver == "" {
 		return Probe{}, fmt.Errorf("probe %s: empty version output", exe)
 	}
 	return Probe{Exe: exe, Version: ver, OS: runtime.GOOS, Arch: runtime.GOARCH}, nil
 }
+
+// parseFlutterMachine describes the toolchain from `flutter --version --machine` output by its stable fields only (framework
+// version and revision, engine revision, channel, Dart SDK version), or returns "" when no JSON object with them is found.
+func parseFlutterMachine(raw string) string {
+	i := strings.Index(raw, "{")
+	j := strings.LastIndex(raw, "}")
+	if i < 0 || j < i {
+		return ""
+	}
+	var v struct {
+		FrameworkVersion  string `json:"frameworkVersion"`
+		Channel           string `json:"channel"`
+		FrameworkRevision string `json:"frameworkRevision"`
+		EngineRevision    string `json:"engineRevision"`
+		DartSdkVersion    string `json:"dartSdkVersion"`
+	}
+	if err := json.Unmarshal([]byte(raw[i:j+1]), &v); err != nil || v.FrameworkRevision == "" {
+		return ""
+	}
+	return fmt.Sprintf("Flutter %s channel %s framework %s engine %s dart %s",
+		v.FrameworkVersion, v.Channel, v.FrameworkRevision, v.EngineRevision, v.DartSdkVersion)
+}
+
+// relativeAge matches the relative age Flutter prints after a revision ("(3 weeks ago)"), which changes as time passes.
+var relativeAge = regexp.MustCompile(`\s*\([^()]*\bago\)`)
 
 func parseVersionOutput(raw string, flutter bool) string {
 	var lines []string
@@ -175,6 +208,7 @@ func parseVersionOutput(raw string, flutter bool) string {
 			lines = append(lines, l)
 			continue
 		}
+		l = relativeAge.ReplaceAllString(l, "")
 		if strings.HasPrefix(l, "Flutter ") || strings.HasPrefix(l, "Framework ") ||
 			strings.HasPrefix(l, "Engine ") || strings.HasPrefix(l, "Tools ") {
 			lines = append(lines, l)
