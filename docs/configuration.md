@@ -90,6 +90,9 @@ See [C and C++](ecosystems/cpp.md#addressing-units-in-bgraphtoml).
 For Dart, use a test file, a glob over test files, a package directory, or a whole-package ID such as
 `<dart-all-tests:packages/core>`. See [Dart](ecosystems/dart.md#addressing-units-in-bgraphtoml).
 
+For Elixir, use a test file, a glob over test files, a Mix project directory, or a whole-project ID such as
+`<elixir-all-tests:apps/core>`. See [Elixir](ecosystems/elixir.md#addressing-units-in-bgraphtoml).
+
 A target that matches no test unit of the current tree (a mistyped or stale directory, a package without tests, a glob
 that matches no unit's file) is a configuration error: when the rule matches a changed file, the selection is `full`
 (`user_rule`) and the detail names the target.
@@ -364,3 +367,4 @@ Placement details:
 - `ctest`: arguments after `--` go to the test executables (CTest 4.4 or later). `meson`: they are passed as
   `--test-args`.
 - `dart`, `flutter`: all arguments go before the test paths (these runners have no pass-through).
+- `mix`: all arguments go before the test paths (`mix test` has no pass-through), on whole-project commands too.

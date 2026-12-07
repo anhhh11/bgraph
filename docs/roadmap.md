@@ -34,6 +34,7 @@ commit as the feature:
 | Swift (SwiftPM) | test target or package | – | – | [swift](ecosystems/swift.md) |
 | C and C++ (CMake/CTest, Meson) | registered test or build project | – | – | [C and C++](ecosystems/cpp.md) |
 | Dart / Flutter | test file | – | – | [dart](ecosystems/dart.md) |
+| Elixir (Mix / ExUnit) | test file | – | – | [elixir](ecosystems/elixir.md) |
 
 ## New ecosystems
 
@@ -50,7 +51,7 @@ commit as the feature:
 | Dart: narrowing through library export files | done (unreleased) | 2 | Follow identifiers through export-only libraries with independently checkable leaf declarations. Keep full dependencies for opaque imports, runtime lookup and compiler-sensitive changes. | [dart](ecosystems/dart.md#narrowing-through-library-exports) |
 | Dart: analyzer-backed narrowing for general library declarations | planned | 2 | Extend re-export narrowing to declarations that need Dart compiler validation and symbol resolution. | [dart](ecosystems/dart.md#narrowing-through-library-exports) |
 | Dart: Flutter host-app directories | done (unreleased) | 3 | Conventional host files reach the app's integration tests. Shared tooling, plugin inputs and tests that read files directly keep wider coverage. | [dart](ecosystems/dart.md#flutter-host-app-inputs) |
-| Elixir (ExUnit via `mix test`; Mix, `mix.lock`) | planned | 2 | Test-file units, as for Ruby; module dependencies are static and can be cross-checked against `mix xref`; macros, `use` and compile-time dependencies need widening. Not in SWE-bench Multilingual or Multi-SWE-bench, so T1 needs its own dataset | |
+| Elixir (ExUnit via `mix test`; Mix, `mix.lock`) | done (unreleased) | 2 | Test-file units, Mix umbrellas (`apps_path`, `in_umbrella`, `path:`), protocols (`defprotocol`/`defimpl`), `@external_resource`, `test_helper.exs`/`test/support/` implicit edges, fail-closed dynamic dispatch and `mix.lock` at L0 | [elixir](ecosystems/elixir.md) |
 | C / C++ (CMake + CTest, Meson) | done (unreleased) | 3 | Literal test registrations and build graphs narrow by test name. Computed build logic selects the entire project. | [C and C++](ecosystems/cpp.md) |
 
 ## Build systems and runners inside existing ecosystems
@@ -85,6 +86,7 @@ commit as the feature:
 | `Package.resolved` to L1 | planned | 3 | L0 today. Compare SwiftPM's resolved package dependencies before narrowing. | [lockfiles](lockfiles.md) |
 | `conan.lock` to L1 | planned | 3 | L0 today. Compare Conan's resolved dependency graph under supported build profiles. | [lockfiles](lockfiles.md) |
 | `pubspec.lock` to L1 | planned | 2 | L0 today: any change selects every Dart test of the resolution (a workspace shares one). The lockfile lists packages, not edges, so a closure needs the packages' own pubspecs; gate with the differential check against `dart pub deps` | [lockfiles](lockfiles.md) |
+| `mix.lock` to L1 | planned | 3 | L0 today: any change selects every Elixir project sharing that lockfile | [lockfiles](lockfiles.md) |
 
 ## Dynamic layer
 

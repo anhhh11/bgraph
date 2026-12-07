@@ -1,0 +1,44 @@
+Unresolvable macro `use` (macro-generated module in repo namespace) fails closed when another Elixir module changes.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: [{:jason, "~> 1.4"}]]
+end
+-- base/lib/macro_gen.ex --
+defmodule Demo.MacroGen do
+  def helper, do: 1
+end
+-- base/lib/consumer.ex --
+defmodule Demo.Consumer do
+  use Demo.GeneratedMacro
+  def run, do: :ok
+end
+-- base/lib/unrelated.ex --
+defmodule Demo.Unrelated do
+  def ping, do: :pong
+end
+-- base/test/macro_gen_test.exs --
+defmodule Demo.MacroGenTest do
+  use ExUnit.Case
+  test "h", do: assert Demo.MacroGen.helper() == 1
+end
+-- base/test/consumer_test.exs --
+defmodule Demo.ConsumerTest do
+  use ExUnit.Case
+  test "r", do: assert Demo.Consumer.run() == :ok
+end
+-- base/test/unrelated_test.exs --
+defmodule Demo.UnrelatedTest do
+  use ExUnit.Case
+  test "p", do: assert Demo.Unrelated.ping() == :pong
+end
+-- head/lib/macro_gen.ex --
+defmodule Demo.MacroGen do
+  def helper, do: 2
+end
+-- want --
+scope graph
+widen unknown_import
+select test/macro_gen_test.exs
+select test/consumer_test.exs
+noselect test/unrelated_test.exs

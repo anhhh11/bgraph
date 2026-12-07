@@ -1,0 +1,37 @@
+Module referenced only inside string interpolation `#{...}` still selects dependent tests.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: []]
+end
+-- base/lib/formatter.ex --
+defmodule Demo.Formatter do
+  def fmt(v), do: "[#{v}]"
+end
+-- base/lib/greeter.ex --
+defmodule Demo.Greeter do
+  alias Demo.Formatter, as: Fmt
+  def hi(name), do: "Hello, #{Fmt.fmt(name)}!"
+end
+-- base/lib/other.ex --
+defmodule Demo.Other do
+  def ok, do: :ok
+end
+-- base/test/greeter_test.exs --
+defmodule Demo.GreeterTest do
+  use ExUnit.Case
+  test "hi", do: assert Demo.Greeter.hi("a") == "Hello, [a]!"
+end
+-- base/test/other_test.exs --
+defmodule Demo.OtherTest do
+  use ExUnit.Case
+  test "ok", do: assert Demo.Other.ok() == :ok
+end
+-- head/lib/formatter.ex --
+defmodule Demo.Formatter do
+  def fmt(v), do: "<#{v}>"
+end
+-- want --
+scope graph
+select test/greeter_test.exs
+noselect test/other_test.exs

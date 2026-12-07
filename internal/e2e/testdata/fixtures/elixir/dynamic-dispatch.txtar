@@ -1,0 +1,46 @@
+Dynamic Module.concat fails closed: editing an Elixir module seeds the dynamic router and selects its test, not unrelated tests.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: []]
+end
+-- base/lib/handler_a.ex --
+defmodule Demo.HandlerA do
+  def call, do: :a
+end
+-- base/lib/router.ex --
+defmodule Demo.Router do
+  def dispatch(name) do
+    mod = Module.concat(Demo, name)
+    apply(mod, :call, [])
+  end
+end
+-- base/lib/unrelated.ex --
+defmodule Demo.Unrelated do
+  def ping, do: :pong
+end
+-- base/test/handler_a_test.exs --
+defmodule Demo.HandlerATest do
+  use ExUnit.Case
+  test "a", do: assert Demo.HandlerA.call() == :a
+end
+-- base/test/router_test.exs --
+defmodule Demo.RouterTest do
+  use ExUnit.Case
+  test "dispatch", do: assert Demo.Router.dispatch("HandlerA") == :a
+end
+-- base/test/unrelated_test.exs --
+defmodule Demo.UnrelatedTest do
+  use ExUnit.Case
+  test "ping", do: assert Demo.Unrelated.ping() == :pong
+end
+-- head/lib/handler_a.ex --
+defmodule Demo.HandlerA do
+  def call, do: :a2
+end
+-- want --
+scope graph
+widen dynamic_import
+select test/handler_a_test.exs
+select test/router_test.exs
+noselect test/unrelated_test.exs

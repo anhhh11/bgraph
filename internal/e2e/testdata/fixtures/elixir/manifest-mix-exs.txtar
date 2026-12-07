@@ -1,0 +1,47 @@
+Semantic mix.exs edit widens the changed app and its in_umbrella consumers, not unrelated sibling apps.
+-- base/mix.exs --
+defmodule Umbrella.MixProject do
+  use Mix.Project
+  def project, do: [apps_path: "apps", version: "0.1.0"]
+end
+-- base/apps/core/mix.exs --
+defmodule Core.MixProject do
+  use Mix.Project
+  def project, do: [app: :core, version: "0.1.0", deps: []]
+end
+-- base/apps/core/test/core_test.exs --
+defmodule CoreTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- base/apps/web/mix.exs --
+defmodule Web.MixProject do
+  use Mix.Project
+  def project, do: [app: :web, version: "0.1.0", deps: [{:core, in_umbrella: true}]]
+end
+-- base/apps/web/test/web_test.exs --
+defmodule WebTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- base/apps/admin/mix.exs --
+defmodule Admin.MixProject do
+  use Mix.Project
+  def project, do: [app: :admin, version: "0.1.0", deps: []]
+end
+-- base/apps/admin/test/admin_test.exs --
+defmodule AdminTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- head/apps/core/mix.exs --
+defmodule Core.MixProject do
+  use Mix.Project
+  def project, do: [app: :core, version: "0.2.0", deps: []]
+end
+-- want --
+scope module
+widen manifest_changed
+select apps/core/test/core_test.exs
+select apps/web/test/web_test.exs
+noselect apps/admin/test/admin_test.exs

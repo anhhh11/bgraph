@@ -1,0 +1,46 @@
+Unreferenced template (.heex) in an umbrella app widens to the app and its in_umbrella consumers, not unrelated apps.
+-- base/mix.exs --
+defmodule Umbrella.MixProject do
+  use Mix.Project
+  def project, do: [apps_path: "apps", version: "0.1.0"]
+end
+-- base/apps/core/mix.exs --
+defmodule Core.MixProject do
+  use Mix.Project
+  def project, do: [app: :core, version: "0.1.0", deps: []]
+end
+-- base/apps/core/lib/core/banner.html.heex --
+<h1>v1</h1>
+-- base/apps/core/test/core_test.exs --
+defmodule CoreTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- base/apps/web/mix.exs --
+defmodule Web.MixProject do
+  use Mix.Project
+  def project, do: [app: :web, version: "0.1.0", deps: [{:core, in_umbrella: true}]]
+end
+-- base/apps/web/test/web_test.exs --
+defmodule WebTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- base/apps/admin/mix.exs --
+defmodule Admin.MixProject do
+  use Mix.Project
+  def project, do: [app: :admin, version: "0.1.0", deps: []]
+end
+-- base/apps/admin/test/admin_test.exs --
+defmodule AdminTest do
+  use ExUnit.Case
+  test "ok", do: assert true
+end
+-- head/apps/core/lib/core/banner.html.heex --
+<h1>v2</h1>
+-- want --
+scope module
+widen unreferenced_file
+select apps/core/test/core_test.exs
+select apps/web/test/web_test.exs
+noselect apps/admin/test/admin_test.exs

@@ -37,6 +37,8 @@ var kinds = []model.ImportKind{
 	model.ImportRbFixturesAll, model.ImportRbLoadPath,
 	model.ImportDartImport, model.ImportDartExport, model.ImportDartPart, model.ImportDartString, model.ImportDartLoad,
 	model.ImportDartProcess,
+	model.ImportElixirAlias, model.ImportElixirImport, model.ImportElixirRequire, model.ImportElixirUse,
+	model.ImportElixirRef, model.ImportElixirResource, model.ImportElixirDynamic,
 }
 
 var kindIdx = func() map[model.ImportKind]byte {
@@ -138,6 +140,15 @@ func encode(r model.ScanResult) []byte {
 		b = appendStrings(b, j.Packages)
 		b = appendStrings(b, j.Types)
 		b = appendStrings(b, j.Strings)
+	}
+	if ex := r.Elixir; ex != nil {
+		b = append(b, 4)
+		b = appendStrings(b, ex.Modules)
+		b = binary.AppendUvarint(b, uint64(len(ex.Impls)))
+		for _, im := range ex.Impls {
+			b = appendStr(b, im.Protocol)
+			b = appendStr(b, im.For)
+		}
 	}
 	return b
 }
@@ -246,6 +257,8 @@ func decode(b []byte) (model.ScanResult, error) {
 			out.Dart, err = decodeDart(r)
 		case tag == tagJVM && out.JVM == nil:
 			out.JVM, err = decodeJVM(r)
+		case tag == 4 && out.Elixir == nil:
+			out.Elixir, err = decodeElixir(r)
 		default:
 			err = errCodec
 		}
@@ -277,6 +290,18 @@ func decodeJVM(r *reader) (*model.JVMScan, error) {
 		Strings:   r.strs(),
 	}
 	return j, r.err
+}
+
+func decodeElixir(r *reader) (*model.ElixirScan, error) {
+	ex := &model.ElixirScan{Modules: r.strs()}
+	n := r.uvarint()
+	if r.err != nil || n > uint64(len(r.b)) {
+		return nil, errCodec
+	}
+	for i := uint64(0); i < n && r.err == nil; i++ {
+		ex.Impls = append(ex.Impls, model.ElixirImpl{Protocol: r.str(), For: r.str()})
+	}
+	return ex, r.err
 }
 
 func decodeRust(r *reader) (*model.RustScan, error) {
