@@ -17,3 +17,7 @@ func killTree(cmd *exec.Cmd) error {
 	}
 	return cmd.Process.Kill()
 }
+
+// reapGroup does nothing on Windows: once the runner exited its process ID may be reused, so taskkill /T could reach
+// unrelated processes; leftover children end with their own work.
+func reapGroup(*exec.Cmd) {}

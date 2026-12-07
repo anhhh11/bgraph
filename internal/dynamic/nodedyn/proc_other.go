@@ -20,3 +20,11 @@ func killTree(cmd *exec.Cmd) error {
 	}
 	return cmd.Process.Kill()
 }
+
+// reapGroup kills what is left of a finished unit's process group (children that outlived the runner). The group exists only
+// while a member is alive, so an empty group is a no-op.
+func reapGroup(cmd *exec.Cmd) {
+	if cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+}

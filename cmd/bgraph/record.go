@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/qxbao/bgraph"
@@ -47,8 +48,10 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "record: extra arguments: %v\n", fs.Args())
 		return 2
 	}
-	// Ctrl+C cancels the recording: the records of the units that finished are stored (Index.Record) before exiting.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// Ctrl+C, SIGTERM, SIGHUP (terminal closed) and SIGQUIT cancel the recording: the unit process trees are killed and the
+	// records of the units that finished are stored (Index.Record) before exiting. Uncaught, they would end bgraph and leave the
+	// unit processes (in process groups of their own on Unix) running.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
 	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
 	if err != nil {

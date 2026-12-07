@@ -103,3 +103,28 @@ func TestKillTreeKillsChildProcessesOnTimeoutAndCancel(t *testing.T) {
 		waitChildDead(t, pidFile)
 	})
 }
+
+// A runner that passes but leaves a child holding its stdout open is a passing run (not an error), and the child is killed.
+func TestPassingRunWithLingeringChild(t *testing.T) {
+	old := waitDelay
+	waitDelay = 300 * time.Millisecond
+	t.Cleanup(func() { waitDelay = old })
+	root := t.TempDir()
+	script := filepath.Join(t.TempDir(), "fake-node.sh")
+	body := "#!/bin/sh\nsleep 60 &\necho $! > \"$BGRAPH_TEST_CHILD_PID\"\nexit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	outs, err := Collect(context.Background(), RunOptions{
+		Node: script, Root: root, TmpDir: t.TempDir(), Timeout: 30 * time.Second, Jobs: 1,
+		Env: []string{"BGRAPH_TEST_CHILD_PID=" + pidFile},
+	}, []Unit{{ID: "test/a.test.mjs", Project: ".", Runner: "node-test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outs) != 1 || outs[0].Err != "" || outs[0].TimedOut || outs[0].Exit != 0 {
+		t.Fatalf("outs = %+v, want one passing outcome", outs)
+	}
+	waitChildDead(t, pidFile)
+}
