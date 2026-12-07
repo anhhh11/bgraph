@@ -341,6 +341,9 @@ func (ix *Index) ImpactPreview(ctx context.Context, opt ImpactOptions) (ImpactRe
 	if cmdOpt.Order == "" && effOrder == rules.OrderFailFast {
 		cmdOpt.Order = rules.OrderFailFast
 	}
+	if cmdOpt.Root == "" {
+		cmdOpt.Root = ix.Root()
+	}
 	plan, err := Commands(sel, cmdOpt)
 	if err != nil {
 		return ImpactResult{}, err

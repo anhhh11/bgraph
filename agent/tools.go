@@ -200,7 +200,7 @@ func (t *Tools) Affected(ctx context.Context, in AffectedInput) (AffectedOutput,
 	out := affectedOutput(sel, notes, clampLimit(in.Limit), in.Compact)
 	out.textOnly = in.TextOnly
 	if in.BudgetTokens > 0 {
-		fitAffectedBudget(&out, sel.Changed, sel.Tests, sel.Narrowed, in.Compact, in.BudgetTokens, in.TextOnly)
+		fitAffectedBudget(&out, sel.Changed, sel.Tests, sel.Narrowed, sel.CachedPassed, in.Compact, in.BudgetTokens, in.TextOnly)
 	}
 	return out, nil
 }

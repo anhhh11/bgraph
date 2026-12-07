@@ -240,3 +240,40 @@ func TestWaterFillFairnessWhenBucketExceedsLimitWithBudgetTokens(t *testing.T) {
 		t.Fatalf("ImpactPreview(limit=12, budget_tokens=%d) starved small project bucket: %+v", midBudget, imp.Tests)
 	}
 }
+
+func TestAffectedBudgetTrimsCachedPassed(t *testing.T) {
+	cached := make([]bgraph.CachedTest, 50)
+	for i := range cached {
+		cached[i] = bgraph.CachedTest{
+			Unit:        fmt.Sprintf("go:pkg/unit_%02d", i),
+			Fingerprint: "abcdef0123456789abcdef0123456789",
+			Reason:      "verified passing verifying-trace cache hit (4 closure files)",
+		}
+	}
+	out := AffectedOutput{
+		Scope:             bgraph.TierNone,
+		Risk:              bgraph.RiskLow,
+		Changed:           []string{"lib/a.go"},
+		ChangedTotal:      1,
+		Tests:             []SelectedTest{},
+		TestsTotal:        0,
+		Widening:          []bgraph.Widening{},
+		Warnings:          []bgraph.Widening{},
+		AlwaysRun:         []string{},
+		Narrowed:          []bgraph.NarrowedTest{},
+		CachedPassed:      slices.Clone(cached),
+		CachedPassedTotal: len(cached),
+		Notes:             []string{},
+		Limit:             DefaultLimit,
+	}
+	fitAffectedBudget(&out, out.Changed, nil, nil, cached, false, 200, false)
+	if !out.Truncated {
+		t.Fatalf("expected Truncated=true when CachedPassed trimmed to budget")
+	}
+	if out.CachedPassedTotal != 50 {
+		t.Fatalf("expected CachedPassedTotal=50 preserved, got %d", out.CachedPassedTotal)
+	}
+	if len(out.CachedPassed) >= 50 {
+		t.Fatalf("expected CachedPassed trimmed below 50, got %d", len(out.CachedPassed))
+	}
+}

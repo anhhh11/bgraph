@@ -180,7 +180,7 @@ func newFPContext(headGraph *graph.Graph, t tree.Tree) *fpContext {
 				fpc.dotnetConfigs = append(fpc.dotnetConfigs, p)
 			}
 		}
-		if hasPathSeg(dir, ".cargo") && !hasPathSeg(p, "target") {
+		if !hasPathSeg(p, "target") && (hasPathSeg(dir, ".cargo") || (lowerBase == "nextest.toml" && path.Base(dir) == ".config")) {
 			fpc.rustConfigs = append(fpc.rustConfigs, p)
 		}
 		if hasPathSeg(dir, ".bundle") {
@@ -258,7 +258,7 @@ func hasRuleReason(reasons []string) bool {
 // computeUnitFingerprint computes the deterministic TASTING fingerprint and Verifying Trace (VT) for u on tree t.
 // Returns non-empty why whenever any fail-closed invariant refuses caching (user [[rule]] targeting u, unresolved/dynamic/
 // pattern/fixture edges, missing file OIDs, or union-graph unresolved coverage).
-func computeUnitFingerprint(headGraph, unionGraph *graph.Graph, t tree.Tree, fpc *fpContext, rf *rules.File, rulesKey string, u model.TestUnit, setup runnerSetup) (fp string, trace []resultcache.TraceEntry, why string) {
+func computeUnitFingerprint(headGraph, unionGraph *graph.Graph, t tree.Tree, fpc *fpContext, rf *rules.File, rulesKey string, u model.TestUnit, setup runnerSetup, launcher string) (fp string, trace []resultcache.TraceEntry, why string) {
 	if t == nil {
 		return "", nil, "no head tree"
 	}
@@ -431,7 +431,7 @@ func computeUnitFingerprint(headGraph, unionGraph *graph.Graph, t tree.Tree, fpc
 		}
 	}
 
-	runnerStr := strings.Join([]string{u.Eco, u.Runner, u.Project, u.Package, u.Config, setup.key}, "\x1f")
+	runnerStr := strings.Join([]string{u.Eco, u.Runner, u.Project, u.Package, u.Config, launcher, setup.key}, "\x1f")
 	fp, trace, err := resultcache.ComputeFingerprint(resultcache.FingerprintInput{
 		UnitID:            u.ID,
 		Nodes:             nodes,
@@ -484,7 +484,8 @@ func (ix *Index) recordUnitsOnAnalyzed(st *resultcache.Store, an *analyzed, unit
 			continue
 		}
 		setup := ix.runnerSetupOf(an.Rules, u.Runner, u.Project)
-		fp, trace, why := computeUnitFingerprint(headGraph, nil, an.Tree, fpc, an.Rules, an.RulesKey, u, setup)
+		launcher := ix.runnerLauncherOf(an.Rules, an.Tree, u.Runner, u.Project)
+		fp, trace, why := computeUnitFingerprint(headGraph, nil, an.Tree, fpc, an.Rules, an.RulesKey, u, setup, launcher)
 		if why != "" {
 			continue
 		}
@@ -1057,7 +1058,7 @@ func (ix *Index) applyResultCache(ch Change, in selector.Input, res selector.Res
 
 	elided := 0
 	for _, t := range sel.Tests {
-		if t.Widened || t.Whole || t.ClassFilter || dynamic.AlwaysRunUnit(always, t.Unit) || hasRuleReason(t.Reasons) {
+		if t.Widened || t.Whole || t.ClassFilter || t.Flaky || dynamic.AlwaysRunUnit(always, t.Unit) || hasRuleReason(t.Reasons) {
 			out.Tests = append(out.Tests, t)
 			continue
 		}
@@ -1072,7 +1073,11 @@ func (ix *Index) applyResultCache(ch Change, in selector.Input, res selector.Res
 			Dir:     t.Dir,
 		}
 		setup := ix.runnerSetupOf(in.Rules, t.Runner, t.Project)
-		fp, _, why := computeUnitFingerprint(headGraph, res.Graph, ht, fpc, in.Rules, rulesKey, u, setup)
+		launcher := t.Launcher
+		if launcher == "" {
+			launcher = ix.runnerLauncherOf(in.Rules, ht, t.Runner, t.Project)
+		}
+		fp, _, why := computeUnitFingerprint(headGraph, res.Graph, ht, fpc, in.Rules, rulesKey, u, setup, launcher)
 		if why != "" {
 			out.Tests = append(out.Tests, t)
 			continue

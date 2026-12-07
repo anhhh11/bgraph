@@ -958,3 +958,159 @@ func TestTASTINGRecordAuditResultsRejectsPartialVirtualAndGoRuns(t *testing.T) {
 		}
 	})
 }
+
+func TestResultCacheSkipsKnownFlakyUnit(t *testing.T) {
+	files := map[string]string{
+		"go.mod":      "module example.com/flaky\n\ngo 1.25\n",
+		"lib/lib.go":  "package lib\n\nfunc Value() int { return 1 }\n",
+		"a/a_test.go": "package a\n\nimport (\n\t\"testing\"\n\t\"example.com/flaky/lib\"\n)\n\nfunc TestA(t *testing.T) { if lib.Value() == 0 { t.Fatal() } }\n",
+	}
+	root := testRepo(t, files)
+	state := t.TempDir()
+	ctx := context.Background()
+	c1 := gitRun(t, root, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(root, "lib", "lib.go"), []byte("package lib\n\nfunc Value() int { return 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, root, "add", "lib/lib.go")
+	gitRun(t, root, "commit", "-m", "v2")
+	c2 := gitRun(t, root, "rev-parse", "HEAD")
+
+	ix, err := Open(ctx, root, Options{StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+
+	// Record a clean pass in TASTING result cache at c2.
+	if n, err := ix.RecordPassedResults(ctx, c2, []PassedUnit{{Unit: "go:a", DurationMs: 25}}); err != nil || n != 1 {
+		t.Fatalf("RecordPassedResults = (%d, %v), want (1, nil)", n, err)
+	}
+	// Sanity: before flaky history is recorded, ReusePassed elides go:a.
+	sel1, err := ix.Select(ctx, Change{Base: c1, Head: c2, ReusePassed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sel1.CachedPassed) != 1 || sel1.CachedPassed[0].Unit != "go:a" {
+		t.Fatalf("expected initial cache hit for go:a, got %+v", sel1.CachedPassed)
+	}
+
+	// Now record BOTH a pass and a fail on the identical git tree c2 in durable audit history (without --record-results).
+	passJSON := "{\"Action\":\"pass\",\"Package\":\"example.com/flaky/a\",\"Test\":\"TestA\",\"Elapsed\":0.01}\n" +
+		"{\"Action\":\"pass\",\"Package\":\"example.com/flaky/a\",\"Elapsed\":0.02}\n"
+	failJSON := "{\"Action\":\"fail\",\"Package\":\"example.com/flaky/a\",\"Test\":\"TestA\",\"Elapsed\":0.01}\n" +
+		"{\"Action\":\"fail\",\"Package\":\"example.com/flaky/a\",\"Elapsed\":0.02}\n"
+	resPass, err := audit.ParseBytes([]byte(passJSON), audit.FormatGoJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resFail, err := audit.ParseBytes([]byte(failJSON), audit.FormatGoJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ix.Audit(ctx, Change{Base: c1, Head: c2}, []AuditResult{resPass}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ix.Audit(ctx, Change{Base: c1, Head: c2}, []AuditResult{resFail}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fail-closed V9+V11 seam: once durable audit history knows go:a is flaky, ReusePassed MUST NOT elide it!
+	sel2, err := ix.Select(ctx, Change{Base: c1, Head: c2, ReusePassed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sel2.CachedPassed) != 0 {
+		t.Fatalf("known-flaky unit go:a must never be elided by result cache, got CachedPassed=%+v", sel2.CachedPassed)
+	}
+	if len(sel2.Tests) != 1 || sel2.Tests[0].Unit != "go:a" || !sel2.Tests[0].Flaky {
+		t.Fatalf("expected go:a kept in Tests with Flaky=true, got %+v", sel2.Tests)
+	}
+}
+
+func TestResultCacheInvalidatedByNextestConfig(t *testing.T) {
+	files := map[string]string{
+		"Cargo.toml":           "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		".config/nextest.toml": "[profile.default]\nretries = 0\n",
+		"src/lib.rs":           "pub fn val() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() { assert_eq!(super::val(), 1); }\n}\n",
+		"bgraph.toml":          "[options]\nrust_runner = \"auto\"\n",
+	}
+	root := testRepo(t, files)
+	state := t.TempDir()
+	ctx := context.Background()
+	c1 := gitRun(t, root, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(root, "src", "lib.rs"), []byte("pub fn val() -> i32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() { assert_eq!(super::val(), 2); }\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, root, "add", "src/lib.rs")
+	gitRun(t, root, "commit", "-m", "v2")
+	c2 := gitRun(t, root, "rev-parse", "HEAD")
+
+	ix, err := Open(ctx, root, Options{StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+
+	selBase, err := ix.Select(ctx, Change{Base: c1, Head: c2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var libUnit string
+	for _, u := range selBase.Tests {
+		if strings.HasSuffix(u.Unit, "::lib") {
+			libUnit = u.Unit
+			break
+		}
+	}
+	if libUnit == "" {
+		t.Fatalf("expected Rust lib unit, got %+v", selBase.Tests)
+	}
+
+	if n, err := ix.RecordPassedResults(ctx, c2, []PassedUnit{{Unit: libUnit, DurationMs: 40}}); err != nil || n != 1 {
+		t.Fatalf("RecordPassedResults(%s) = (%d, %v), want (1, nil)", libUnit, n, err)
+	}
+	// Sanity: cache hit at c2.
+	selHit, err := ix.Select(ctx, Change{Base: c1, Head: c2, ReusePassed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(selHit.CachedPassed) != 1 || selHit.CachedPassed[0].Unit != libUnit {
+		t.Fatalf("expected cache hit for %s, got %+v", libUnit, selHit.CachedPassed)
+	}
+
+	// Mutating .config/nextest.toml in c3, then editing src/lib.rs back to v2 bytes in c4 (a clean non-widened diff c3..c4):
+	// the fingerprint MUST still miss the c2 cache because .config/nextest.toml is hashed into the Rust unit fingerprint!
+	if err := os.WriteFile(filepath.Join(root, ".config", "nextest.toml"), []byte("[profile.default]\nretries = 2\nfail-fast = false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "src", "lib.rs"), []byte("pub fn val() -> i32 { 3 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() { assert_eq!(super::val(), 3); }\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, root, "add", ".config/nextest.toml", "src/lib.rs")
+	gitRun(t, root, "commit", "-m", "nextest config tweak")
+	c3 := gitRun(t, root, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(root, "src", "lib.rs"), []byte("pub fn val() -> i32 { 2 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() { assert_eq!(super::val(), 2); }\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, root, "add", "src/lib.rs")
+	gitRun(t, root, "commit", "-m", "revert lib.rs to v2 under new nextest config")
+	c4 := gitRun(t, root, "rev-parse", "HEAD")
+
+	selMiss, err := ix.Select(ctx, Change{Base: c3, Head: c4, ReusePassed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(selMiss.Widening) != 0 {
+		t.Fatalf("expected non-widened diff c3..c4, got widening=%+v", selMiss.Widening)
+	}
+	if len(selMiss.CachedPassed) != 0 {
+		t.Fatalf("modified .config/nextest.toml must change Rust fingerprint and miss c2 cache, got CachedPassed=%+v", selMiss.CachedPassed)
+	}
+	if !slices.ContainsFunc(selMiss.Tests, func(s SelectedTest) bool { return s.Unit == libUnit }) {
+		t.Fatalf("expected %s to run on cache miss, got %+v", libUnit, selMiss.Tests)
+	}
+}

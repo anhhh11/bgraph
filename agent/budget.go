@@ -156,9 +156,9 @@ func selectedTestProjectBucket(t bgraph.SelectedTest) string {
 	return "."
 }
 
-// fitAffectedBudget trims only non-fail-closed lists (Tests, Changed, Narrowed) using fair project-bucketed waterFill
-// to stay within budgetTokens; fail-closed Scope, Risk, Widening, Warnings, AlwaysRun, and *_total counts are NEVER cut.
-func fitAffectedBudget(out *AffectedOutput, allChanged []string, allTests []bgraph.SelectedTest, allNarrowed []bgraph.NarrowedTest, compact bool, budgetTokens int, textOnly bool) {
+// fitAffectedBudget trims only non-fail-closed lists (Tests, Changed, Narrowed, CachedPassed) using fair project-bucketed
+// waterFill to stay within budgetTokens; fail-closed Scope, Risk, Widening, Warnings, AlwaysRun, and *_total counts are NEVER cut.
+func fitAffectedBudget(out *AffectedOutput, allChanged []string, allTests []bgraph.SelectedTest, allNarrowed []bgraph.NarrowedTest, allCached []bgraph.CachedTest, compact bool, budgetTokens int, textOnly bool) {
 	if budgetTokens <= 0 {
 		return
 	}
@@ -166,22 +166,29 @@ func fitAffectedBudget(out *AffectedOutput, allChanged []string, allTests []bgra
 	if estimateResultTokens(*out, textOnly) <= budgetTokens {
 		return
 	}
-	maxN := max(len(out.Tests), max(len(out.Changed), len(out.Narrowed)))
+	maxN := max(len(out.Tests), max(len(out.Changed), max(len(out.Narrowed), len(out.CachedPassed))))
 	if maxN == 0 {
 		return
 	}
 	cappedChanged, _, _ := capList(allChanged, out.Limit)
 	cappedTests, _ := waterFillSlice(allTests, selectedTestProjectBucket, out.Limit)
 	cappedNarrowed, _, _ := capList(allNarrowed, out.Limit)
+	var cappedCached []bgraph.CachedTest
+	if len(allCached) > 0 {
+		cappedCached, _, _ = capList(allCached, out.Limit)
+	}
 
 	buildAt := func(k int) AffectedOutput {
 		cand := *out
 		kt, tc := waterFillSlice(cappedTests, selectedTestProjectBucket, k)
 		cand.Tests = toSelectedTests(kt, compact)
-		var cc, nc bool
+		var cc, nc, pc bool
 		cand.Changed, _, cc = capList(cappedChanged, k)
 		cand.Narrowed, _, nc = capList(cappedNarrowed, k)
-		cand.Truncated = out.Truncated || tc || cc || nc
+		if len(cappedCached) > 0 {
+			cand.CachedPassed, _, pc = capList(cappedCached, k)
+		}
+		cand.Truncated = out.Truncated || tc || cc || nc || pc
 		return cand
 	}
 

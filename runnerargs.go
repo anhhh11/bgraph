@@ -338,24 +338,29 @@ func (ix *Index) attachRunnerSetup(rf *rules.File, headTree tree.Tree, sel *mode
 		if len(s.env) > 0 {
 			sel.Tests[i].RunnerEnv = slices.Clone(s.env)
 		}
-		switch run {
-		case "cargo":
-			switch rf.RustRunner() {
-			case rules.RustRunnerNextest:
-				sel.Tests[i].Launcher = rules.RustRunnerNextest
-			case rules.RustRunnerCargo:
-				sel.Tests[i].Launcher = rules.RustRunnerCargo
-			case rules.RustRunnerAuto:
-				if hasNextestInTree(headTree, proj) {
-					sel.Tests[i].Launcher = rules.RustRunnerNextest
-				}
-			}
-		case "pytest", "django", "unittest":
-			if l := pythonLauncherOf(rf, run, proj); l != "" {
-				sel.Tests[i].Launcher = l
-			}
+		if l := ix.runnerLauncherOf(rf, headTree, run, proj); l != "" {
+			sel.Tests[i].Launcher = l
 		}
 	}
+}
+
+func (ix *Index) runnerLauncherOf(rf *rules.File, headTree tree.Tree, run, proj string) string {
+	switch run {
+	case "cargo":
+		switch rf.RustRunner() {
+		case rules.RustRunnerNextest:
+			return rules.RustRunnerNextest
+		case rules.RustRunnerCargo:
+			return rules.RustRunnerCargo
+		case rules.RustRunnerAuto:
+			if hasNextestInTree(headTree, proj) {
+				return rules.RustRunnerNextest
+			}
+		}
+	case "pytest", "django", "unittest":
+		return pythonLauncherOf(rf, run, proj)
+	}
+	return ""
 }
 
 func hasNextestInTree(t tree.Tree, proj string) bool {
