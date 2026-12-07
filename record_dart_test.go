@@ -513,3 +513,22 @@ void main() {
 		t.Fatalf("pure Dart tests unaffected by unimported lib/unused.dart should narrow: kept=%v narrowed=%v", selectedUnits(ioSel), narrowedUnits(ioSel))
 	}
 }
+
+// Per-file Dart reasons group under one histogram key each.
+func TestReasonKeyGroupsDartReasons(t *testing.T) {
+	for why, want := range map[string]string{
+		"cannot read dependency lib/a.dart":                                      "cannot read dependency",
+		"missing coverage report lcov.info: open x: no such file":                "missing coverage report",
+		`malformed LCOV DA line: "DA:x"`:                                         "malformed LCOV",
+		`malformed LCOV DA values: "DA:1,-1"`:                                    "malformed LCOV",
+		"parse VM coverage JSON: unexpected end of JSON input":                   "parse VM coverage JSON",
+		`malformed VM coverage hits for "package:a/a.dart": odd length 3`:        "malformed VM coverage",
+		"reads sources or goldens through package:analyzer (unobserved): t.dart": "reads sources or goldens through package:",
+		"coverage:ignore markers hide lines from coverage: lib/a.dart":           "coverage:ignore markers hide lines from coverage:",
+		"prepare package app (dart run test --version): exit status 1: x":        "prepare package",
+	} {
+		if got := reasonKey(why); got != want {
+			t.Errorf("reasonKey(%q) = %q, want %q", why, got, want)
+		}
+	}
+}
