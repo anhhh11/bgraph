@@ -2,6 +2,10 @@ package elixir
 
 import (
 	"path"
+	"reflect"
+	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/glob"
@@ -30,7 +34,7 @@ func (*Eco) ClassifyChange(f string, base, head tree.Tree, a *eco.Analysis) ([]m
 		return nil, false
 	}
 
-	rb, rh := loadRepo(base), loadRepo(head)
+	rb, rh := classifyRepo(base), classifyRepo(head)
 	if rb == nil && rh == nil {
 		return nil, false
 	}
@@ -310,4 +314,48 @@ func (s *scopes) widenings(reason, path, detail string) []model.Widening {
 		})
 	}
 	return ws
+}
+
+// repoLoads counts Mix repository models built (tests check the ClassifyChange memo).
+var repoLoads atomic.Int64
+
+// classifyMemo keeps the Mix model of the last trees ClassifyChange saw: the selector classifies every changed file
+// against the same base and head trees, and building the model walks the whole tree and lexes every mix.exs. Only trees
+// held by pointer are memoized (a commit tree is immutable; a working tree is a new snapshot per selection), and the
+// entry keeps its tree alive, so a pointer is never reused for another tree while it is cached.
+var classifyMemo struct {
+	sync.Mutex
+	entries []memoEntry
+}
+
+type memoEntry struct {
+	t tree.Tree
+	r *repo
+}
+
+const classifyMemoSize = 4
+
+func classifyRepo(t tree.Tree) *repo {
+	if t == nil {
+		return nil
+	}
+	if reflect.ValueOf(t).Kind() != reflect.Pointer {
+		return loadRepo(t)
+	}
+	classifyMemo.Lock()
+	for _, e := range classifyMemo.entries {
+		if e.t == t {
+			classifyMemo.Unlock()
+			return e.r
+		}
+	}
+	classifyMemo.Unlock()
+	r := loadRepo(t)
+	classifyMemo.Lock()
+	defer classifyMemo.Unlock()
+	classifyMemo.entries = append(classifyMemo.entries, memoEntry{t, r})
+	if n := len(classifyMemo.entries); n > classifyMemoSize {
+		classifyMemo.entries = slices.Delete(classifyMemo.entries, 0, n-classifyMemoSize)
+	}
+	return r
 }
