@@ -96,6 +96,9 @@ type Result struct {
 	// Graph: the union graph the selection walked (nil when the selection ended before it was built). Dynamic layers that narrow
 	// inside precise units read the edge kinds on the paths from the changed files.
 	Graph *graph.Graph
+	// Reach and PreciseReach are the full and changed-seed-only reverse reachability maps from Run.
+	Reach        graph.Reach
+	PreciseReach graph.Reach
 	// ChangedSeeds: the paths the precise walk starts from (the changed files that are graph nodes, the paths that read them
 	// through a symbolic link, the targets of changed links), in seed order.
 	ChangedSeeds []string
@@ -488,6 +491,7 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	}
 
 	reach := g.Walk(seeds)
+	res.Reach = reach
 	// The precise walk: from the changed files only (docs/dynamic-layer.md §1). Seeds of unresolved imports are added after every
 	// changed-file seed, so the changed-file seeds are exactly those whose reason starts with "changed" (a changed file, a path that
 	// reads it through a symbolic link, the targets of a changed link).
@@ -498,6 +502,7 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		}
 	}
 	reachP := g.Walk(changedSeeds)
+	res.PreciseReach = reachP
 	for _, sd := range changedSeeds {
 		res.ChangedSeeds = append(res.ChangedSeeds, sd.Path)
 	}

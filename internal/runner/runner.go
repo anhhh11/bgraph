@@ -41,6 +41,7 @@ import (
 	"github.com/qxbao/bgraph/internal/eco/swift"
 	"github.com/qxbao/bgraph/internal/eco/zig"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/rules"
 )
 
 // Options configures the adapter.
@@ -51,6 +52,7 @@ type Options struct {
 	BuildDir      string  // CTest and Meson build directory, relative to each project or absolute; default "build"
 	BuildConfig   string  // CMake multi-config build configuration, e.g. Release
 	NoRunnerArgs  bool    // do not apply SelectedTest.RunnerArgs or SelectedTest.RunnerEnv
+	Order         string  // ""/"alpha" (default alphabetical) or "fail-fast" (priority order)
 }
 
 // Command is one test-run command.
@@ -82,9 +84,17 @@ var globMeta = regexp.MustCompile(`[*?\[\]{}!()]`)
 
 // Commands builds the command plan from the selection.
 func Commands(sel model.Selection, opt Options) (Plan, error) {
+	if opt.Order == "" && sel.Order == rules.OrderFailFast {
+		opt.Order = rules.OrderFailFast
+	}
+	if _, ok := rules.NormalizeOrder(opt.Order); !ok {
+		return Plan{}, fmt.Errorf("invalid order %q (want %q or %q)", opt.Order, rules.OrderAlpha, rules.OrderFailFast)
+	}
 	if opt.MaxArgChars <= 0 {
 		opt.MaxArgChars = defaultMaxArgChars
 	}
+	sel = ensureSelectionOrdered(sel, opt)
+	preserve := opt.failFast()
 	if opt.NoRunnerArgs {
 		stripped := make([]model.SelectedTest, len(sel.Tests))
 		copy(stripped, sel.Tests)
@@ -200,19 +210,21 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 			grp.files = append(grp.files, rel)
 		}
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].project != keys[j].project {
-			return keys[i].project < keys[j].project
-		}
-		if keys[i].runner != keys[j].runner {
-			return keys[i].runner < keys[j].runner
-		}
-		return keys[i].setup < keys[j].setup
-	})
+	if !preserve {
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].project != keys[j].project {
+				return keys[i].project < keys[j].project
+			}
+			if keys[i].runner != keys[j].runner {
+				return keys[i].runner < keys[j].runner
+			}
+			return keys[i].setup < keys[j].setup
+		})
+	}
 
 	for _, k := range keys {
 		grp := groups[k]
-		paths := dedupe(grp.files)
+		paths := dedupeOrder(grp.files, preserve)
 		sp, ok := specs[k.runner]
 		if !ok {
 			return full(fmt.Sprintf("runner %q (project %s) is not supported: run the full suite", k.runner, k.project))
@@ -298,6 +310,9 @@ func Commands(sel model.Selection, opt Options) (Plan, error) {
 		cmds, notes := elixirCommands(elixirTests, opt)
 		plan.Commands = append(plan.Commands, cmds...)
 		plan.Notes = append(plan.Notes, notes...)
+	}
+	if preserve {
+		plan.Commands = orderCommandsFailFast(plan.Commands, sel.Tests)
 	}
 	return plan, nil
 }

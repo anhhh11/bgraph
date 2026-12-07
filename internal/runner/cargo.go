@@ -102,15 +102,17 @@ func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string
 			g.doc = true
 		}
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].dir != keys[j].dir {
-			return keys[i].dir < keys[j].dir
-		}
-		if keys[i].name != keys[j].name {
-			return keys[i].name < keys[j].name
-		}
-		return keys[i].setup < keys[j].setup
-	})
+	if !opt.failFast() {
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].dir != keys[j].dir {
+				return keys[i].dir < keys[j].dir
+			}
+			if keys[i].name != keys[j].name {
+				return keys[i].name < keys[j].name
+			}
+			return keys[i].setup < keys[j].setup
+		})
+	}
 	var cmds []Command
 	for _, k := range keys {
 		g := groups[k]
@@ -129,7 +131,9 @@ func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string
 			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: argv, Env: env,
 				Note: "cargo cannot combine --doc with other target selectors"})
 		}
-		sort.Slice(g.filtered, func(i, j int) bool { return g.filtered[i].unit < g.filtered[j].unit })
+		if !opt.failFast() {
+			sort.Slice(g.filtered, func(i, j int) bool { return g.filtered[i].unit < g.filtered[j].unit })
+		}
 		for _, fc := range g.filtered {
 			cmds = append(cmds, fc.cmd)
 		}

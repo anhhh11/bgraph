@@ -70,28 +70,33 @@ replaces *which* tests, at a moment the agent has already chosen.
 ## MCP server and tools
 
 ```sh
-bgraph mcp [--root DIR] [--state-dir DIR] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
+bgraph mcp [--root DIR] [--state-dir DIR] [--text-only] [--ops-log FILE] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
 ```
 
-`bgraph mcp` serves six read-only tools over stdio, keeping one `*bgraph.Index` open for the session so the scan cache,
+`bgraph mcp` serves seven read-only tools over stdio, keeping one `*bgraph.Index` open for the session so the scan cache,
 analysis memo and dynamic-layer interpreter probes stay warm. Durable cache warnings (`ix.Warnings()`) are surfaced in
-`notes` across tool responses. The server instructions tell the agent to call `test_commands` after editing code and run
-what it returns, to treat `scope: full` as "run the whole suite", and to read the `widening` section.
+`notes` across tool responses. The server instructions tell the agent to call `impact_preview` before editing manifests,
+configs or shared modules, to call `test_commands` after editing code and run what it returns, to treat `scope: full` as
+"run the whole suite", and to read the `widening` section.
 
 | Tool | Arguments | When an agent uses it |
 |---|---|---|
-| `test_commands` | `base?`, `head?`, `previously_failed?`, `exclude?`, `list_dir?`, `full_threshold?`, `build_dir?`, `build_config?`, `limit?`, `dynamic?` | after a change: the shell lines that run the affected tests (never truncated) |
-| `affected_tests` | `base?`, `head?`, `previously_failed?`, `exclude?`, `limit?`, `dynamic?`, `compact?` | the selection itself: tests (with reasons unless `compact=true`), widenings, warnings, narrowed units |
-| `dependents_of` | `files`, `rev?`, `limit?`, `compact?` | before changing a file: what depends on it (with dependency chains unless `compact=true`) and unresolved imports in scope |
-| `explain_selection` | `target`, `base?`, `head?`, `previously_failed?`, `exclude?`, `limit?`, `dynamic?` | why a test unit is, or is not, selected, or where a changed file leads |
-| `unresolved_imports` | `rev?`, `class?`, `path_prefix?`, `limit?` | inspect unresolved or dynamic imports, widening scopes, `by_class` counts and ready-to-paste `bgraph.toml` `[[rule]]` / `[[config]]` / `[[dynamic]]` suggestions |
-| `repo_status` | `eco?` | check repository health: `HEAD`, `default_base`, `bgraph.toml` validity, graph stats, detected ecosystems/runners, cache warnings and dynamic record stores |
+| `impact_preview` | `files?`, `status?`, `changes?`, `rev?`, `order?`, `dynamic?`, `full_threshold?`, `limit?`, `compact?`, `budget_tokens?`, `text_only?` | before editing manifests, configs, lockfiles or shared files: simulate true fail-closed `scope`, `risk` (`UNKNOWN\|HIGH\|MEDIUM\|LOW`), `blast_share`, `widening`, bottleneck `hubs` and preview `commands` without touching disk |
+| `test_commands` | `base?`, `head?`, `previously_failed?`, `exclude?`, `order?`, `list_dir?`, `full_threshold?`, `build_dir?`, `build_config?`, `limit?`, `dynamic?`, `text_only?` | after a change: the shell lines that run the affected tests (never truncated; `order="fail_fast"` runs previously-failed and 1-hop `RTP_add` tests first) |
+| `affected_tests` | `base?`, `head?`, `previously_failed?`, `exclude?`, `order?`, `limit?`, `dynamic?`, `compact?`, `budget_tokens?`, `text_only?` | the selection itself: tests (with reasons unless `compact=true`), widenings, warnings, narrowed units |
+| `dependents_of` | `files`, `rev?`, `limit?`, `compact?`, `budget_tokens?`, `text_only?` | before changing a source file: direct file-graph dependents, `risk`, and unresolved imports in scope |
+| `explain_selection` | `target`, `base?`, `head?`, `previously_failed?`, `exclude?`, `limit?`, `dynamic?`, `text_only?` | why a test unit is, or is not, selected, or where a changed file leads |
+| `unresolved_imports` | `rev?`, `class?`, `path_prefix?`, `limit?`, `text_only?` | inspect unresolved or dynamic imports, widening scopes, `by_class` counts and ready-to-paste `bgraph.toml` `[[rule]]` / `[[config]]` / `[[dynamic]]` suggestions |
+| `repo_status` | `eco?`, `text_only?` | check repository health: `HEAD`, `default_base`, `bgraph.toml` validity, graph stats, detected ecosystems/runners, cache warnings and dynamic record stores |
 
-**Token-saving `compact` mode.** On large repositories or high-fan-out files, per-item `reasons`, `files` and `chain`
-arrays dominate `affected_tests` and `dependents_of` payloads. Passing `"compact": true` omits those verbose arrays in
-JSON and condenses preview lists in `Text()`, typically cutting payload bytes by 65–80% while keeping every fail-closed
-field (`scope`, `widening`, `warnings`, `unresolved`, `truncated` and `*_total` counts) intact. When an agent needs the
-exact dependency chain for a specific test or file, it can follow up with `explain_selection`.
+**Token-saving `compact`, `text_only` and `budget_tokens` modes.** On large repositories or high-fan-out files, per-item
+`reasons`, `files` and `chain` arrays dominate `affected_tests`, `dependents_of` and `impact_preview` payloads. Passing
+`"compact": true` omits those verbose arrays in JSON; passing `"text_only": true` (or `bgraph mcp --text-only`) omits
+duplicate `structuredContent` JSON on the MCP wire (saving another 40–65% of wire tokens); and passing `"budget_tokens": N`
+applies max-min fair `waterFill` truncation across queried files or projects so small buckets are never starved while
+every fail-closed section (`scope`, `risk`, `widening`, `warnings`, `unresolved`, `test_commands`, `truncated` and
+`*_total` counts) stays 100% intact. `--ops-log FILE` appends per-call JSONL latency and token telemetry. When an agent
+needs the exact dependency chain for a specific test or file, it can follow up with `explain_selection`.
 
 ## Go API
 

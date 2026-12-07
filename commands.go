@@ -5,6 +5,7 @@ import (
 
 	"github.com/qxbao/bgraph/internal/explain"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/rules"
 	"github.com/qxbao/bgraph/internal/runner"
 )
 
@@ -35,6 +36,15 @@ func Commands(sel Selection, opt CommandOptions) (Plan, error) {
 
 // Explain explains target (a test unit or a file path) against sel, one line per element, as `bgraph explain` prints it.
 func Explain(sel Selection, target string) []string { return explain.Lines(sel, target) }
+
+// Test ordering modes (Change.Order, CommandOptions.Order, ImpactOptions.Order, bgraph.toml [options] order).
+const (
+	OrderAlpha    = rules.OrderAlpha
+	OrderFailFast = rules.OrderFailFast
+)
+
+// NormalizeOrder validates and canonicalizes a test ordering mode ("", "alpha", "fail-fast", or "fail_fast").
+func NormalizeOrder(s string) (string, bool) { return rules.NormalizeOrder(s) }
 
 // Scope tiers, narrowest first (Selection.Scope, Widening.Tier).
 const (

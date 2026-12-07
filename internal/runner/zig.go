@@ -12,7 +12,7 @@ import (
 //   - opaque project units (`zig:<dir>::all`) or build-wired units on the default `test` step emit one `zig build test`;
 //   - build-wired units with a dedicated named step emit `zig build <step>`;
 //   - standalone test root units (`zig-test`) emit `zig test <rel-file>` (skipped when `zig build test` already covers the project's build tests).
-func zigCommands(tests []model.SelectedTest, _ Options) []Command {
+func zigCommands(tests []model.SelectedTest, opt Options) []Command {
 	type grpKey struct{ dir, setup string }
 	type group struct {
 		whole      bool
@@ -56,12 +56,14 @@ func zigCommands(tests []model.SelectedTest, _ Options) []Command {
 			g.whole = true
 		}
 	}
-	slices.SortFunc(keys, func(a, b grpKey) int {
-		if a.dir != b.dir {
-			return strings.Compare(a.dir, b.dir)
-		}
-		return strings.Compare(a.setup, b.setup)
-	})
+	if !opt.failFast() {
+		slices.SortFunc(keys, func(a, b grpKey) int {
+			if a.dir != b.dir {
+				return strings.Compare(a.dir, b.dir)
+			}
+			return strings.Compare(a.setup, b.setup)
+		})
+	}
 	var cmds []Command
 	for _, k := range keys {
 		g := groups[k]
@@ -100,7 +102,7 @@ func zigCommands(tests []model.SelectedTest, _ Options) []Command {
 			}
 		}
 		preDash, postDash := splitAtToken(g.rArgs, "--")
-		for _, f := range dedupe(g.testFiles) {
+		for _, f := range dedupeOrder(g.testFiles, opt.failFast()) {
 			argv := append(append(append([]string{"zig", "test"}, preDash...), f), postDash...)
 			cmds = append(cmds, Command{
 				Runner:  zig.RunnerZigTest,

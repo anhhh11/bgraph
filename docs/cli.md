@@ -8,6 +8,7 @@ repository; default `.`) and `--state-dir DIR` (override the durable cache and d
 |---|---|
 | [`affected`](#affected) | the selection: scope, tests, widenings |
 | [`command`](#command) | the selection as test-runner commands |
+| [`impact`](#impact) | pre-edit blast-radius simulator: scope, fail-closed risk, widenings, hubs and preview commands |
 | [`explain`](#explain) | why a test is selected, or where a file leads |
 | [`dependents`](#dependents) | files and test units that depend (transitively) on the given files |
 | [`unresolved`](#unresolved) | unresolved imports with suggested `bgraph.toml` entries |
@@ -69,6 +70,7 @@ bgraph affected [--root DIR] [--base REF] [--head REF] [--json] [--failed ID,...
 | Flag | Meaning |
 |---|---|
 | `--json` | print the [selection as JSON](#json-output) |
+| `--order alpha\|fail-fast` | order selected tests alphabetically (`alpha`, default) or fastest-signal-first (`fail-fast`: `previously_failed` + edited tests → 1-hop `RTP_add` diversity → transitive `MinDist <= 10` → widened, dropping zero tests) |
 | `--failed ID,...` | test unit IDs that failed in the previous run; they are always selected if they still exist. A sub-unit ID `<unit>#<sub>` as listed under `narrowed` (PHP: `<dir>::php#<test file>`, Go: `go:<dir>#<TestName>`, Rust: `<pkgdir>::<kind>[:<name>]#<test_name>`) selects its unit, and the dynamic layer keeps that sub-unit (a test class for JVM and .NET, a test file for PHP, a test function for Go and Rust; a Python, Node or Ruby test file for any `<file>#<test>`) |
 
 Text output lists the scope, the base, the number of changed files, each widening (reason, path, tier, scope, detail

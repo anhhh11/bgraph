@@ -48,12 +48,14 @@ func elixirCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 			g.files = append(g.files, rel)
 		}
 	}
-	slices.SortFunc(keys, func(a, b grpKey) int {
-		if a.dir != b.dir {
-			return strings.Compare(a.dir, b.dir)
-		}
-		return strings.Compare(a.setup, b.setup)
-	})
+	if !opt.failFast() {
+		slices.SortFunc(keys, func(a, b grpKey) int {
+			if a.dir != b.dir {
+				return strings.Compare(a.dir, b.dir)
+			}
+			return strings.Compare(a.setup, b.setup)
+		})
+	}
 	var cmds []Command
 	var notes []string
 	for _, k := range keys {
@@ -70,7 +72,7 @@ func elixirCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 			})
 			continue
 		}
-		paths := dedupe(g.files)
+		paths := dedupeOrder(g.files, opt.failFast())
 		c, n := batchWith(elixir.RunnerMix, k.dir, prefix, paths, postDash, g.rEnv, maxArgs(opt))
 		cmds = append(cmds, c...)
 		notes = append(notes, n...)

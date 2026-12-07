@@ -195,10 +195,17 @@ type Change struct {
 	// code, a test, a manifest, a config, a lockfile or generated output, or when a symbolic link or a submodule is involved.
 	// An invalid pattern makes Select return an error.
 	Exclude []string
+	// Order: "" (follows bgraph.toml [options] order, default "alpha"), "alpha", or "fail-fast" ("fail_fast" accepted).
+	// Strictly decouples selection from ordering: permutes Selection.Tests without dropping or adding any test.
+	Order string
 }
 
 // Select computes the selection. Infrastructure errors (git cannot run) return an error; everything else uncertain becomes a widening in the Selection.
 func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
+	order, ok := rules.NormalizeOrder(ch.Order)
+	if !ok {
+		return Selection{}, fmt.Errorf("order: invalid value %q (want %q or %q)", ch.Order, rules.OrderAlpha, rules.OrderFailFast)
+	}
 	in := selector.Input{Head: ch.Head, PreviouslyFailed: ch.PreviouslyFailed, Scanner: ix.cache}
 	for _, e := range ch.Exclude {
 		p, err := glob.Compile(e)
@@ -271,6 +278,14 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 	ix.memo.prune()
 	ix.cache.Flush()
 	sel := ix.applyDynamic(ctx, ch, in, res)
+	effOrder := order
+	if effOrder == "" {
+		effOrder = rf.TestOrder()
+	}
+	if effOrder == rules.OrderFailFast {
+		selector.OrderFailFast(&sel, res, ch.PreviouslyFailed)
+		sel.Order = rules.OrderFailFast
+	}
 	ix.attachRunnerSetup(rf, &sel)
 	return sel, nil
 }

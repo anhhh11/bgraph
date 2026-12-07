@@ -49,7 +49,7 @@ func sbtCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Command, 
 			Note:    "the subproject set of this sbt build is computed or cannot be passed individually: running the whole build",
 		}}, []string{sbtNote}
 	}
-	cmds, bn := batchWith(jvm.RunnerSbt, k.root, prefix, dedupe(tasks), nil, rEnv, maxArgs(opt))
+	cmds, bn := batchWith(jvm.RunnerSbt, k.root, prefix, dedupeOrder(tasks, opt.failFast()), nil, rEnv, maxArgs(opt))
 	return cmds, append([]string{sbtNote}, bn...)
 }
 
@@ -85,6 +85,6 @@ func millCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Command,
 			Note:    "the module set of this Mill build is computed or root-scoped: running every test module",
 		}}, []string{millNote}
 	}
-	cmds, bn := batchWith(jvm.RunnerMill, k.root, prefix, dedupe(tasks), nil, rEnv, maxArgs(opt))
+	cmds, bn := batchWith(jvm.RunnerMill, k.root, prefix, dedupeOrder(tasks, opt.failFast()), nil, rEnv, maxArgs(opt))
 	return cmds, append([]string{millNote}, bn...)
 }

@@ -447,7 +447,10 @@ func TestSpecs(t *testing.T) {
 			t.Errorf("%s: %+v", s.Name, s)
 		}
 	}
-	if strings.Join(names, ",") != "affected_tests,test_commands,dependents_of,explain_selection,unresolved_imports,repo_status" {
+	if len(specs) > 8 {
+		t.Errorf("MCP tool count = %d, must stay <= 8", len(specs))
+	}
+	if strings.Join(names, ",") != "affected_tests,test_commands,dependents_of,explain_selection,unresolved_imports,repo_status,impact_preview" {
 		t.Errorf("names = %v", names)
 	}
 	// The embedded Command is flattened, as encoding/json does.
