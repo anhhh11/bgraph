@@ -1,0 +1,97 @@
+Dart: a package whose add_test and mul_test both import the library (so a library change selects both statically), plus
+an independent other_test.
+s1 (static): a body-only change of mul selects add_test and mul_test, not other_test.
+d1 (dynamic, same change): the records narrow add_test (it never executes mul) and keep mul_test.
+f1 (dynamic): a fault in mul is caught by the kept mul_test.
+-- base/.gitignore --
+.dart_tool/
+build/
+coverage/
+-- base/pubspec.yaml --
+name: calc
+publish_to: none
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+dev_dependencies:
+  test: ^1.25.0
+-- base/lib/calc.dart --
+int add(int a, int b) {
+  return a + b;
+}
+
+int mul(int a, int b) {
+  return a * b;
+}
+-- base/lib/other.dart --
+String hello() {
+  return 'hello';
+}
+-- base/test/add_test.dart --
+import 'package:calc/calc.dart';
+import 'package:test/test.dart';
+
+void main() {
+  test('add', () {
+    expect(add(2, 3), 5);
+  });
+}
+-- base/test/mul_test.dart --
+import 'package:calc/calc.dart';
+import 'package:test/test.dart';
+
+void main() {
+  test('mul', () {
+    expect(mul(2, 3), 6);
+  });
+}
+-- base/test/other_test.dart --
+import 'package:calc/other.dart';
+import 'package:test/test.dart';
+
+void main() {
+  test('hello', () {
+    expect(hello(), 'hello');
+  });
+}
+-- s1/lib/calc.dart --
+int add(int a, int b) {
+  return a + b;
+}
+
+int mul(int a, int b) {
+  return b * a;
+}
+-- s1.want --
+scope graph
+nowiden
+select test/add_test.dart
+select test/mul_test.dart
+noselect test/other_test.dart
+command dart test
+-- d1/lib/calc.dart --
+int add(int a, int b) {
+  return a + b;
+}
+
+int mul(int a, int b) {
+  return b * a;
+}
+-- d1.want --
+scope graph
+select test/mul_test.dart
+noselect test/add_test.dart
+noselect test/other_test.dart
+narrowed test/add_test.dart
+nonarrowed test/mul_test.dart
+command test/mul_test.dart
+-- f1/lib/calc.dart --
+int add(int a, int b) {
+  return a + b;
+}
+
+int mul(int a, int b) {
+  return a * b + 1;
+}
+-- f1.want --
+select test/mul_test.dart
+narrowed test/add_test.dart

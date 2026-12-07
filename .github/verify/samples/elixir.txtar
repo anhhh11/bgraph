@@ -1,0 +1,81 @@
+Elixir: a Mix project whose test files reach library modules through aliases and a transitive call chain
+(service -> math), plus an independent module. s1 changes math (selects math_test and service_test, not unrelated_test);
+f1 injects a fault into math.
+-- base/.gitignore --
+/_build/
+/deps/
+/cover/
+*.ez
+erl_crash.dump
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+
+  def project do
+    [app: :demo, version: "0.1.0", elixir: "~> 1.14", deps: []]
+  end
+
+  def application, do: [extra_applications: [:logger]]
+end
+-- base/lib/math.ex --
+defmodule Demo.Math do
+  def double(x), do: x * 2
+end
+-- base/lib/service.ex --
+defmodule Demo.Service do
+  alias Demo.Math
+
+  def compute(x), do: Math.double(x) + 1
+end
+-- base/lib/unrelated.ex --
+defmodule Demo.Unrelated do
+  def ok, do: :ok
+end
+-- base/test/test_helper.exs --
+ExUnit.start()
+-- base/test/math_test.exs --
+defmodule Demo.MathTest do
+  use ExUnit.Case
+
+  test "double" do
+    assert Demo.Math.double(4) == 8
+  end
+end
+-- base/test/service_test.exs --
+defmodule Demo.ServiceTest do
+  use ExUnit.Case
+  alias Demo.Service
+
+  test "compute" do
+    assert Service.compute(2) == 5
+  end
+end
+-- base/test/unrelated_test.exs --
+defmodule Demo.UnrelatedTest do
+  use ExUnit.Case
+
+  test "ok" do
+    assert Demo.Unrelated.ok() == :ok
+  end
+end
+-- s1/lib/math.ex --
+defmodule Demo.Math do
+  def double(x), do: x + x
+end
+-- s1.want --
+scope graph
+nowiden
+select test/math_test.exs
+select test/service_test.exs
+noselect test/unrelated_test.exs
+command mix test
+command test/math_test.exs
+command test/service_test.exs
+commands 1
+-- f1/lib/math.ex --
+defmodule Demo.Math do
+  def double(x), do: x + x + 1
+end
+-- f1.want --
+select test/service_test.exs
+noselect test/unrelated_test.exs
