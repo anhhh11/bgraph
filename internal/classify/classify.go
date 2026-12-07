@@ -90,6 +90,15 @@ var harmlessPatterns = []string{
 	".github/PULL_REQUEST_TEMPLATE/**",
 	".github/FUNDING.yml",
 	".mailmap",
+	// Coding-agent MCP and hook configuration files (`bgraph agent install`); note selector checks g.IsNode first,
+	// so any repository where a test explicitly imports or references one remains fail-closed.
+	".mcp.json",
+	".claude/settings.json",
+	".claude/settings.local.json",
+	".codex/hooks.json",
+	".codex/config.toml",
+	".cursor/mcp.json",
+	".vscode/mcp.json",
 }
 
 var docPatterns = []string{"**/*.md", "**/*.markdown", "**/*.rst", "**/*.adoc"}
