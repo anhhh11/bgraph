@@ -487,7 +487,13 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		return s.finishFull()
 	}
 
-	reach := g.Walk(seeds)
+	units = DedupUnits(units)
+	unitFiles := map[string]bool{}
+	for _, u := range units {
+		for _, f := range u.Files {
+			unitFiles[f] = true
+		}
+	}
 	// The precise walk: from the changed files only (docs/dynamic-layer.md §1). Seeds of unresolved imports are added after every
 	// changed-file seed, so the changed-file seeds are exactly those whose reason starts with "changed" (a changed file, a path that
 	// reads it through a symbolic link, the targets of a changed link).
@@ -497,10 +503,18 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 			changedSeeds = append(changedSeeds, sd)
 		}
 	}
-	reachP := g.Walk(changedSeeds)
 	for _, sd := range changedSeeds {
 		res.ChangedSeeds = append(res.ChangedSeeds, sd.Path)
 	}
+	skipEdges, narrowedSeeds := narrowWalk(in, work, info, seeds, baseRes, headRes, g, units, unitFiles)
+	walkSeeds := seeds
+	walkChangedSeeds := changedSeeds
+	if len(narrowedSeeds) > 0 {
+		walkSeeds = append(slices.Clone(seeds), narrowedSeeds...)
+		walkChangedSeeds = append(slices.Clone(changedSeeds), narrowedSeeds...)
+	}
+	reach := g.WalkSkipping(walkSeeds, skipEdges)
+	reachP := g.WalkSkipping(walkChangedSeeds, skipEdges)
 	// Warnings of the current tree relevant to the selection (the file with the problem is on the backward path).
 	for _, e := range in.Ecos {
 		if ha := headA[e.Name()]; ha != nil {
@@ -511,7 +525,6 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 			}
 		}
 	}
-	units = DedupUnits(units)
 	chosen := map[string]*model.SelectedTest{}
 	precise := map[string]bool{}
 	res.UnitEco = map[string]string{}
@@ -535,12 +548,6 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		if f, ok := ReachedFile(u, reach); ok {
 			_, exact := ReachedFile(u, reachP)
 			choose(u, strings.Join(reach.Chain(f), " ; "), exact)
-		}
-	}
-	unitFiles := map[string]bool{}
-	for _, u := range units {
-		for _, f := range u.Files {
-			unitFiles[f] = true
 		}
 	}
 	// Scope widening (module/package): every test unit in the scope.
