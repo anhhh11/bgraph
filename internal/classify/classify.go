@@ -5,6 +5,8 @@
 package classify
 
 import (
+	"path"
+
 	"github.com/qxbao/bgraph/internal/glob"
 	"github.com/qxbao/bgraph/internal/model"
 )
@@ -130,6 +132,12 @@ func Global(p string) (model.Widening, bool) {
 		}
 	}
 	return model.Widening{}, false
+}
+
+// DelegableGlobal reports whether a global input file may be narrowed by an ecosystem's
+// ClassifyChange before falling back to the global widening table (fail-closed if unclaimed).
+func DelegableGlobal(p string) bool {
+	return path.Base(p) == "pnpm-workspace.yaml"
 }
 
 // Harmless: files provably not affecting tests.
