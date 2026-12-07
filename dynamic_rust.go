@@ -170,19 +170,19 @@ func (ix *Index) recordRust(ctx context.Context, opt RecordOptions, rf *rules.Fi
 	// llvm-profdata, llvm-cov) is probed with it: a [runner_env] RUSTUP_TOOLCHAIN or RUSTC picks another toolchain.
 	exe, baseProbe, err := ix.rustProbe(ctx, rf, opt.Env)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %w", errEcoUnavailable, err)
 	}
 	probe := baseProbe
 	if len(opt.runnerEnv) > 0 {
 		if _, probe, err = ix.rustProbe(ctx, rf, opt.runEnv()); err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("%w: %w", errEcoUnavailable, err)
 		}
 	}
 	if why := rustdyn.Check(probe); why != "" {
-		return nil, nil, fmt.Errorf("rust: %s", why)
+		return nil, nil, fmt.Errorf("rust: %w: %s", errEcoUnavailable, why)
 	}
 	if why := rustdyn.CheckRustflags(ix.repo.Root, opt.runEnv(), opt.buildArgs(), probe.Host); why != "" {
-		return nil, nil, fmt.Errorf("rust: %s", why)
+		return nil, nil, fmt.Errorf("rust: %w: %s", errEcoUnavailable, why)
 	}
 	env := mixEnv(rustdyn.Fingerprint(baseProbe, opt.BuildArgs, opt.Env), opt.runnerKey)
 	var current map[string]bool

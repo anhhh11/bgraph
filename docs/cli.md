@@ -283,7 +283,7 @@ Runs test units with a dependency collector and stores the records of the [dynam
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--eco` | `[dynamic_layer] ecosystems`, else every ecosystem with test units | record one ecosystem |
+| `--eco` | `[dynamic_layer] ecosystems`, else every ecosystem with test units (one whose toolchain cannot record is then skipped with a warning) | record one ecosystem |
 | `--units GLOB` | all | only units matching the glob (PHP: the project unit `<dir>::php` or its test files `<dir>::php#<file>`; Go: the package `go:<dir>` or its functions `go:<dir>#<Name>`; Rust: the target `<pkgdir>::<kind>[:<name>]` or its functions `<unit>#<name>`) |
 | `--jobs N` | Python, Ruby, PHP, Go and Rust: half the CPUs; Node: a quarter; JVM and .NET: min(4, CPUs/2) parallel test JVMs or test hosts | parallelism |
 | `--timeout D` | `10m` | per unit (per build for JVM, per test host for .NET); a unit that times out gets an incomplete record |

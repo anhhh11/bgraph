@@ -463,7 +463,10 @@ refused by [2](#2-when-narrowing-is-allowed).
 ecosystems (collector ID `node-hook-1` / `node-hook-1+trust-native`). `--node` and `Options.Node` override the
 executable. `bgraph record` records the ecosystems of `[dynamic_layer] ecosystems`, else every ecosystem with test units
 (`--eco` to pick one; Node default `--jobs` is a quarter of the CPUs). Records of each ecosystem go to their own store
-(`dynamic/node.jsonl`).
+(`dynamic/node.jsonl`). An ecosystem picked only for its test units whose toolchain cannot record (Rust without cargo,
+rustc or `llvm-tools`, or with rustflags bgraph cannot reproduce) is skipped with a warning; requested (`--eco` or
+`ecosystems`), it fails the recording after the records of the ecosystems before it are stored. Any other failure also
+stores those records first.
 
 The runner's JS entry point is the `bin` of `vitest` / `jest` / `mocha` / `ava` found in `node_modules` from the unit's
 project up to the repository root; `node --test` needs none. Vitest ≥ 4.1 gets `--update=none` and the fs module cache

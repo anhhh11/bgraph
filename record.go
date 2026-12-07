@@ -177,16 +177,21 @@ func (ix *Index) nodeRecordUnits(an *analyzed) ([]nodedyn.Unit, []string) {
 	return out, skipped
 }
 
-// recordEcos returns the ecosystems Record records.
-func recordEcos(opt RecordOptions, rf *rules.File, an *analyzed) ([]string, error) {
+// errEcoUnavailable marks a recording error of an ecosystem whose toolchain cannot record (missing tool or component): an
+// ecosystem picked only because the repository has its test units is then skipped with a warning instead of failing Record.
+var errEcoUnavailable = errors.New("cannot record here")
+
+// recordEcos returns the ecosystems Record records, and whether they were requested (--eco or [dynamic_layer] ecosystems)
+// rather than picked from the test units of the working tree.
+func recordEcos(opt RecordOptions, rf *rules.File, an *analyzed) ([]string, bool, error) {
 	if opt.Eco != "" {
 		if !dynamic.Supported(opt.Eco) {
-			return nil, fmt.Errorf("ecosystem %q has no dynamic layer", opt.Eco)
+			return nil, true, fmt.Errorf("ecosystem %q has no dynamic layer", opt.Eco)
 		}
-		return []string{opt.Eco}, nil
+		return []string{opt.Eco}, true, nil
 	}
 	if rf != nil && len(rf.Dynamic.Ecosystems) > 0 {
-		return rf.Dynamic.Ecosystems, nil
+		return rf.Dynamic.Ecosystems, true, nil
 	}
 	var ecos []string
 	for _, e := range rules.DynamicEcosystems {
@@ -197,7 +202,7 @@ func recordEcos(opt RecordOptions, rf *rules.File, an *analyzed) ([]string, erro
 			}
 		}
 	}
-	return ecos, nil
+	return ecos, false, nil
 }
 
 // Record runs every test unit of the working tree in its own process (tree) with the collector of its ecosystem and stores the
@@ -245,7 +250,7 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 		}
 		keep = pat.Match
 	}
-	ecos, err := recordEcos(opt, rf, an)
+	ecos, requested, err := recordEcos(opt, rf, an)
 	if err != nil {
 		return sum, err
 	}
@@ -254,9 +259,10 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 	stores := map[string][]dynamic.Record{}
 	runEnv, paths := opt.callerEnvKey(), pathsKey(wt)
 	var all []dynamic.Record
-	// stopped: ctx was cancelled; the records made so far (an ecosystem may hand back those of the units that finished) are
-	// stored and the cancellation is returned.
+	// stopped: ctx was cancelled or an ecosystem failed; the records made so far are stored and the error is returned (a
+	// cancelled ecosystem may hand back the records of the units that finished; a failed one hands back none).
 	var stopped error
+	var unavailable error // the first ecosystem skipped for its toolchain (not requested)
 	for _, e := range ecos {
 		var recs []dynamic.Record
 		var skipped []string
@@ -264,7 +270,16 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 		recs, skipped, err = ix.recordWithRunners(ctx, e, opt, rf, an, wt, head, now, keep, &sum)
 		sum.Skipped = append(sum.Skipped, skipped...)
 		if err != nil && ctx.Err() == nil {
-			return sum, err
+			if !requested && errors.Is(err, errEcoUnavailable) {
+				// Picked only because the repository has its test units: a missing toolchain skips it, as if not asked for.
+				sum.Warnings = append(sum.Warnings, fmt.Sprintf("%s skipped (not requested; record it with --eco %s or [dynamic_layer] ecosystems): %v", e, e, err))
+				if unavailable == nil {
+					unavailable = err
+				}
+				continue
+			}
+			// A failed ecosystem stores nothing of its own; the records of the ecosystems before it are stored below.
+			recs = nil
 		}
 		for i := range recs {
 			recs[i].RunEnv, recs[i].Paths = runEnv, paths
@@ -284,6 +299,9 @@ func (ix *Index) Record(ctx context.Context, opt RecordOptions) (RecordSummary, 
 		return sum, stopped
 	}
 	if stopped == nil && sum.Units == 0 && sum.Reused == 0 {
+		if unavailable != nil {
+			return sum, unavailable // nothing else was recorded: the skip is the answer
+		}
 		return sum, errors.New("no test unit to record")
 	}
 	for _, r := range all {
