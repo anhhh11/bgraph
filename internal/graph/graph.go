@@ -275,9 +275,25 @@ type Seed struct {
 	Reason string
 }
 
+// EdgeKey identifies one directed edge in the graph (From depends on To, of Kind).
+type EdgeKey struct {
+	From, To string
+	Kind     model.EdgeKind
+}
+
+// Incoming returns the direct reverse edges pointing to target to (edges with Edge.To == to), sorted.
+// Callers must not mutate the returned slice.
+func (g *Graph) Incoming(to string) []model.Edge { return g.rev[to] }
+
 // Walk walks backwards from seeds over every edge kind with no depth limit. The traversal order is deterministic (BFS in seed order,
 // edges sorted).
 func (g *Graph) Walk(seeds []Seed) Reach {
+	return g.WalkSkipping(seeds, nil)
+}
+
+// WalkSkipping walks backwards from seeds like Walk, skipping any direct edge present in skip.
+// Pattern edges and all other direct edges are traversed normally.
+func (g *Graph) WalkSkipping(seeds []Seed, skip map[EdgeKey]bool) Reach {
 	r := Reach{}
 	queue := make([]string, 0, len(seeds))
 	for _, s := range seeds {
@@ -291,6 +307,9 @@ func (g *Graph) Walk(seeds []Seed) Reach {
 		cur := queue[0]
 		queue = queue[1:]
 		for _, e := range g.rev[cur] {
+			if len(skip) > 0 && skip[EdgeKey{From: e.From, To: e.To, Kind: e.Kind}] {
+				continue
+			}
 			if _, ok := r[e.From]; ok {
 				continue
 			}

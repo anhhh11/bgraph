@@ -350,6 +350,14 @@ func (e memoEco) ClassifyChange(p string, base, head tree.Tree, a *eco.Analysis)
 	return e.Ecosystem.ClassifyChange(p, base, head, a)
 }
 
+func (e memoEco) NarrowChange(in eco.NarrowInput) eco.NarrowResult {
+	n, ok := e.Ecosystem.(eco.Narrower)
+	if !ok {
+		return eco.NarrowResult{}
+	}
+	return n.NarrowChange(in)
+}
+
 func (m *memo) workTreeStructSig(wt *gitx.WorkTree) [32]byte {
 	m.mu.Lock()
 	if m.wtStructTree == wt {
