@@ -110,6 +110,28 @@ func Run(ctx context.Context, in Input) Result {
 	return res
 }
 
+// NeedsAnalysis reports whether Run(in) will analyze BaseTree and HeadTree (false on early exits: empty change set,
+// broken bgraph.toml, missing BaseTree, or a diff exceeding the effective max_changed threshold). Callers use it to
+// skip tree prefetching when the selection will exit immediately.
+func NeedsAnalysis(in Input) bool {
+	changed := normalize(in.Changed)
+	if len(changed) == 0 || in.RulesErr != nil || in.BaseTree == nil {
+		return false
+	}
+	return len(changed) <= effectiveMaxChanged(in)
+}
+
+func effectiveMaxChanged(in Input) int {
+	maxChanged := in.MaxChanged
+	if maxChanged <= 0 && in.Rules != nil && in.Rules.Options.MaxChanged > 0 {
+		maxChanged = in.Rules.Options.MaxChanged
+	}
+	if maxChanged <= 0 {
+		maxChanged = DefaultMaxChanged
+	}
+	return maxChanged
+}
+
 func run(ctx context.Context, in Input, res *Result) model.Selection {
 	s := &state{in: in}
 	s.sel = model.Selection{Base: in.Base, Head: in.Head, Scope: model.TierNone, Changed: []string{}}
@@ -126,35 +148,32 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	if in.BaseTree == nil {
 		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonNoBase, Detail: "no base tree"})
 	}
-	maxChanged := in.MaxChanged
-	if maxChanged <= 0 && in.Rules != nil && in.Rules.Options.MaxChanged > 0 {
-		maxChanged = in.Rules.Options.MaxChanged
-	}
-	if maxChanged <= 0 {
-		maxChanged = DefaultMaxChanged
-	}
+	maxChanged := effectiveMaxChanged(in)
 	if len(changed) > maxChanged {
 		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonDiffTooLarge,
 			Detail: fmt.Sprintf("%d changed files > threshold %d", len(changed), maxChanged)})
 	}
 
-	// Analyze both trees with every ecosystem.
-	var all []*eco.Analysis
-	headA := map[string]*eco.Analysis{}
+	// Analyze both trees with every ecosystem in parallel. The result is the one the sequential order (each ecosystem
+	// in turn, base then head) gives: analyzeAll reports the first failing job in that order.
+	baseRes, headRes, failKey, failErr := analyzeAll(ctx, in)
+	if err := ctx.Err(); err != nil && len(in.Ecos) > 0 {
+		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: err.Error()})
+	}
+	if failErr != nil {
+		e := in.Ecos[failKey/2]
+		detail := e.Name() + " (base): " + failErr.Error()
+		if failKey%2 == 1 {
+			detail = e.Name() + ": " + failErr.Error()
+		}
+		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: detail})
+	}
+	all := make([]*eco.Analysis, 0, len(in.Ecos)*2)
+	headA := make(map[string]*eco.Analysis, len(in.Ecos))
 	var projects []eco.Project
 	var units []model.TestUnit
-	for _, e := range in.Ecos {
-		if err := ctx.Err(); err != nil {
-			return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: err.Error()})
-		}
-		ba, err := e.Analyze(ctx, in.BaseTree, in.Scanner)
-		if err != nil {
-			return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: e.Name() + " (base): " + err.Error()})
-		}
-		ha, err := e.Analyze(ctx, in.HeadTree, in.Scanner)
-		if err != nil {
-			return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: e.Name() + ": " + err.Error()})
-		}
+	for i, e := range in.Ecos {
+		ba, ha := baseRes[i], headRes[i]
 		all = append(all, ba, ha)
 		headA[e.Name()] = ha
 		projects = append(projects, ha.Projects...)
@@ -366,13 +385,14 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	}
 
 	// Unresolved import: a changed file within its scope → the file containing the import counts as affected.
+	var triggerMatcher eco.TriggerMatcher
 	for _, u := range g.Unresolved {
 		if u.ScopeTier == model.TierNone {
 			continue // report only: the ecosystem already encoded the dependency as an edge (glob)
 		}
 		hit := ""
 		for _, c := range work {
-			if eco.Triggers(u, c.Path) {
+			if triggerMatcher.Triggers(u, c.Path) {
 				if u.SkipTests && g.Role(c.Path) == model.RoleTest && !g.Referenced(c.Path) {
 					continue
 				}
@@ -387,6 +407,9 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 			Detail: fmt.Sprintf("%s:%d %q unresolved; %s changed within scope", u.File, u.Line, u.Spec, hit)}
 		if u.Detail != "" {
 			w.Detail += " (" + u.Detail + ")"
+		}
+		if u.WidenOrphan {
+			w.OrphanFallback, w.Eco = true, u.Eco
 		}
 		s.widen(w)
 		seeds = append(seeds, graph.Seed{Path: u.File, Reason: string(u.Class) + " import, " + hit + " changed in " + scopeName(u.ScopeDir)})
@@ -446,13 +469,30 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 			choose(u, strings.Join(reach.Chain(f), " ; "), exact)
 		}
 	}
+	unitFiles := map[string]bool{}
+	for _, u := range units {
+		for _, f := range u.Files {
+			unitFiles[f] = true
+		}
+	}
 	// Scope widening (module/package): every test unit in the scope.
-	for _, w := range s.sel.Widening {
+	orphanWidened := map[int]bool{}
+	for i, w := range s.sel.Widening {
 		if w.Tier != model.TierModule && w.Tier != model.TierPackage {
 			continue
 		}
 		if isUnresolvedReason(w.Reason) {
-			continue // already handled via a seed: only the dependents of the file containing the import are affected
+			// Unresolved imports are handled via seeds: only the dependents of the file containing the import are affected.
+			// Fail-closed guard, only for Unresolveds that ask for it (WidenOrphan: a broken config whose dependents the
+			// ecosystem cannot know): if it is attached to a config, manifest, lock, or untagged/virtual node (not a
+			// source/data/test file) with no dependents in the graph (and not itself a test unit), widen to its ecosystem's
+			// units in scope so an unattached config error can never fail open.
+			role := g.Role(w.Path)
+			if !w.OrphanFallback || role == model.RoleSource || role == model.RoleData || role == model.RoleTest ||
+				g.HasDependents(w.Path) || unitFiles[w.Path] {
+				continue
+			}
+			orphanWidened[i] = true
 		}
 		for _, u := range units {
 			if w.Eco != "" && u.Eco != w.Eco {
@@ -468,7 +508,7 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	for _, rt := range ruleTargets {
 		matched := false
 		for _, u := range units {
-			if ruleTargetMatches(u, rt.target) {
+			if RuleTargetMatches(u, rt.target) {
 				matched = true
 				choose(u, rt.reason, true)
 			}
@@ -522,10 +562,10 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	s.sel.Scope = model.TierNone
 	if len(s.sel.Tests) > 0 {
 		s.sel.Scope = model.TierGraph
-		for _, w := range s.sel.Widening {
+		for i, w := range s.sel.Widening {
 			// Unresolved imports are handled via seeds (the file containing the import counts as changed, then walk backwards): the selection is still computed
 			// from the graph, so the scope is not raised; the widening is still listed in Widening for explanation.
-			if isUnresolvedReason(w.Reason) && w.Tier != model.TierFull {
+			if isUnresolvedReason(w.Reason) && w.Tier != model.TierFull && !orphanWidened[i] {
 				continue
 			}
 			s.sel.Scope = model.Max(s.sel.Scope, w.Tier)
@@ -599,9 +639,9 @@ func unitWithin(u model.TestUnit, dir string) bool {
 	return false
 }
 
-// ruleTargetMatches: unit u is selected by the [[rule]] affects target t: its unit ID, a directory holding the unit's project,
+// RuleTargetMatches reports whether unit u is selected by the [[rule]] affects target t: its unit ID, a directory holding the unit's project,
 // one of its files or its directory (TestUnit.Dir), or a glob matching one of its files.
-func ruleTargetMatches(u model.TestUnit, t string) bool {
+func RuleTargetMatches(u model.TestUnit, t string) bool {
 	if t == u.ID {
 		return true
 	}

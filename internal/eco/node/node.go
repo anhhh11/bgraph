@@ -2,6 +2,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -20,7 +21,7 @@ import (
 const Name = "node"
 
 // AnalyzerVersion: bump whenever the analysis/resolution rules change to invalidate stored analysis snapshots.
-const AnalyzerVersion = "node-24"
+const AnalyzerVersion = "node-26"
 
 // Eco is the Node ecosystem.
 type Eco struct {
@@ -47,7 +48,8 @@ func readPkg(t tree.Tree, p string) (*pkgInfo, error) {
 		return nil, err
 	}
 	var pi pkgInfo
-	if err := json.Unmarshal(b, &pi); err != nil {
+	// A UTF-8 BOM (written by some Windows editors) is accepted by npm and by the resolver; encoding/json rejects it.
+	if err := json.Unmarshal(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")), &pi); err != nil {
 		return nil, err
 	}
 	return &pi, nil
@@ -61,6 +63,9 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 	// 1. Projects = every package.json outside node_modules.
 	pkgs := map[string]*pkgInfo{}
 	workspaces := map[string]string{}
+	type brokenConfig struct{ path, dir string }
+	var brokenConfigs []brokenConfig
+	brokenPkg := map[string]bool{}
 	for _, p := range files {
 		if path.Base(p) != "package.json" || inNodeModules(p) {
 			continue
@@ -72,7 +77,9 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 			// broken package.json: the project still exists; every file in it is treated as uncertain.
 			pi = &pkgInfo{}
 			a.Unresolved = append(a.Unresolved, model.Unresolved{File: p, Spec: "package.json", Class: model.UnresolvedUnknown,
-				ScopeTier: model.TierModule, ScopeDir: dir, Detail: "package.json unreadable: " + err.Error()})
+				ScopeTier: model.TierModule, ScopeDir: dir, Detail: "package.json unreadable: " + err.Error(), WidenOrphan: true, Eco: Name})
+			brokenConfigs = append(brokenConfigs, brokenConfig{path: p, dir: dir})
+			brokenPkg[p] = true
 		}
 		pkgs[dir] = pi
 		a.Projects = append(a.Projects, eco.Project{Eco: Name, Dir: dir, Name: pi.Name})
@@ -131,31 +138,60 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 		return v
 	}
 
-	// Jest root mocks: <project or roots directory>/__mocks__/<module name>.<ext> replace the same-named external module when running tests.
+	// Pre-index __mocks__ files in a single O(F) pass:
+	// - jestMocks: <project or roots directory>/__mocks__/<module name>.<ext> replace external modules in Jest tests.
+	// - projMocks: any __mocks__ file owned by a project (implicit dependency of that project's tests).
 	jestMocks := map[string]map[string][]string{}
-	for dir := range pkgs {
+	mockDirProjects := map[string][]string{}
+	for _, pr := range projDirs {
+		dir := pr.Dir
 		if detectRunner(pkgs, dir) != "jest" {
 			continue
 		}
-		mockDirs := []string{path.Join(dir, "__mocks__")}
-		for _, rt := range configs[dir].roots {
-			mockDirs = append(mockDirs, path.Join(rt, "__mocks__"))
-		}
-		for _, f := range files {
-			if !isJS(f) {
-				continue
+		seenMD := map[string]bool{}
+		addMD := func(md string) {
+			if !seenMD[md] {
+				seenMD[md] = true
+				mockDirProjects[md] = append(mockDirProjects[md], dir)
 			}
-			for _, md := range mockDirs {
-				if strings.HasPrefix(f, md+"/") {
-					name := strings.TrimPrefix(f, md+"/")
-					name = strings.TrimSuffix(name, path.Ext(name))
-					name = strings.TrimSuffix(name, "/index")
+		}
+		addMD(path.Join(dir, "__mocks__"))
+		for _, rt := range configs[dir].roots {
+			addMD(path.Join(rt, "__mocks__"))
+		}
+	}
+	projMocks := map[string][]string{}
+	for _, f := range files {
+		if !strings.Contains("/"+f, "/__mocks__/") {
+			continue
+		}
+		if pd := projectOf(f); pd != "" {
+			projMocks[pd] = append(projMocks[pd], f)
+		}
+		if len(mockDirProjects) == 0 || !isJS(f) {
+			continue
+		}
+		sf := "/" + f
+		const marker = "/__mocks__/"
+		for off := 0; ; {
+			idx := strings.Index(sf[off:], marker)
+			if idx < 0 {
+				break
+			}
+			pos := off + idx
+			md := sf[1 : pos+len("/__mocks__")]
+			if dirs := mockDirProjects[md]; len(dirs) > 0 {
+				name := sf[pos+len(marker):]
+				name = strings.TrimSuffix(name, path.Ext(name))
+				name = strings.TrimSuffix(name, "/index")
+				for _, dir := range dirs {
 					if jestMocks[dir] == nil {
 						jestMocks[dir] = map[string][]string{}
 					}
 					jestMocks[dir][name] = append(jestMocks[dir][name], f)
 				}
 			}
+			off = pos + len(marker) - 1
 		}
 	}
 
@@ -218,10 +254,28 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 		}
 	}
 	for _, ce := range r.ConfigErrors() {
-		dir := projectOf(ce.Path)
-		a.Unresolved = append(a.Unresolved, model.Unresolved{File: ce.Path, Spec: path.Base(ce.Path), Class: model.UnresolvedUnknown,
-			ScopeTier: model.TierModule, ScopeDir: dir, Detail: "config unreadable: " + ce.Err.Error()})
-		// Every file in the project may be mis-resolved: attach the broken config file as a dependency of every test in the project.
+		// A package.json scopes its directory; a tsconfig/jsconfig applies only to files at or below its own directory (the
+		// resolver walks up from the importing file to the nearest one), not to the whole enclosing project. Configs that extend
+		// it are recorded with their own error ("extends X: ...") and reach it through the extends edges below.
+		dir := path.Dir(ce.Path)
+		if _, ok := a.Roles[ce.Path]; !ok {
+			a.Roles[ce.Path] = model.RoleConfig
+		}
+		if !brokenPkg[ce.Path] {
+			a.Unresolved = append(a.Unresolved, model.Unresolved{File: ce.Path, Spec: path.Base(ce.Path), Class: model.UnresolvedUnknown,
+				ScopeTier: model.TierModule, ScopeDir: dir, Detail: "config unreadable: " + ce.Err.Error(), WidenOrphan: true, Eco: Name})
+		}
+		// Every file in scope (and any nested sub-project inheriting the config) may be mis-resolved:
+		// attach the broken config file as a dependency of every test within its scope.
+		brokenConfigs = append(brokenConfigs, brokenConfig{path: ce.Path, dir: dir})
+	}
+	// extends: a tsconfig/jsconfig depends on the configs it extends (any file name, in this or another project). A broken
+	// extender is a dependency of its tests (above), so a change to the extended file reaches them through this edge.
+	for _, x := range r.Extends() {
+		if _, ok := a.Roles[x.To]; !ok {
+			a.Roles[x.To] = model.RoleConfig
+		}
+		a.Edges = append(a.Edges, model.Edge{From: x.From, To: x.To, Kind: model.EdgeImplicit, Provenance: model.ProvScan, Spec: "extends"})
 	}
 
 	// 4. Test units and implicit dependencies.
@@ -239,23 +293,24 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 			a.Tests = append(a.Tests, model.TestUnit{Eco: Name, ID: wholeUnitID(dir), Project: dir, Runner: detectRunner(pkgs, dir), Whole: true})
 		}
 	}
+	testsByProj := make(map[string][]string, len(projDirs))
+	for _, tf := range tests {
+		d := projectOf(tf)
+		testsByProj[d] = append(testsByProj[d], tf)
+	}
 	for _, pr := range projDirs {
 		dir, tc := pr.Dir, configs[pr.Dir]
-		var projTests []string
-		for _, tf := range tests {
-			if projectOf(tf) == dir || (eco.Within(tf, dir) && dir == ".") {
-				projTests = append(projTests, tf)
-			}
+		projTests := testsByProj[dir]
+		if dir == "." {
+			projTests = tests
 		}
 		targets := append([]string{}, tc.files...)
 		targets = append(targets, tc.implicit...)
 		// __mocks__ at the project root or adjacent to the module: a dependency of every test in the project (superset).
-		for _, p := range files {
-			if strings.Contains("/"+p, "/__mocks__/") && projectOf(p) == dir {
-				targets = append(targets, p)
-				if _, ok := a.Roles[p]; !ok {
-					a.Roles[p] = model.RoleSource
-				}
+		for _, p := range projMocks[dir] {
+			targets = append(targets, p)
+			if _, ok := a.Roles[p]; !ok {
+				a.Roles[p] = model.RoleSource
 			}
 		}
 		slices.Sort(targets)
@@ -278,6 +333,25 @@ func (e *Eco) Analyze(ctx context.Context, t tree.Tree, sc eco.Scanner) (*eco.An
 			for _, op := range tc.opaque {
 				a.Unresolved = append(a.Unresolved, model.Unresolved{File: tf, Spec: op, Class: model.UnresolvedUnknown,
 					ScopeTier: model.TierModule, ScopeDir: dir, Detail: model.ReasonConfigIsCode + ": " + op})
+			}
+		}
+	}
+	if len(brokenConfigs) > 0 {
+		slices.SortFunc(brokenConfigs, func(x, y brokenConfig) int {
+			if c := strings.Compare(x.dir, y.dir); c != 0 {
+				return c
+			}
+			return strings.Compare(x.path, y.path)
+		})
+		brokenConfigs = slices.Compact(brokenConfigs)
+		for _, tf := range tests {
+			seen := map[string]bool{}
+			for _, bc := range brokenConfigs {
+				if bc.path == tf || isTest[bc.path] || seen[bc.path] || !eco.Within(tf, bc.dir) {
+					continue
+				}
+				seen[bc.path] = true
+				a.Edges = append(a.Edges, model.Edge{From: tf, To: bc.path, Kind: model.EdgeImplicit, Provenance: model.ProvScan, Spec: "broken config"})
 			}
 		}
 	}

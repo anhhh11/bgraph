@@ -175,12 +175,7 @@ func (ix *Index) recordRust(ctx context.Context, opt RecordOptions, rf *rules.Fi
 	env := mixEnv(rustdyn.Fingerprint(probe, opt.BuildArgs, opt.Env), opt.runnerKey)
 	var current map[string]bool
 	if opt.Resume {
-		store := opt.Out
-		if store == "" {
-			store = dynamic.StorePath(ix.stateDir, rustdyn.Eco)
-		}
-		old, _ := dynamic.Load(store)
-		current = rustdyn.Current(old, env, wt)
+		current = rustdyn.Current(ix.resumeRecords(opt, rustdyn.Eco), env, wt)
 	}
 	ropt := rustdyn.RunOptions{Cargo: exe, Probe: probe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: opt.Jobs,
 		Env: opt.runEnv(), BuildArgs: opt.buildArgs(), TestArgs: opt.runnerTest, Keep: func(unit, sub string) bool {

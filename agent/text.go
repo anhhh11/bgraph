@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/qxbao/bgraph"
@@ -27,17 +28,27 @@ func (o AffectedOutput) Text() string {
 	}
 	writeWidenings(&b, "widening", o.Widening, o.WideningTotal)
 	writeWidenings(&b, "warnings", o.Warnings, o.WarningsTotal)
+	capLines := textLines
+	if o.Compact {
+		capLines = compactTextLines
+	}
 	if len(o.Tests) > 0 {
 		b.WriteString("\nselected tests:\n")
 		for i, t := range o.Tests {
-			if i == textLines {
+			if i == capLines {
 				fmt.Fprintf(&b, "  ... %d more in the structured result (tests_total=%d)\n", len(o.Tests)-i, o.TestsTotal)
 				break
 			}
 			fmt.Fprintf(&b, "  %s (%s)\n", t.Unit, t.Runner)
 		}
 	}
-	writeNarrowed(&b, o.Narrowed, o.NarrowedTotal)
+	if o.Compact {
+		if o.NarrowedTotal > 0 {
+			fmt.Fprintf(&b, "\nnarrowed by dynamic records: %d\n", o.NarrowedTotal)
+		}
+	} else {
+		writeNarrowed(&b, o.Narrowed, o.NarrowedTotal)
+	}
 	if o.Truncated {
 		fmt.Fprintf(&b, "\nTRUNCATED: some lists were cut at limit=%d; compare the *_total counts. Raise `limit` to see more.\n", o.Limit)
 	}
@@ -48,6 +59,9 @@ func (o AffectedOutput) Text() string {
 func (o DependentsOutput) Text() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "queried: %s\ndependents: %d, tests: %d, unresolved imports in scope: %d\n", strings.Join(o.Files, ", "), o.DependentsTotal, o.TestsTotal, o.UnresolvedTotal)
+	for _, n := range o.Notes {
+		fmt.Fprintf(&b, "note: %s\n", n)
+	}
 	if len(o.Missing) > 0 {
 		fmt.Fprintf(&b, "not in the graph (may still be used outside it): %s\n", strings.Join(o.Missing, ", "))
 	}
@@ -61,10 +75,14 @@ func (o DependentsOutput) Text() string {
 			fmt.Fprintf(&b, "  %s:%d %q [%s] scope=%s %s\n", u.File, u.Line, u.Spec, u.Class, u.ScopeTier, u.ScopeDir)
 		}
 	}
+	capLines := textLines
+	if o.Compact {
+		capLines = compactTextLines
+	}
 	if len(o.Dependents) > 0 {
 		b.WriteString("\ndependents (tests first):\n")
 		for i, d := range o.Dependents {
-			if i == textLines {
+			if i == capLines {
 				fmt.Fprintf(&b, "  ... %d more in the structured result (dependents_total=%d)\n", len(o.Dependents)-i, o.DependentsTotal)
 				break
 			}
@@ -100,6 +118,105 @@ func (o ExplainOutput) Text() string {
 	writeNarrowed(&b, o.Narrowed, o.NarrowedTotal)
 	if o.Truncated {
 		fmt.Fprintf(&b, "\nTRUNCATED at limit=%d; compare the *_total counts.\n", o.Limit)
+	}
+	return b.String()
+}
+
+// Text is the human-readable summary of unresolved_imports.
+func (o UnresolvedOutput) Text() string {
+	var b strings.Builder
+	if o.Rev != "" {
+		fmt.Fprintf(&b, "rev: %s\n", o.Rev)
+	}
+	fmt.Fprintf(&b, "unresolved imports: %d", o.UnresolvedTotal)
+	if len(o.ByClass) > 0 {
+		var parts []string
+		for _, k := range []string{"unknown", "dynamic", "ambiguous", "uncertain_scan"} {
+			if n := o.ByClass[k]; n > 0 {
+				parts = append(parts, fmt.Sprintf("%s=%d", k, n))
+			}
+		}
+		if len(parts) > 0 {
+			fmt.Fprintf(&b, " (%s)", strings.Join(parts, ", "))
+		}
+	}
+	b.WriteByte('\n')
+	for _, n := range o.Notes {
+		fmt.Fprintf(&b, "note: %s\n", n)
+	}
+	for i, u := range o.Unresolved {
+		if i == textLines {
+			fmt.Fprintf(&b, "  ... %d more in the structured result (unresolved_total=%d)\n", len(o.Unresolved)-i, o.UnresolvedTotal)
+			break
+		}
+		scope := u.ScopeDir
+		if scope == "" {
+			scope = "(repo)"
+		}
+		fmt.Fprintf(&b, "  %s:%d %q [%s] widens to %s %s\n", u.File, u.Line, u.Spec, u.Class, u.ScopeTier, scope)
+		if u.Detail != "" {
+			fmt.Fprintf(&b, "    %s\n", u.Detail)
+		}
+		if u.Suggest != "" {
+			fmt.Fprintf(&b, "    bgraph.toml suggestion:\n      %s\n", strings.ReplaceAll(u.Suggest, "\n", "\n      "))
+		}
+	}
+	if o.Truncated {
+		fmt.Fprintf(&b, "\nTRUNCATED: cut at limit=%d (unresolved_total=%d). Raise `limit` or narrow with `path_prefix` / `class`.\n", o.Limit, o.UnresolvedTotal)
+	}
+	return b.String()
+}
+
+// Text is the human-readable summary of repo_status.
+func (o RepoStatusOutput) Text() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "root: %s\n", o.Root)
+	if o.Unborn {
+		b.WriteString("head: (unborn)\n")
+	} else if o.Head != "" {
+		fmt.Fprintf(&b, "head: %s\n", o.Head)
+	}
+	if o.DefaultBase != "" {
+		fmt.Fprintf(&b, "default_base: %s\n", o.DefaultBase)
+	}
+	switch {
+	case !o.Config.Present:
+		b.WriteString("bgraph.toml: absent\n")
+	case !o.Config.Valid:
+		fmt.Fprintf(&b, "bgraph.toml: INVALID (%s) - %s\n", o.Config.Source, o.Config.Error)
+	default:
+		fmt.Fprintf(&b, "bgraph.toml: valid (%s, rules=%d, configs=%d, dynamics=%d, generated=%d)\n",
+			o.Config.Source, o.Config.Rules, o.Config.Configs, o.Config.Dynamics, o.Config.Generated)
+	}
+	fmt.Fprintf(&b, "index: %d files, %d test units, %d edges, %d unresolved (%dms)\n",
+		o.Stats.Files, o.Stats.Units, o.Stats.Edges, o.Stats.Unresolved, o.Stats.ElapsedMs)
+	if len(o.Ecosystems) > 0 {
+		b.WriteString("\necosystems:\n")
+		for _, e := range o.Ecosystems {
+			runners := "-"
+			if len(e.Runners) > 0 {
+				runners = strings.Join(slices.Clone(e.Runners), ",")
+			}
+			fmt.Fprintf(&b, "  %s: %d projects, %d test units [%s], %d edges, %d unresolved\n",
+				e.Eco, e.Projects, e.TestUnits, runners, e.Edges, e.Unresolved)
+		}
+	}
+	if len(o.Dynamic) > 0 {
+		b.WriteString("\ndynamic layer:\n")
+		for _, d := range o.Dynamic {
+			usable := fmt.Sprint(d.Usable)
+			if d.UsableUnknown {
+				usable = "?" // not evaluated against HEAD (see environment): not "0 usable"
+			}
+			fmt.Fprintf(&b, "  %s: enabled=%t, records=%d, usable=%s/%d test units\n",
+				d.Eco, d.Enabled, d.Records, usable, d.TestUnits)
+			if d.EnvError != "" {
+				fmt.Fprintf(&b, "    environment: %s\n", d.EnvError)
+			}
+		}
+	}
+	for _, w := range o.Warnings {
+		fmt.Fprintf(&b, "warning: %s\n", w)
 	}
 	return b.String()
 }

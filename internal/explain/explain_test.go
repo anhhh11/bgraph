@@ -46,3 +46,52 @@ func TestLinesDynamic(t *testing.T) {
 		t.Errorf("skipped: %q", got)
 	}
 }
+
+func TestLinesFullScope(t *testing.T) {
+	sel := model.Selection{
+		Scope:   model.TierFull,
+		Changed: []string{"Dockerfile", "src/a.ts"},
+		Widening: []model.Widening{
+			{Tier: model.TierModule, Reason: model.ReasonManifestChanged, Path: "pkg/package.json", Scope: "pkg"},
+			{Tier: model.TierFull, Reason: model.ReasonGlobalInput, Path: "Dockerfile", Detail: "container", Suggest: "[[rule]]\npaths = [\"Dockerfile\"]"},
+		},
+	}
+	gotTest := Lines(sel, "src/a.test.ts")
+	wantTest := []string{
+		"scope is full: the entire test suite runs (individual test units are not listed)",
+		"widened to full because:",
+		"  - global_input  Dockerfile: container",
+		"      [[rule]]",
+		"      paths = [\"Dockerfile\"]",
+	}
+	if !slices.Equal(gotTest, wantTest) {
+		t.Errorf("test target on full scope:\n got %q\nwant %q", gotTest, wantTest)
+	}
+
+	gotChanged := Lines(sel, "./Dockerfile")
+	wantChanged := []string{
+		"scope is full: the entire test suite runs (individual test units are not listed)",
+		"Dockerfile is a changed file",
+		"widened to full because:",
+		"  - global_input  Dockerfile: container",
+		"      [[rule]]",
+		"      paths = [\"Dockerfile\"]",
+	}
+	if !slices.Equal(gotChanged, wantChanged) {
+		t.Errorf("changed file on full scope:\n got %q\nwant %q", gotChanged, wantChanged)
+	}
+
+	noBase := model.Selection{
+		Scope:    model.TierFull,
+		Widening: []model.Widening{{Tier: model.TierFull, Reason: model.ReasonNoBase, Detail: "no base"}},
+	}
+	gotNoBase := Lines(noBase, "any.go")
+	wantNoBase := []string{
+		"scope is full: the entire test suite runs (individual test units are not listed)",
+		"widened to full because:",
+		"  - no_base: no base",
+	}
+	if !slices.Equal(gotNoBase, wantNoBase) {
+		t.Errorf("no_base full scope:\n got %q\nwant %q", gotNoBase, wantNoBase)
+	}
+}

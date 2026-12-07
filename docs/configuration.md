@@ -345,4 +345,24 @@ reported, scheduled or timed (`-v`, `-count=1`, `-timeout`, `-n 4`, `--reporter`
 not invalidate the records. Without the tables, a recording made without your build tags could narrow away a test that
 runs a tag-only file.
 
-bgraph does not append them to the commands of the run plan: the caller that runs the plan adds them, as it does today.
+`bgraph command`, `bgraph.Commands` and the MCP `test_commands` tool apply the resolved `[runner_args]` and
+`[runner_env]` entries (`<runner>@<project>` overriding `<runner>`) to each generated runner command using the same per-runner
+argument placement as `bgraph record`, and merge `[runner_env]` into `Command.Env` (and `ShellLine`). Pass `--no-runner-args`
+(`CommandOptions.NoRunnerArgs` in Go, `no_runner_args: true` in MCP `test_commands`) when a caller injects its own flags and
+wants raw runner commands without them.
+
+Placement details:
+
+- `go`: arguments from `-args`, `--args` or `--` on go to the test binary, so they come after the package list.
+- `dotnet`: a `--filter` is combined with the class layer's filter (`(yours)&(classes)`). A narrowed project with no
+  affected class is only built, and that `dotnet build` keeps only the switches build accepts (`-c`, `-f`, `-r`,
+  `-a`/`--arch`, `--os`, `-v`, `-p:`, `--no-restore`, MSBuild switches...).
+- `maven`: with a `-Dtest` of your own (in `[runner_args]` or `MAVEN_ARGS`), the class layer does not add its class list;
+  narrowed modules run with your `-Dtest`.
+- `gradle`: `--tests` is an option of the test task, so it is repeated after every `:<project>:test` task (not after the
+  `testClasses` task of a project with no affected class). Gradle requires both the command-line `--tests` patterns and
+  the class layer's build-script filter to match a test, so both narrowings apply.
+- `cargo`: target selectors (`--lib`, `--bins`, `--all-targets`...) are left out of the separate `cargo test --doc` command.
+- `ctest`: arguments after `--` go to the test executables (CTest 4.4 or later). `meson`: they are passed as
+  `--test-args`.
+- `dart`, `flutter`: all arguments go before the test paths (these runners have no pass-through).

@@ -110,3 +110,122 @@ func TestTooLarge(t *testing.T) {
 		t.Fatal("a file over the size limit must be uncertain")
 	}
 }
+
+func TestNonTestRelativeStrings(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want []string
+	}{
+		{
+			name: "raw backtick dot-slash",
+			src:  "package h\nconst p = `./bin/x`\n",
+			want: []string{"./bin/x"},
+		},
+		{
+			name: "raw backtick dot-dot-slash",
+			src:  "package h\nconst p = `../testdata/y`\n",
+			want: []string{"../testdata/y"},
+		},
+		{
+			name: "raw backtick Join dot-dot",
+			src:  "package h\nimport \"path/filepath\"\nvar p = filepath.Join(`..`, `bin`, `tool`)\n",
+			want: []string{"../bin/tool"},
+		},
+		{
+			name: "raw backtick Join dot",
+			src:  "package h\nimport \"path/filepath\"\nvar p = filepath.Join(`.`, `bin`, `tool`)\n",
+			want: []string{"./bin/tool"},
+		},
+		{
+			name: "quoted Join dot",
+			src:  "package h\nimport \"path/filepath\"\nvar p = filepath.Join(\".\", \"bin\", \"tool\")\n",
+			want: []string{"./bin/tool"},
+		},
+		{
+			name: "mixed quoted and raw",
+			src:  "package h\nconst a = `./bin/x`\nconst b = `../bin/y`\nconst c = `testdata/nonrel.txt`\nconst d = \"./bin/z\"\n",
+			want: []string{"./bin/x", "../bin/y", "./bin/z"},
+		},
+		{
+			name: "non-relative raw backtick ignored",
+			src:  "package h\nconst p = `testdata/x.json`\n",
+			want: nil,
+		},
+		{
+			name: "standalone dot without Join ignored",
+			src:  "package h\nimport \"strings\"\nvar _ = strings.Split(\"a.b\", \".\")\n",
+			want: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Scan("helper/h.go", []byte(tc.src))
+			if r.Uncertain || r.Go == nil {
+				t.Fatalf("unexpected scan result: %+v", r)
+			}
+			if !reflect.DeepEqual(r.Go.Strings, tc.want) {
+				t.Fatalf("Go.Strings = %q, want %q", r.Go.Strings, tc.want)
+			}
+		})
+	}
+}
+
+func TestNonTestWindowsRelativeStrings(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want []string
+	}{
+		{"interpreted dot-dot-backslash", `package h; const p = "..\\bin\\server.exe"`, []string{"../bin/server.exe"}},
+		{"interpreted dot-backslash", `package h; const p = ".\\bin\\x"`, []string{"./bin/x"}},
+		{"raw dot-dot-backslash", "package h; const p = `..\\bin\\server.exe`", []string{"../bin/server.exe"}},
+		{"raw dot-backslash", "package h; const p = `.\\bin\\x`", []string{"./bin/x"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Scan("helper/h.go", []byte(tc.src))
+			if r.Uncertain || r.Go == nil {
+				t.Fatalf("unexpected scan result: %+v", r)
+			}
+			if !reflect.DeepEqual(r.Go.Strings, tc.want) {
+				t.Fatalf("Go.Strings = %q, want %q", r.Go.Strings, tc.want)
+			}
+		})
+	}
+}
+
+func TestJoinDotGate(t *testing.T) {
+	for src, want := range map[string]bool{
+		`filepath.Join(".", "bin")`:            true,
+		"filepath.Join(`.`, `bin`)":            true,
+		"filepath.Join(\n\t\".\",\n\t\"bin\")": true,
+		`strings.Join(parts, ".")`:             false,
+		`x := strings.Join(a, "-"); y := "."`:  false,
+	} {
+		if got := joinDot.MatchString(src); got != want {
+			t.Errorf("joinDot(%q) = %v, want %v", src, got, want)
+		}
+	}
+}
+
+// The result is shared by scancache between files with the same content, so it must not name the file it was scanned as.
+func TestUncertainReasonOmitsPath(t *testing.T) {
+	bad := []byte("package a\nimport (\n")
+	r1, r2 := Scan("a/x_test.go", bad), Scan("b/y_test.go", bad)
+	if !r1.Uncertain || !reflect.DeepEqual(r1, r2) || strings.Contains(r1.UncertainReason, "x_test.go") {
+		t.Fatalf("parse error reason depends on the path: %q vs %q", r1.UncertainReason, r2.UncertainReason)
+	}
+	big := make([]byte, MaxFileSize+1)
+	if r := Scan("a/big.go", big); !r.Uncertain || strings.Contains(r.UncertainReason, "big.go") {
+		t.Fatalf("file_too_large reason names the path: %q", r.UncertainReason)
+	}
+}
+
+func TestIsTest(t *testing.T) {
+	for p, want := range map[string]bool{"a/x_test.go": true, "x_test.go": true, "a/x.go": false, "a_test.go/x.go": false, "a/test.go": false} {
+		if IsTest(p) != want {
+			t.Errorf("IsTest(%q) = %v, want %v", p, !want, want)
+		}
+	}
+}

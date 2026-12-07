@@ -2,6 +2,7 @@ package runner
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -12,13 +13,14 @@ import (
 // cargoNote is attached to every plan that contains cargo commands.
 const cargoNote = "cargo: running a subset with -p changes feature unification compared to a full workspace run"
 
-// cargoCommands turns selected Cargo-target units into `cargo test` commands, one per package (plus a separate `--doc` command,
-// because cargo cannot combine --doc with other target selectors). Units are addressed by package name (-p) when the unit carries
-// it, otherwise by --manifest-path. A unit narrowed by the Rust layer (ClassFilter) gets a command of its own with
-// `-- --exact <name>...` (`--no-run` when no function is kept: the target still compiles); when that command line exceeds
-// maxArgs(opt) the target runs whole with the others.
+// cargoCommands turns selected Cargo-target units into `cargo test` commands, one per package and runner setup (plus a
+// separate `--doc` command, because cargo cannot combine --doc with other target selectors). Units are addressed by package
+// name (-p) when the unit carries it, otherwise by --manifest-path. A unit narrowed by the Rust layer (ClassFilter) gets a
+// command of its own with `-- --exact <name>...` (`--no-run` when no function is kept: the target still compiles); when
+// that command line exceeds maxArgs(opt) the target runs whole with the others. [runner_args] go after the target
+// selectors; their part after `--` (test-binary arguments) goes after `--exact <name>...` on a narrowed command.
 func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) {
-	type pkgKey struct{ dir, name string }
+	type pkgKey struct{ dir, name, setup string }
 	type filteredCmd struct {
 		unit string
 		cmd  Command
@@ -27,6 +29,8 @@ func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string
 		flags    []string // "--lib", "--test", "a", ...
 		doc      bool
 		filtered []filteredCmd
+		rArgs    []string
+		rEnv     []string
 	}
 	groups := map[pkgKey]*group{}
 	var keys []pkgKey
@@ -37,35 +41,42 @@ func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string
 			// An ID we cannot interpret: run the whole package rather than drop it.
 			dir, kind = cleanProject(t.Project), ""
 		}
-		k := pkgKey{cleanProject(dir), t.Package}
+		k := pkgKey{cleanProject(dir), t.Package, setupKey(t)}
 		g := groups[k]
 		if g == nil {
-			g = &group{}
+			g = &group{rArgs: t.RunnerArgs, rEnv: t.RunnerEnv}
 			groups[k] = g
 			keys = append(keys, k)
 		}
 		if t.ClassFilter && ok && (kind == rust.KindLib || kind == rust.KindBin || kind == rust.KindTest) {
 			sel := cargoPkgSel(k.dir, k.name)
 			tf := cargoTargetFlag(kind, name)
+			pre, post := cargoSplitArgs(g.rArgs)
+			env := mergeEnv(g.rEnv)
 			if len(t.Classes) == 0 {
 				argv := append(append([]string{"cargo", "test"}, sel...), tf...)
 				argv = append(argv, "--no-run")
+				argv = append(argv, pre...)
 				g.filtered = append(g.filtered, filteredCmd{unit: t.Unit, cmd: Command{
 					Runner:  "cargo",
 					Project: k.dir,
 					Argv:    argv,
+					Env:     env,
 					Note:    "Rust layer: no test function is affected; the target is still compiled",
 				}})
 				continue
 			}
 			argv := append(append([]string{"cargo", "test"}, sel...), tf...)
+			argv = append(argv, pre...)
 			argv = append(argv, "--", "--exact")
 			argv = append(argv, t.Classes...)
+			argv = append(argv, post...)
 			if len(strings.Join(argv, " ")) <= maxArgs(opt) {
 				g.filtered = append(g.filtered, filteredCmd{unit: t.Unit, cmd: Command{
 					Runner:  "cargo",
 					Project: k.dir,
 					Argv:    argv,
+					Env:     env,
 					Note:    fmt.Sprintf("Rust layer: %d test functions", len(t.Classes)),
 				}})
 				continue
@@ -94,19 +105,27 @@ func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string
 		if keys[i].dir != keys[j].dir {
 			return keys[i].dir < keys[j].dir
 		}
-		return keys[i].name < keys[j].name
+		if keys[i].name != keys[j].name {
+			return keys[i].name < keys[j].name
+		}
+		return keys[i].setup < keys[j].setup
 	})
 	var cmds []Command
 	for _, k := range keys {
 		g := groups[k]
+		env := mergeEnv(g.rEnv)
 		sel := cargoPkgSel(k.dir, k.name)
 		if len(g.flags) > 0 {
 			argv := append([]string{"cargo", "test"}, sel...)
-			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: append(argv, dedupeFlags(g.flags)...)})
+			argv = append(argv, dedupeFlags(g.flags)...)
+			argv = append(argv, g.rArgs...)
+			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: argv, Env: slices.Clone(env)})
 		}
 		if g.doc {
 			argv := append([]string{"cargo", "test"}, sel...)
-			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: append(argv, "--doc"),
+			argv = append(argv, "--doc")
+			argv = append(argv, cargoDocArgs(g.rArgs)...)
+			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: argv, Env: slices.Clone(env),
 				Note: "cargo cannot combine --doc with other target selectors"})
 		}
 		sort.Slice(g.filtered, func(i, j int) bool { return g.filtered[i].unit < g.filtered[j].unit })
@@ -115,6 +134,43 @@ func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string
 		}
 	}
 	return cmds, append(notes, cargoNote)
+}
+
+// cargoSplitArgs splits runner_args at the first `--`: cargo arguments before it, test-binary arguments (without the `--`)
+// after it.
+func cargoSplitArgs(args []string) (pre, post []string) {
+	if i := slices.Index(args, "--"); i >= 0 {
+		return args[:i:i], args[i+1:]
+	}
+	return args, nil
+}
+
+// cargoTargetFlags are cargo's target selectors; cargo rejects them next to --doc ("Can't mix --doc with other target
+// selecting options"). The singular ones take an optional target name.
+var cargoTargetFlags = map[string]bool{
+	"--lib": false, "--bins": false, "--tests": false, "--examples": false, "--benches": false, "--all-targets": false, "--doc": false,
+	"--bin": true, "--test": true, "--example": true, "--bench": true,
+}
+
+// cargoDocArgs drops target selectors (and their names) from runner_args before `--`, for the `cargo test --doc` command.
+func cargoDocArgs(args []string) []string {
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return append(out, args[i:]...)
+		}
+		name, _, inline := strings.Cut(a, "=")
+		named, ok := cargoTargetFlags[name]
+		if !ok {
+			out = append(out, a)
+			continue
+		}
+		if named && !inline && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			i++
+		}
+	}
+	return out
 }
 
 func cargoPkgSel(dir, name string) []string {
