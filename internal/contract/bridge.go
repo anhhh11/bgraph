@@ -265,7 +265,9 @@ func BuildAnalysis(t tree.Tree, rf *rules.File) *eco.Analysis {
 // Unmatched symbols defer to non-contract edges without TierFull ONLY when activeEcos <= 1 and filePath has a non-test
 // build/module owner (preserving single-ecosystem Maven/Go/Rust build-script ownership while failing closed in polyglot
 // repos and test-only fixture-reader cases).
-func (p *Pass) Classify(filePath string, status byte, g *graph.Graph, activeEcos int, testNodes map[string]bool) Decision {
+// When preview is true (hypothetical ImpactPreview with identical base/head bytes), status 'M' skips early cutoff
+// and treats all declared symbols in the spec as potentially affected.
+func (p *Pass) Classify(filePath string, status byte, g *graph.Graph, activeEcos int, testNodes map[string]bool, preview bool) Decision {
 	if p == nil {
 		return Decision{}
 	}
@@ -303,8 +305,8 @@ func (p *Pass) Classify(filePath string, status byte, g *graph.Graph, activeEcos
 		return widen("unresolved contract import(s): " + strings.Join(unres, ", "))
 	}
 
-	// 2. Early cutoff on comment/description/formatting-only modification.
-	if status == 'M' && hasBase && hasHead && bs.SemanticHash != "" && bs.SemanticHash == hs.SemanticHash {
+	// 2. Early cutoff on comment/description/formatting-only modification (never during hypothetical preview).
+	if !preview && status == 'M' && hasBase && hasHead && bs.SemanticHash != "" && bs.SemanticHash == hs.SemanticHash {
 		return Decision{Claimed: true, EarlyCutoff: true}
 	}
 
@@ -322,7 +324,7 @@ func (p *Pass) Classify(filePath string, status byte, g *graph.Graph, activeEcos
 	headMap := symbolHashMap(hs.Symbols)
 	var changedNodes []string
 
-	if status != 'M' || !hasBase || !hasHead || bs.HeaderHash != hs.HeaderHash {
+	if preview || status != 'M' || !hasBase || !hasHead || bs.HeaderHash != hs.HeaderHash {
 		// Added, deleted, or header-changed (package/option/import/servers changed): all symbols in base & head are affected.
 		for id := range baseMap {
 			changedNodes = append(changedNodes, id)

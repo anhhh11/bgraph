@@ -290,3 +290,47 @@ func TestDaemonIdleAutoShutdown(t *testing.T) {
 		t.Fatal("daemon did not shut down after IdleTimeout")
 	}
 }
+
+func TestDaemonPreservesTextOnlyFlag(t *testing.T) {
+	root := initTestRepo(t, map[string]string{
+		"go.mod": "module example.com/txtonly\n\ngo 1.25\n",
+		"a.go":   "package m\n",
+	})
+	stateDir := t.TempDir()
+	ctx := context.Background()
+	ix, err := bgraph.Open(ctx, root, bgraph.Options{StateDir: stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := Start(ctx, ServerOptions{
+		Index:    ix,
+		StateDir: stateDir,
+		Version:  "txtonly-test",
+		OwnIndex: true,
+	})
+	if err != nil {
+		_ = ix.Close()
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = srv.Shutdown(context.Background())
+		_ = srv.Wait()
+	}()
+
+	client := NewClient(srv.Info())
+	defer client.Close()
+
+	res, err := client.Call(ctx, "affected_tests", []byte(`{"base":"HEAD","text_only":true}`))
+	if err != nil {
+		t.Fatalf("client.Call text_only: %v", err)
+	}
+	if !res.TextOnly {
+		t.Fatalf("expected TextOnly=true propagated through daemon RPC")
+	}
+	if res.Structured != nil {
+		t.Fatalf("expected Structured=nil on wire when text_only=true, got %+v", res.Structured)
+	}
+	if !strings.Contains(res.Text, "scope:") {
+		t.Fatalf("expected text summary, got %q", res.Text)
+	}
+}

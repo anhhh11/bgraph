@@ -223,7 +223,7 @@ func (c *Client) Call(ctx context.Context, name string, args json.RawMessage) (a
 			return agent.Result{}, fmt.Errorf("daemon mcp.call structured decode: %w", err)
 		}
 	}
-	return agent.Result{Text: res.Text, Structured: structured}, nil
+	return agent.Result{Text: res.Text, Structured: structured, TextOnly: res.TextOnly}, nil
 }
 
 // Select runs Index.Select on the warm daemon.

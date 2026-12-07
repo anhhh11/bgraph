@@ -488,11 +488,14 @@ func computeImpactHubs(g *graph.Graph, reach graph.Reach, tests []SelectedTest, 
 				return "", false
 			}
 			// Only surface library/export hubs, not leaf test virtual nodes ("<go:...>", "<jvm:...>").
-			if !strings.HasPrefix(inner, "golib:") && !strings.HasPrefix(inner, "dart-exports:") {
+			if !strings.HasPrefix(inner, "golib:") && !strings.HasPrefix(inner, "dart-exports:") && !strings.HasPrefix(inner, "node-barrel:") {
 				return "", false
 			}
 			if queried[rest] {
 				return "", false
+			}
+			if strings.HasPrefix(inner, "node-barrel:") {
+				return rest, true
 			}
 			for q := range queried {
 				if path.Dir(q) == rest {

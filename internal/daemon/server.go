@@ -335,14 +335,14 @@ func (s *Server) dispatch(ctx context.Context, req RPCRequest) RPCResponse {
 			return okResp(MCPCallResult{IsError: true, Error: err.Error()})
 		}
 		var sb json.RawMessage
-		if res.Structured != nil {
+		if !res.TextOnly && res.Structured != nil {
 			b, merr := json.Marshal(res.Structured)
 			if merr != nil {
 				return errResp(-32603, merr.Error())
 			}
 			sb = b
 		}
-		return okResp(MCPCallResult{Text: res.Text, Structured: sb})
+		return okResp(MCPCallResult{Text: res.Text, Structured: sb, TextOnly: res.TextOnly})
 
 	case MethodSelect:
 		var ch bgraph.Change

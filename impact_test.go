@@ -465,3 +465,38 @@ func TestImpactPreviewIgnoresSemanticNoop(t *testing.T) {
 		t.Fatalf("ImpactPreview was falsely suppressed by semantic_noop=true: %+v", res)
 	}
 }
+
+func TestImpactPreviewContractSpecDoesNotEarlyCutoff(t *testing.T) {
+	// Previewing a hypothetical 'M' edit on a polyglot .proto contract spec (V8+V12) must NOT trigger
+	// MICROSCOPE's identical-bytes early cutoff; it must report all cross-language consumers.
+	root := initPolyglotRepo(t, map[string]string{
+		"proto/order.proto":         "syntax = \"proto3\";\npackage acme;\nmessage OrderItem { string id = 1; }\n",
+		"go-svc/go.mod":             "module example.com/orders\n\ngo 1.25\n",
+		"go-svc/orders/o.go":        "package orders\ntype OrderItem struct{ ID string }\n",
+		"go-svc/orders/o_test.go":   "package orders\nimport \"testing\"\nfunc TestOrder(t *testing.T) { _ = OrderItem{} }\n",
+		"web/package.json":          `{"name":"web","devDependencies":{"vitest":"^1.0.0"}}`,
+		"web/src/checkout.ts":       "export interface OrderItem { id: string }\nexport const ok = (o: OrderItem) => o.id;\n",
+		"web/src/checkout.test.ts":  "import { ok } from './checkout';\nconsole.log(ok({ id: '1' }));\n",
+		"web/src/unrelated.test.ts": "console.log('unrelated');\n",
+	})
+
+	ctx := context.Background()
+	ix, err := bgraph.Open(ctx, root, bgraph.Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+
+	res, err := ix.ImpactPreview(ctx, bgraph.ImpactOptions{Files: []string{"proto/order.proto"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Scope != bgraph.TierGraph || res.SelectedTotal != 2 {
+		t.Fatalf("ImpactPreview(proto/order.proto) = scope:%s selected:%d tests:%+v widening:%+v",
+			res.Scope, res.SelectedTotal, res.Tests, res.Widening)
+	}
+	units := []string{res.Tests[0].Unit, res.Tests[1].Unit}
+	if !slices.Contains(units, "go:go-svc/orders") || !slices.Contains(units, "web/src/checkout.test.ts") {
+		t.Fatalf("expected Go + TS contract consumers, got %v", units)
+	}
+}

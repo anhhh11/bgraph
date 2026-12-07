@@ -29,7 +29,7 @@ func runImpact(args []string, stdout, stderr io.Writer) int {
 
 	var dyn dynamicFlag
 	dyn.register(fs)
-	var python, nodeExe, rubyExe, phpExe, goExe, cargoExe, dartExe, flutterExe string
+	var python, nodeExe, rubyExe, phpExe, goExe, cargoExe, dartExe, flutterExe, elixirExe string
 	var trust bool
 	fs.StringVar(&python, "python", "", "interpreter of the dynamic layer (overrides bgraph.toml [dynamic_layer] python)")
 	fs.StringVar(&nodeExe, "node", "", "node executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] node)")
@@ -39,6 +39,7 @@ func runImpact(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&cargoExe, "cargo", "", "cargo command of the dynamic layer (overrides bgraph.toml [dynamic_layer] cargo)")
 	fs.StringVar(&dartExe, "dart", "", "dart executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] dart)")
 	fs.StringVar(&flutterExe, "flutter", "", "flutter executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] flutter)")
+	fs.StringVar(&elixirExe, "elixir", "", "elixir executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] elixir)")
 	fs.BoolVar(&trust, "trust-native-env", false, "as bgraph.toml [dynamic_layer] trust_native_env = true")
 
 	if err := fs.Parse(args); err != nil {
@@ -76,6 +77,7 @@ func runImpact(args []string, stdout, stderr io.Writer) int {
 		Cargo:          cargoExe,
 		Dart:           dartExe,
 		Flutter:        flutterExe,
+		Elixir:         elixirExe,
 		TrustNativeEnv: trust,
 	})
 	if err != nil {

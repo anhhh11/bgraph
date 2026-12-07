@@ -96,6 +96,7 @@ type MCPCallParams struct {
 type MCPCallResult struct {
 	Text       string          `json:"text"`
 	Structured json.RawMessage `json:"structured,omitempty"`
+	TextOnly   bool            `json:"text_only,omitempty"`
 	IsError    bool            `json:"is_error,omitempty"`
 	Error      string          `json:"error,omitempty"`
 }

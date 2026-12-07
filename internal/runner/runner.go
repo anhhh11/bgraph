@@ -541,7 +541,7 @@ func isDedicatedRunner(r string) bool {
 		zig.RunnerZigBuild, zig.RunnerZigTest,
 		elixir.RunnerMix,
 		"rspec", "rails", "minitest", "rake", ruby.RunnerCucumber,
-		"pytest", "django":
+		"pytest", "django", "unittest":
 		return true
 	}
 	return false

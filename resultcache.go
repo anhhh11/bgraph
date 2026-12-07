@@ -20,6 +20,7 @@ import (
 
 	"github.com/qxbao/bgraph/internal/audit"
 	"github.com/qxbao/bgraph/internal/classify"
+	"github.com/qxbao/bgraph/internal/contract"
 	"github.com/qxbao/bgraph/internal/dynamic"
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/eco/cpp"
@@ -466,7 +467,11 @@ func (ix *Index) RecordPassedResults(ctx context.Context, rev string, units []Pa
 }
 
 func (ix *Index) recordUnitsOnAnalyzed(st *resultcache.Store, an *analyzed, units []PassedUnit, passed, flaky bool) (int, error) {
-	headGraph := graph.Build(append(slices.Clone(an.Analyses), eco.LinkAnalysis(an.Tree))...)
+	headAnalyses := append(slices.Clone(an.Analyses), eco.LinkAnalysis(an.Tree))
+	if ca := contract.BuildAnalysis(an.Tree, an.Rules); ca != nil {
+		headAnalyses = append(headAnalyses, ca)
+	}
+	headGraph := graph.Build(headAnalyses...)
 	fpc := newFPContext(headGraph, an.Tree)
 	var allUnits []model.TestUnit
 	for _, a := range an.Analyses {

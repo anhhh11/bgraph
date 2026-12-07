@@ -1114,3 +1114,59 @@ func TestResultCacheInvalidatedByNextestConfig(t *testing.T) {
 		t.Fatalf("expected %s to run on cache miss, got %+v", libUnit, selMiss.Tests)
 	}
 }
+
+func TestResultCacheRefusesContractCoupledUnit(t *testing.T) {
+	// Fail-closed V11+V12 seam: any unit with an EdgeContract dependency (MICROSCOPE) must be refused by
+	// RecordPassedResults and never elided by ReusePassed.
+	files := map[string]string{
+		"proto/order.proto": "syntax = \"proto3\";\npackage acme;\nmessage OrderRecord { string id = 1; }\n",
+		"go.mod":            "module example.com/ct\n\ngo 1.25\n",
+		"orders/o.go":       "package orders\ntype OrderRecord struct{ ID string }\nfunc Value() int { return 1 }\n",
+		"orders/o_test.go":  "package orders\nimport \"testing\"\nfunc TestO(t *testing.T) { _ = OrderRecord{}; _ = Value() }\n",
+		"plain/p.go":        "package plain\nfunc Val() int { return 1 }\n",
+		"plain/p_test.go":   "package plain\nimport \"testing\"\nfunc TestP(t *testing.T) { _ = Val() }\n",
+	}
+	root := testRepo(t, files)
+	state := t.TempDir()
+	ctx := context.Background()
+	c1 := gitRun(t, root, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(root, "orders", "o.go"), []byte("package orders\ntype OrderRecord struct{ ID string }\nfunc Value() int { return 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "plain", "p.go"), []byte("package plain\nfunc Val() int { return 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, root, "add", ".")
+	gitRun(t, root, "commit", "-m", "v2")
+	c2 := gitRun(t, root, "rev-parse", "HEAD")
+
+	ix, err := Open(ctx, root, Options{StateDir: state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+
+	// Recording both go:orders (contract-coupled) and go:plain (pure Go) must record ONLY go:plain.
+	n, err := ix.RecordPassedResults(ctx, c2, []PassedUnit{
+		{Unit: "go:orders", DurationMs: 15},
+		{Unit: "go:plain", DurationMs: 10},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("expected exactly 1 recorded unit (go:plain only, refusing EdgeContract go:orders), got %d", n)
+	}
+
+	sel, err := ix.Select(ctx, Change{Base: c1, Head: c2, ReusePassed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sel.CachedPassed) != 1 || sel.CachedPassed[0].Unit != "go:plain" {
+		t.Fatalf("expected only go:plain cached, got CachedPassed=%+v", sel.CachedPassed)
+	}
+	if len(sel.Tests) != 1 || sel.Tests[0].Unit != "go:orders" {
+		t.Fatalf("expected go:orders to remain in Tests (never elided), got Tests=%+v", sel.Tests)
+	}
+}

@@ -489,7 +489,7 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		}
 		// 3b. MICROSCOPE polyglot contract specs (.proto, OpenAPI, .graphql, SQL migrations).
 		if cp != nil {
-			if dec := cp.Classify(p, c.Status, g, activeEcos, contractTestNodes); dec.Claimed {
+			if dec := cp.Classify(p, c.Status, g, activeEcos, contractTestNodes, in.DisableNoop); dec.Claimed {
 				claimed = true
 				info[p].Claimed = append(info[p].Claimed, "contract")
 				for _, w := range dec.Widenings {
