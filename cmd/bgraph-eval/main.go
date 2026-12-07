@@ -159,9 +159,30 @@ environment:
 	os.Exit(2)
 }
 
+// logFiles are the run.log files opened by logger; a command keeps its log open until the process exits, tests close
+// them with closeLogs (Windows cannot remove an open file).
+var (
+	logFilesMu sync.Mutex
+	logFiles   []*os.File
+)
+
+func closeLogs() {
+	logFilesMu.Lock()
+	defer logFilesMu.Unlock()
+	for _, f := range logFiles {
+		f.Close()
+	}
+	logFiles = nil
+}
+
 func logger(out string) func(string, ...any) {
 	os.MkdirAll(out, 0o755)
 	f, _ := os.OpenFile(filepath.Join(out, "run.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if f != nil {
+		logFilesMu.Lock()
+		logFiles = append(logFiles, f)
+		logFilesMu.Unlock()
+	}
 	var mu sync.Mutex
 	return func(format string, a ...any) {
 		mu.Lock()

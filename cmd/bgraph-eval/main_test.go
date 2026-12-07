@@ -70,6 +70,7 @@ func TestEvalFlagAndStringHelpers(t *testing.T) {
 
 func TestMetaStringAndLogger(t *testing.T) {
 	dir := t.TempDir()
+	t.Cleanup(closeLogs)
 	meta := filepath.Join(dir, "meta.json")
 	if err := os.WriteFile(meta, []byte(`{"python_datasets":{"ds1":"rev123"},"other":"str"}`), 0o644); err != nil {
 		t.Fatal(err)
@@ -262,6 +263,7 @@ func TestRenderReplayDyn(t *testing.T) {
 
 func TestCmdManifestAndValidationErrors(t *testing.T) {
 	dir := t.TempDir()
+	t.Cleanup(closeLogs) // runs before the TempDir removal: the commands leave their run.log open
 	tasksFile := filepath.Join(dir, "tasks.jsonl")
 	lines := []string{
 		`{"instance_id":"r1-1","repo":"org/alpha","source":"mswe","base_commit":"aaa"}`,
