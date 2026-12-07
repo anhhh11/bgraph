@@ -716,7 +716,13 @@ func TestRecordRustRunnerArgs(t *testing.T) {
 	if lib2 := findLib(s2); lib2.ClassFilter {
 		t.Fatalf("mismatched runner_args must not narrow: lib=%+v", lib2)
 	}
-	// [runner_env] switching the toolchain: the recording probes the toolchain with it (here one without llvm-tools).
+	// [runner_env] switching the toolchain: the recording probes the toolchain with it (here one without llvm-tools). PATH holds
+	// only git, so a system LLVM (GitHub's Windows runners ship one) cannot stand in for the missing llvm-tools.
+	gitExe, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(gitExe))
 	ix, err := Open(ctx, root, Options{MemoryOnly: true, StateDir: t.TempDir(), Cargo: cargoExe,
 		RunnerEnv: map[string][]string{"cargo": {"BGRAPH_FAKE_SYSROOT=" + filepath.Join(t.TempDir(), "other-toolchain")}}})
 	if err != nil {

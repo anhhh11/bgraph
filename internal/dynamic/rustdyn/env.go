@@ -78,8 +78,10 @@ func resolveRustc(cargoExe, root string, extra []string) (string, error) {
 }
 
 // findLLVMTool finds llvm-profdata or llvm-cov: rustc's sysroot llvm-tools directory first (guaranteed LLVM version match), then
-// alongside cargoExe, then PATH.
-func findLLVMTool(name, cargoDir, sysroot, host string) string {
+// alongside cargoExe, then PATH. A tool from PATH (a system LLVM install, as on GitHub's Windows runners) is used only when its
+// LLVM major version equals rustc's (llvmVersion, from `rustc -vV`): the raw profile format changes across LLVM majors, so a
+// mismatched llvm-profdata fails to merge or misreads the counters. versionOf runs `<tool> --version`.
+func findLLVMTool(name, cargoDir, sysroot, host, llvmVersion string, versionOf func(string) string) string {
 	suf := exeSuffix()
 	var cands []string
 	if sysroot != "" && host != "" {
@@ -94,9 +96,35 @@ func findLLVMTool(name, cargoDir, sysroot, host string) string {
 		}
 	}
 	if p, err := exec.LookPath(name); err == nil {
-		return p
+		want := llvmMajor(llvmVersion)
+		if want != "" && versionOf != nil && llvmMajor(llvmToolVersion(versionOf(p))) == want {
+			return p
+		}
 	}
 	return ""
+}
+
+// llvmToolVersion extracts the version from `llvm-profdata --version` / `llvm-cov --version` output ("LLVM version 19.1.7").
+func llvmToolVersion(out string) string {
+	for _, l := range strings.Split(out, "\n") {
+		if _, v, ok := strings.Cut(strings.TrimSpace(l), "LLVM version "); ok {
+			if f := strings.Fields(v); len(f) > 0 {
+				return f[0]
+			}
+		}
+	}
+	return ""
+}
+
+// llvmMajor returns the major component of an LLVM version ("19.1.7" -> "19"; "" when absent).
+func llvmMajor(v string) string {
+	major, _, _ := strings.Cut(strings.TrimSpace(v), ".")
+	for _, r := range major {
+		if r < '0' || r > '9' {
+			return ""
+		}
+	}
+	return major
 }
 
 // Probe describes the Cargo and rustc toolchain probed from the repository root.
@@ -187,6 +215,7 @@ func RunProbe(ctx context.Context, cargoExe, dir string, extra []string) (Probe,
 		return Probe{}, err
 	}
 	cargoDir := filepath.Dir(cargoExe)
+	toolVersion := func(p string) string { out, _ := run(p, "--version"); return out }
 	host := meta["host"]
 	return Probe{
 		CargoVersion: firstLine(cargoVer),
@@ -195,8 +224,8 @@ func RunProbe(ctx context.Context, cargoExe, dir string, extra []string) (Probe,
 		Host:         host,
 		Sysroot:      firstLine(sysroot),
 		Rustc:        rustcExe,
-		LLVMProfdata: findLLVMTool("llvm-profdata", cargoDir, firstLine(sysroot), host),
-		LLVMCov:      findLLVMTool("llvm-cov", cargoDir, firstLine(sysroot), host),
+		LLVMProfdata: findLLVMTool("llvm-profdata", cargoDir, firstLine(sysroot), host, meta["LLVM version"], toolVersion),
+		LLVMCov:      findLLVMTool("llvm-cov", cargoDir, firstLine(sysroot), host, meta["LLVM version"], toolVersion),
 	}, nil
 }
 
