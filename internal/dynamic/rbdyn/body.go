@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	rbscan "github.com/qxbao/bgraph/internal/scan/ruby"
@@ -60,11 +61,12 @@ type method struct {
 
 // rbFile is the guard's view of one version of a file.
 type rbFile struct {
-	lines   []int          // keyed lines, ascending
-	keys    map[int]string // line -> key
-	methods []*method      // in source order
-	magic   []string       // magic comment lines and the shebang
-	data    []byte         // the __END__ line and everything after it (nil: none)
+	lines   []int            // keyed lines, ascending
+	keys    map[int]string   // line -> key
+	words   map[int][]string // line -> token texts (identifiers, keywords, operators...), for ShiftedCode
+	methods []*method        // in source order
+	magic   []string         // magic comment lines and the shebang
+	data    []byte           // the __END__ line and everything after it (nil: none)
 }
 
 var magicComment = regexp.MustCompile(`(?i)^\s*#.*\b(?:frozen[-_]string[-_]literal|(?:en)?coding|warn[-_]indent|warn[-_]past[-_]scope|shareable[-_]constant[-_]value)\s*[:=]`)
@@ -82,7 +84,7 @@ func parseRuby(src []byte) (*rbFile, string) {
 	if why != "" {
 		return nil, "the lexer cannot read the file with certainty (" + why + ")"
 	}
-	f := &rbFile{keys: map[int]string{}}
+	f := &rbFile{keys: map[int]string{}, words: map[int][]string{}}
 	if data >= 0 {
 		f.data = src[data:]
 	}
@@ -111,6 +113,7 @@ func parseRuby(src []byte) (*rbFile, string) {
 			f.lines = append(f.lines, t.Line)
 		}
 		f.keys[t.Line] = sb.String()
+		f.words[t.Line] = append(f.words[t.Line], t.Text)
 	}
 	if why := f.structure(toks); why != "" {
 		return nil, why
@@ -425,52 +428,122 @@ func (f *rbFile) outerMethods() []*method {
 
 // BodyGuard returns "" when every change from base to head of Ruby file p lies strictly inside the body of a method defined by
 // `def ... end` (or only touches comments and layout); otherwise the reason (one line, starting with p). members are the
-// changed methods (base line spans), once each.
-func BodyGuard(p string, base, head []byte) (members []Span, why string) {
+// changed methods (base line spans), once each. shift and first report whether any line number may move and the 1-based base
+// line of the first unbalanced (or approximate) diff hunk.
+func BodyGuard(p string, base, head []byte) (members []Span, shift bool, first int, why string) {
 	if bytes.Equal(base, head) {
-		return nil, ""
+		return nil, false, 0, ""
 	}
 	fb, w := parseRuby(base)
 	if w != "" {
-		return nil, p + ": base: " + w
+		return nil, false, 0, p + ": base: " + w
 	}
 	fh, w := parseRuby(head)
 	if w != "" {
-		return nil, p + ": head: " + w
+		return nil, false, 0, p + ": head: " + w
 	}
 	if !bytes.Equal(fb.data, fh.data) {
-		return nil, p + ": the __END__ data section changed (DATA is read when the file runs)"
+		return nil, false, 0, p + ": the __END__ data section changed (DATA is read when the file runs)"
 	}
 	if strings.Join(fb.magic, "\n") != strings.Join(fh.magic, "\n") {
-		return nil, p + ": a magic comment or the shebang changed (it applies to the whole file)"
+		return nil, false, 0, p + ": a magic comment or the shebang changed (it applies to the whole file)"
 	}
 	sb, sh := fb.skeleton(), fh.skeleton()
 	for i := 0; i < len(sb) || i < len(sh); i++ {
 		switch {
 		case i >= len(sb):
-			return nil, fmt.Sprintf("%s:%d: code outside method bodies added (class or module level code, a signature or a def/end line)", p, sh[i])
+			return nil, false, 0, fmt.Sprintf("%s:%d: code outside method bodies added (class or module level code, a signature or a def/end line)", p, sh[i])
 		case i >= len(sh):
-			return nil, fmt.Sprintf("%s:%d: code outside method bodies removed (class or module level code, a signature or a def/end line)", p, sb[i])
+			return nil, false, 0, fmt.Sprintf("%s:%d: code outside method bodies removed (class or module level code, a signature or a def/end line)", p, sb[i])
 		case fb.keys[sb[i]] != fh.keys[sh[i]]:
-			return nil, fmt.Sprintf("%s:%d: code outside method bodies changed (class or module level code, a signature, a default value, a def/end line or a heredoc starting outside a method)", p, sb[i])
+			return nil, false, 0, fmt.Sprintf("%s:%d: code outside method bodies changed (class or module level code, a signature, a default value, a def/end line or a heredoc starting outside a method)", p, sb[i])
 		}
 	}
 	mb, mh := fb.outerMethods(), fh.outerMethods()
 	if len(mb) != len(mh) {
-		return nil, fmt.Sprintf("%s: %d methods at the base, %d at the head", p, len(mb), len(mh))
+		return nil, false, 0, fmt.Sprintf("%s: %d methods at the base, %d at the head", p, len(mb), len(mh))
 	}
 	for i, b := range mb {
 		h := mh[i]
 		if b.id != h.id {
-			return nil, fmt.Sprintf("%s:%d: method %s became %s", p, b.start, b.id, h.id)
+			return nil, false, 0, fmt.Sprintf("%s:%d: method %s became %s", p, b.start, b.id, h.id)
 		}
 		if strings.Join(fb.body(b), "\n") == strings.Join(fh.body(h), "\n") {
 			continue
 		}
 		if b.nested || h.nested {
-			return nil, fmt.Sprintf("%s:%d: the changed method %s contains a def (an inner def runs when the outer method runs)", p, b.start, b.disp)
+			return nil, false, 0, fmt.Sprintf("%s:%d: the changed method %s contains a def (an inner def runs when the outer method runs)", p, b.start, b.disp)
 		}
 		members = append(members, Span{From: b.start, To: b.end, What: "method " + b.disp})
 	}
-	return members, ""
+	shift, first = lineShift(base, head)
+	return members, shift, first, ""
+}
+
+// lineShift reports whether the change moves any unchanged line of the file to another line number, and the first base line
+// (1-based) from which lines may have moved: the start of the first hunk whose base and head line counts differ (comment and
+// blank-line hunks included). An approximate diff (edit distance over 1,000) is treated conservatively as a shift from its
+// first line.
+func lineShift(base, head []byte) (bool, int) {
+	hunks, exact := diffHunks(strings.Split(string(base), "\n"), strings.Split(string(head), "\n"))
+	for _, h := range hunks {
+		if h.b1-h.b0 != h.h1-h.h0 || !exact {
+			return true, h.b0 + 1
+		}
+	}
+	return false, 0
+}
+
+// ShiftedCode looks at the base version of a Ruby file whose change moves line numbers from base line first on (BodyGuard's
+// shift). methodBelow: a method defined by `def` ends at or after first (or starts there), so a unit that ran it may observe
+// its moved lines (backtraces, caller_locations); a unit's method table can then judge it. loadLine: the first line at or after
+// first holding code that runs when the file loads (class or module level statements, macros and their blocks, constants),
+// 0 when none: its line numbers (__LINE__, caller_locations, blocks given to class-level macros) change for every unit that
+// loaded the file, which a method table cannot judge. Lines that only close a block (`end`), open a class or module, or are a
+// bare access modifier are not counted. ok is false when the base cannot be parsed.
+func ShiftedCode(base []byte, first int) (methodBelow bool, loadLine int, ok bool) {
+	f, why := parseRuby(base)
+	if why != "" {
+		return false, 0, false
+	}
+	for _, m := range f.methods {
+		if max(m.start, m.sigEnd, m.end) >= first {
+			methodBelow = true
+			break
+		}
+	}
+	for _, l := range f.lines {
+		if l < first {
+			continue
+		}
+		skip := false
+		for _, m := range f.methods {
+			if l >= m.start && l <= m.sigEnd || l == m.end || (!m.endless && m.outer && l > m.sigEnd && l < m.end) {
+				skip = true
+				break
+			}
+		}
+		if skip || structuralLine(f.words[l]) {
+			continue
+		}
+		return methodBelow, l, true
+	}
+	return methodBelow, 0, true
+}
+
+// structuralLine reports whether a line's tokens only close a block, open a class or module, or set the default visibility:
+// moving such a line changes nothing a test can observe.
+func structuralLine(w []string) bool {
+	switch {
+	case len(w) == 0:
+		return true
+	case len(w) == 1:
+		switch w[0] {
+		case "end", "private", "protected", "public", "module_function":
+			return true
+		}
+	case w[0] == "end" && len(w) == 2 && w[1] == ";":
+		return true
+	}
+	return (w[0] == "class" || w[0] == "module") && !slices.Contains(w, ";")
 }

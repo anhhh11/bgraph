@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -18,6 +19,7 @@ const (
 
 // gradleCommands: `gradlew :a:test :b:test` in the build directory.
 func gradleCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Command, []string) {
+	rArgs, rEnv := tests[0].RunnerArgs, tests[0].RunnerEnv
 	tool := launcher(k.root, k.wrapper, "gradle", ".bat")
 	var tasks []string
 	filters := map[string][]string{}
@@ -43,26 +45,98 @@ func gradleCommands(k jvmKey, tests []model.SelectedTest, opt Options) ([]Comman
 		tasks = append(tasks, task)
 	}
 	prefix := []string{tool}
+	initFile := ""
 	if len(filters) > 0 {
-		file, err := gradleFilterScript(opt.ListDir, k.root, filters)
+		file, err := gradleFilterScript(opt.ListDir, k.root, k.setup, filters)
 		if err != nil {
 			return nil, []string{"gradle: cannot write the class filter init script: " + err.Error()}
 		}
+		initFile = file
 		prefix = append(prefix, "-I", file)
 	}
-	cmds, bn := batch(jvm.RunnerGradle, k.root, prefix, dedupe(tasks), maxArgs(opt))
+	// --tests is an option of the Test task, not of Gradle: it must follow each test task it applies to (before the first
+	// task Gradle rejects it, and after a task it binds to that task only). Gradle ANDs command-line --tests patterns with
+	// the build-script includes of the class filter init script (ClassTestSelectionMatcher.matchesIncludeTest), so the
+	// user's filter and the class layer's narrowing combine as an intersection.
+	userTests, rArgs := gradleUserTests(rArgs)
+	prefix = append(prefix, rArgs...)
+	if len(userTests) > 0 {
+		cmds, bn := gradleBatchWithTaskOptions(k.root, prefix, dedupe(tasks), userTests, rEnv, maxArgs(opt))
+		for i := range cmds {
+			cmds[i].ListFile = initFile
+		}
+		return cmds, append(append([]string{gradleNote}, notes...), bn...)
+	}
+	cmds, bn := batchWith(jvm.RunnerGradle, k.root, prefix, dedupe(tasks), nil, rEnv, maxArgs(opt))
 	for i := range cmds {
-		if len(filters) > 0 {
-			cmds[i].ListFile = prefix[2]
+		if initFile != "" {
+			cmds[i].ListFile = initFile
 		}
 	}
 	return cmds, append(append([]string{gradleNote}, notes...), bn...)
 }
 
+// gradleUserTests removes the --tests options (--tests X, --tests=X) from runner_args and returns them as `--tests X` pairs.
+func gradleUserTests(args []string) (opts, rest []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--tests" && i+1 < len(args):
+			opts = append(opts, "--tests", args[i+1])
+			i++
+		case strings.HasPrefix(a, "--tests="):
+			opts = append(opts, "--tests", strings.TrimPrefix(a, "--tests="))
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return opts, rest
+}
+
+// gradleBatchWithTaskOptions is batchWith for Gradle tasks that carry the user's --tests options: each test task is followed
+// by them (testClasses tasks take no --tests), and a task never leaves its options behind in another batch.
+func gradleBatchWithTaskOptions(root string, prefix, tasks, testsOpts, env []string, max int) ([]Command, []string) {
+	var groups [][]string
+	var cur []string
+	base := argLen(prefix)
+	size := base
+	for _, task := range tasks {
+		item := []string{task}
+		if strings.HasSuffix(task, ":test") {
+			item = append(item, testsOpts...)
+		}
+		n := argLen(item)
+		if len(cur) > 0 && size+n > max {
+			groups = append(groups, cur)
+			cur, size = nil, base
+		}
+		cur = append(cur, item...)
+		size += n
+	}
+	if len(cur) > 0 {
+		groups = append(groups, cur)
+	}
+	merged := mergeEnv(env)
+	cmds := make([]Command, 0, len(groups))
+	for i, g := range groups {
+		c := Command{Runner: jvm.RunnerGradle, Project: root, Argv: append(slices.Clone(prefix), g...), Env: slices.Clone(merged)}
+		if len(groups) > 1 {
+			c.Batch, c.Batches = i+1, len(groups)
+			c.Note = "batched: session-scoped fixtures re-run in every batch; exit codes must be merged (take the largest error code)"
+		}
+		cmds = append(cmds, c)
+	}
+	var notes []string
+	if len(groups) > 1 {
+		notes = append(notes, fmt.Sprintf("%s/%s: split into %d batches because the command line exceeds %d characters; batching changes session-scoped fixtures and how exit codes are merged", root, jvm.RunnerGradle, len(groups), max))
+	}
+	return cmds, notes
+}
+
 // gradleFilterScript writes an init script that restricts the Test tasks of each narrowed project to its kept classes and
 // their nested classes (docs/dynamic-layer.md §9.6), with failOnNoMatchingTests = false (a kept type of a changed test file may be
 // no test class).
-func gradleFilterScript(dir, root string, filters map[string][]string) (string, error) {
+func gradleFilterScript(dir, root, setup string, filters map[string][]string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -82,7 +156,7 @@ func gradleFilterScript(dir, root string, filters map[string][]string) (string, 
 	}
 	b.WriteString("]\nallprojects { p ->\n  def f = bgraphFilters[p.path]\n  if (f != null) {\n    p.tasks.withType(Test).configureEach { t ->\n" +
 		"      t.filter.failOnNoMatchingTests = false\n      f.each { t.filter.includeTestsMatching(it) }\n    }\n  }\n}\n")
-	file := filepath.Join(dir, "gradle-classes-"+sanitize(root)+".gradle")
+	file := filepath.Join(dir, "gradle-classes-"+sanitize(root)+setupSlug(setup)+".gradle")
 	return file, os.WriteFile(file, []byte(b.String()), 0o644)
 }
 

@@ -8,10 +8,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/qxbao/bgraph"
+	"github.com/qxbao/bgraph/internal/rules"
 )
 
 // runRecord implements `bgraph record` (docs/dynamic-layer.md §4, §8): run every test file (Python, Node) in its own process (tree)
@@ -20,6 +23,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bgraph record", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
+	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 	python := fs.String("python", "", "interpreter (overrides bgraph.toml [dynamic_layer] python; default python on PATH)")
 	nodeExe := fs.String("node", "", "node executable (overrides bgraph.toml [dynamic_layer] node; default node on PATH)")
 	rubyExe := fs.String("ruby", "", "ruby executable (overrides bgraph.toml [dynamic_layer] ruby; default ruby on PATH)")
@@ -33,7 +37,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	jobs := fs.Int("jobs", 0, "units run in parallel (default: half the CPUs for Python, a quarter for Node; jvm and dotnet: parallel test JVMs or test hosts, default min(4, CPUs/2))")
 	timeout := fs.Duration("timeout", 10*time.Minute, "per-unit timeout (a unit that times out gets an incomplete record)")
 	allowDirty := fs.Bool("allow-dirty", false, "record a working tree that differs from HEAD")
-	resume := fs.Bool("resume", false, "go: do not run again the test functions whose stored record is still current (same environment, passed, dependencies unchanged); an interrupted recording stores what finished, so --resume continues it")
+	resume := fs.Bool("resume", false, "python, node, ruby, php, go: do not run again the units whose stored record is still current (same environment, passed, dependencies unchanged); an interrupted recording stores what finished, so --resume continues it")
 	out := fs.String("out", "", "write the records to this JSONL file instead of the state directory (import elsewhere with `bgraph dynamic import`)")
 	quiet := fs.Bool("quiet", false, "no per-unit progress")
 	asJSON := fs.Bool("json", false, "print the summary in JSON")
@@ -47,15 +51,17 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "record: extra arguments: %v\n", fs.Args())
 		return 2
 	}
-	// Ctrl+C cancels the recording: the records of the units that finished are stored (Index.Record) before exiting.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// Ctrl+C, SIGTERM, SIGHUP (terminal closed) and SIGQUIT cancel the recording: the unit process trees are killed and the
+	// records of the units that finished are stored (Index.Record) before exiting. Uncaught, they would end bgraph and leave the
+	// unit processes (in process groups of their own on Unix) running.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	defer ix.Close()
+	defer closeIndex(ix, stderr)
 	opt := bgraph.RecordOptions{Eco: *ecoName, Units: *units, Jobs: *jobs, Timeout: *timeout, AllowDirty: *allowDirty, Out: *out,
 		BuildArgs: strings.Fields(*buildArgs), KeepLogs: *keepLogs, Resume: *resume}
 	if !*quiet {
@@ -84,7 +90,11 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	sum, err := ix.Record(ctx, opt)
 	if err != nil {
 		if sum.Recorded > 0 && ctx.Err() != nil {
-			fmt.Fprintf(stderr, "interrupted: %d records of the finished units stored in %s (continue with --resume)\n", sum.Recorded, sum.Store)
+			hint := ""
+			if slices.Contains(sum.Ecos, "go") || *ecoName == "go" {
+				hint = " (continue with --resume)"
+			}
+			fmt.Fprintf(stderr, "interrupted: %d records of the finished units stored in %s%s\n", sum.Recorded, sum.Store, hint)
 		}
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
@@ -121,13 +131,14 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 // runDynamic implements `bgraph dynamic import FILE` and `bgraph dynamic status`.
 func runDynamic(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: bgraph dynamic import [--root DIR] FILE | bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--json]")
+		fmt.Fprintln(stderr, "usage: bgraph dynamic import [--root DIR] [--state-dir DIR] FILE | bgraph dynamic status [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] [--json]")
 		return 2
 	}
 	sub, rest := args[0], args[1:]
 	fs := flag.NewFlagSet("bgraph dynamic "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
+	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 	var python, nodeExe, rubyExe, phpExe, goExe, ecoName *string
 	var asJSON, trust *bool
 	switch sub {
@@ -155,7 +166,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "dynamic %s: wrong arguments: %v\n", sub, fs.Args())
 		return 2
 	}
-	opt := bgraph.Options{}
+	opt := bgraph.Options{StateDir: *stateDir}
 	if python != nil {
 		opt.Python, opt.Node, opt.Ruby, opt.PHP, opt.Go, opt.TrustNativeEnv = *python, *nodeExe, *rubyExe, *phpExe, *goExe, *trust
 	}
@@ -165,7 +176,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	defer ix.Close()
+	defer closeIndex(ix, stderr)
 	if sub == "import" {
 		n, warn, err := ix.ImportRecords(fs.Arg(0))
 		for _, w := range warn {
@@ -180,7 +191,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 	}
 	ecos := []string{*ecoName}
 	if *ecoName == "" {
-		ecos = []string{"python", "node", "ruby", "php", "go"}
+		ecos = rules.DynamicEcosystems
 	}
 	var sts []bgraph.DynamicStatus
 	for _, e := range ecos {
@@ -189,7 +200,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "error:", err)
 			return 1
 		}
-		if *ecoName == "" && st.Records == 0 && st.TestUnits == 0 {
+		if *ecoName == "" && st.Records == 0 && st.TestUnits == 0 && !st.Enabled {
 			continue
 		}
 		for _, w := range st.Warnings {
@@ -216,8 +227,12 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 }
 
 func printStatus(stdout io.Writer, st bgraph.DynamicStatus) {
-	fmt.Fprintf(stdout, "%s: %s\nrecords: %d (units %d of %d test units)\ncurrent environment: %d records\nusable at HEAD: %d\n",
-		st.Eco, st.Store, st.Records, st.Units, st.TestUnits, st.CurrentEnv, st.Usable)
+	enabled := "no"
+	if st.Enabled {
+		enabled = "yes"
+	}
+	fmt.Fprintf(stdout, "%s: %s\nenabled: %s\nrecords: %d (units %d of %d test units)\ncurrent environment: %d records\nusable at HEAD: %d\n",
+		st.Eco, st.Store, enabled, st.Records, st.Units, st.TestUnits, st.CurrentEnv, st.Usable)
 	if st.EnvError != "" {
 		fmt.Fprintf(stdout, "environment: %s (no record is usable)\n", st.EnvError)
 	}

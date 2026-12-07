@@ -727,3 +727,101 @@ func TestImportsStopsAtNodeModules(t *testing.T) {
 		{name: "outside", from: "a.ts", spec: "#a", class: ClassInternal, files: ss("a.ts")},
 	})
 }
+
+func TestTsconfigMissingExtendsAndBrokenParent(t *testing.T) {
+	files := map[string]string{
+		"package.json":        `{"name":"r","dependencies":{"react":"1"}}`,
+		"pkg1/tsconfig.json":  `{"extends":"./missing.json","compilerOptions":{"paths":{"~/*":["./src/*"]}}}`,
+		"pkg1/a.ts":           "",
+		"pkg1/src/u.ts":       "",
+		"configs/broken.json": `{"compilerOptions": {`,
+		"pkg2/tsconfig.json":  `{"extends":"../configs/broken.json"}`,
+		"pkg2/a.ts":           "",
+	}
+	r := run(t, files, Options{}, []tc{
+		// The parent is lost but the config's own options still apply; the error is recorded (its scope fails closed).
+		{name: "missing extends keeps declared bare dep", from: "pkg1/a.ts", spec: "react", class: ClassExternal},
+		{name: "missing extends keeps own paths", from: "pkg1/a.ts", spec: "~/u", class: ClassInternal, files: ss("pkg1/src/u.ts")},
+		{name: "broken parent tsconfig blocks declared bare dep", from: "pkg2/a.ts", spec: "react", class: ClassUnknown, detail: "config error"},
+	})
+	var paths []string
+	for _, e := range r.ConfigErrors() {
+		paths = append(paths, e.Path)
+	}
+	if !slices.Equal(paths, ss("configs/broken.json", "pkg1/tsconfig.json", "pkg2/tsconfig.json")) {
+		t.Fatalf("ConfigErrors = %v", paths)
+	}
+	if x := r.Extends(); !slices.Equal(x, []Extend{{"pkg2/tsconfig.json", "configs/broken.json"}}) {
+		t.Fatalf("Extends = %v", x)
+	}
+}
+
+// Missing extends targets under node_modules or a generated dot-directory (Nuxt, SvelteKit) are installed/generated outside
+// git: ignored like an external package, not a config error.
+func TestTsconfigUntrackedExtendsIgnored(t *testing.T) {
+	files := map[string]string{
+		"package.json":          `{"name":"r","dependencies":{"vue":"1"}}`,
+		"nuxt/tsconfig.json":    `{"extends":"./.nuxt/tsconfig.json","compilerOptions":{"paths":{"~/*":["./*"]}}}`,
+		"nuxt/a.ts":             "",
+		"nuxt/utils.ts":         "",
+		"svelte/tsconfig.json":  `{"extends":"./.svelte-kit/tsconfig.json"}`,
+		"svelte/a.ts":           "",
+		"nm/tsconfig.json":      `{"extends":"../node_modules/@tsconfig/node18/tsconfig.json"}`,
+		"nm/a.ts":               "",
+		"nmdir/tsconfig.json":   `{"extends":"../node_modules/@tsconfig/node18"}`,
+		"nmdir/a.ts":            "",
+		"dotfile/tsconfig.json": `{"extends":"./.tsconfig.base.json"}`,
+		"dotfile/a.ts":          "",
+	}
+	r := run(t, files, Options{}, []tc{
+		{name: "nuxt bare dep", from: "nuxt/a.ts", spec: "vue", class: ClassExternal},
+		{name: "nuxt own paths", from: "nuxt/a.ts", spec: "~/utils", class: ClassInternal, files: ss("nuxt/utils.ts")},
+		{name: "sveltekit bare dep", from: "svelte/a.ts", spec: "vue", class: ClassExternal},
+		{name: "node_modules file", from: "nm/a.ts", spec: "vue", class: ClassExternal},
+		{name: "node_modules dir", from: "nmdir/a.ts", spec: "vue", class: ClassExternal},
+		{name: "missing in-tree dot-file", from: "dotfile/a.ts", spec: "vue", class: ClassExternal},
+	})
+	var paths []string
+	for _, e := range r.ConfigErrors() {
+		paths = append(paths, e.Path)
+	}
+	if !slices.Equal(paths, ss("dotfile/tsconfig.json")) {
+		t.Fatalf("ConfigErrors = %v, want only the missing in-tree dot-file", paths)
+	}
+}
+
+// extends naming an in-repo workspace package: a missing file is a config error (not an ignored external package); the
+// package's exports and "tsconfig" field are followed.
+func TestTsconfigWorkspaceExtends(t *testing.T) {
+	files := map[string]string{
+		"package.json":            `{"name":"r"}`,
+		"tsc/package.json":        `{"name":"@org/tsconfig","exports":{"./strict":"./configs/strict.json"}}`,
+		"tsc/configs/strict.json": `{"compilerOptions":{"paths":{"#s/*":["./*"]}}}`,
+		"tsf/package.json":        `{"name":"@org/tsfield","tsconfig":"./base.json"}`,
+		"tsf/base.json":           `{"compilerOptions":{"paths":{"#f/*":["./*"]}}}`,
+		"tsf/x.ts":                "",
+		"missing/tsconfig.json":   `{"extends":"@org/tsconfig/base.json"}`,
+		"missing/a.ts":            "",
+		"exported/tsconfig.json":  `{"extends":"@org/tsconfig/strict"}`,
+		"exported/a.ts":           "",
+		"tsc/configs/y.ts":        "",
+		"field/tsconfig.json":     `{"extends":"@org/tsfield"}`,
+		"field/a.ts":              "",
+		"external/tsconfig.json":  `{"extends":"@tsconfig/node18/tsconfig.json"}`,
+		"external/a.ts":           "",
+	}
+	opt := Options{Workspaces: map[string]string{"@org/tsconfig": "tsc", "@org/tsfield": "tsf"}}
+	r := run(t, files, opt, []tc{
+		{name: "exports subpath", from: "exported/a.ts", spec: "#s/y", class: ClassInternal, files: ss("tsc/configs/y.ts")},
+		{name: "tsconfig field", from: "field/a.ts", spec: "#f/x", class: ClassInternal, files: ss("tsf/x.ts")},
+		{name: "external package ignored", from: "external/a.ts", spec: "#s/y", class: ClassUnknown},
+		{name: "missing workspace subpath", from: "missing/a.ts", spec: "#s/y", class: ClassUnknown},
+	})
+	var paths []string
+	for _, e := range r.ConfigErrors() {
+		paths = append(paths, e.Path)
+	}
+	if !slices.Equal(paths, ss("missing/tsconfig.json")) {
+		t.Fatalf("ConfigErrors = %v, want only the missing workspace subpath", paths)
+	}
+}

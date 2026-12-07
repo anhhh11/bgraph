@@ -132,6 +132,6 @@ func (e *Eco) autoloadChange(p string, base, head tree.Tree) string {
 	if beforeErr != nil || afterErr != nil {
 		return "a declared Ruby autoload target could not be read"
 	}
-	_, why := rbdyn.BodyGuard(p, before, after)
+	_, _, _, why := rbdyn.BodyGuard(p, before, after)
 	return why
 }

@@ -70,3 +70,37 @@ func TestElixirCommandsWholeAndBatching(t *testing.T) {
 		}
 	}
 }
+
+// [runner_args] and [runner_env] apply to every `mix test` command (file list and whole project), before the paths.
+func TestElixirCommandsRunnerArgs(t *testing.T) {
+	sel := model.Selection{
+		Scope: model.TierGraph,
+		Tests: []model.SelectedTest{
+			{Unit: "test/a_test.exs", Project: ".", Runner: elixir.RunnerMix, Files: []string{"test/a_test.exs"},
+				RunnerArgs: []string{"--trace"}, RunnerEnv: []string{"MIX_ENV=test"}},
+			{Unit: elixir.WholeUnitID("apps/web"), Project: "apps/web", Runner: elixir.RunnerMix, Whole: true,
+				RunnerArgs: []string{"--only", "unit"}},
+		},
+	}
+	plan, err := Commands(sel, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Commands) != 2 {
+		t.Fatalf("Commands = %+v", plan.Commands)
+	}
+	c0, c1 := plan.Commands[0], plan.Commands[1]
+	if c0.Project != "." || !reflect.DeepEqual(c0.Argv, []string{"mix", "test", "--trace", "test/a_test.exs"}) || !reflect.DeepEqual(c0.Env, []string{"MIX_ENV=test"}) {
+		t.Fatalf("cmd[0] = %+v", c0)
+	}
+	if c1.Project != "apps/web" || !reflect.DeepEqual(c1.Argv, []string{"mix", "test", "--only", "unit"}) {
+		t.Fatalf("cmd[1] = %+v", c1)
+	}
+	raw, err := Commands(sel, Options{NoRunnerArgs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(raw.Commands[0].Argv, []string{"mix", "test", "test/a_test.exs"}) || len(raw.Commands[0].Env) != 0 {
+		t.Fatalf("--no-runner-args cmd[0] = %+v", raw.Commands[0])
+	}
+}

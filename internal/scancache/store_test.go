@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -336,13 +337,33 @@ func TestPrefetchMatchesSequential(t *testing.T) {
 }
 
 func TestDefaultDir(t *testing.T) {
-	a, err := DefaultDir(t.TempDir())
+	t.Setenv("BGRAPH_CACHE_DIR", "")
+	r1 := t.TempDir()
+	r2 := t.TempDir()
+	a, err := DefaultDir(r1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := DefaultDir(t.TempDir())
+	b, _ := DefaultDir(r2)
 	if a == b || len(filepath.Base(a)) != 16 {
 		t.Fatalf("a=%s b=%s", a, b)
+	}
+
+	custom := filepath.Join(t.TempDir(), "custom-bgraph-cache")
+	t.Setenv("BGRAPH_CACHE_DIR", custom)
+	ca, err := DefaultDir(r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, err := DefaultDir(r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(ca) != custom || filepath.Dir(cb) != custom || ca == cb || len(filepath.Base(ca)) != 16 {
+		t.Fatalf("BGRAPH_CACHE_DIR override mismatch: ca=%s cb=%s wantDir=%s", ca, cb, custom)
+	}
+	if st, err := os.Stat(ca); err != nil || !st.IsDir() {
+		t.Fatalf("expected created dir %s: %v", ca, err)
 	}
 }
 
@@ -423,7 +444,7 @@ func BenchmarkLoadStrategy(b *testing.B) {
 					b.Fatal(got, err)
 				}
 				for _, k := range keys {
-					if _, ok := c.lookup(k); !ok {
+					if _, ok := c.lookup(k, true); !ok {
 						b.Fatal("miss")
 					}
 				}
@@ -434,7 +455,7 @@ func BenchmarkLoadStrategy(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				c, _ := Open(dir)
 				for _, k := range keys {
-					if _, ok := c.lookup(k); !ok {
+					if _, ok := c.lookup(k, true); !ok {
 						b.Fatal("miss")
 					}
 				}
@@ -449,7 +470,7 @@ func BenchmarkLoadStrategy(b *testing.B) {
 					c, _ := Open(dir)
 					_, _ = c.loadAll()
 					for _, k := range sub {
-						c.lookup(k)
+						c.lookup(k, true)
 					}
 					c.Close()
 				}
@@ -458,7 +479,7 @@ func BenchmarkLoadStrategy(b *testing.B) {
 				for i := 0; i < b.N; i++ {
 					c, _ := Open(dir)
 					for _, k := range sub {
-						c.lookup(k)
+						c.lookup(k, true)
 					}
 					c.Close()
 				}
@@ -523,5 +544,309 @@ func TestLinkTargetsPersist(t *testing.T) {
 	defer c2.Close()
 	if tg, ok := c2.LinkTarget("abc"); !ok || tg != "../shared" {
 		t.Fatalf("store: %q %v", tg, ok)
+	}
+}
+
+func TestWarnAndNeedsPrefetch(t *testing.T) {
+	c := New()
+	c.Warn("scancache: fallback %s", "mem")
+	ws := c.Warnings()
+	if len(ws) != 1 || ws[0] != "scancache: fallback mem" {
+		t.Fatalf("warnings = %v", ws)
+	}
+
+	cached := map[string]bool{"go": true, "node": true, "php": true}
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"README.md", false},
+		{"pkg/a.go", false},
+		{"src/a.ts", false},
+		{"src/App.vue", false},
+		{"src/a.py", true},
+		{"src/lib.rs", true},
+		{"spec/a.rb", true},
+		{"Sources/a.swift", true},
+		{"lib/a.dart", true},
+		{"src/a.cpp", true},
+		{"src/a.php", false},
+		{"src/shared.inc", true}, // php is cached, cpp is not
+	}
+	for _, tc := range cases {
+		if got := NeedsPrefetch(tc.path, cached); got != tc.want {
+			t.Errorf("NeedsPrefetch(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+	cached["cpp"] = true
+	if NeedsPrefetch("src/shared.inc", cached) {
+		t.Error("NeedsPrefetch(.inc) = true when both php and cpp are cached")
+	}
+}
+
+// TestPruneIdleRows: rows not used for maxIdleDays are deleted on the first Flush of a day; rows read again are marked
+// used and survive, so a store persisted across CI runs stops growing with every blob ever scanned.
+func TestPruneIdleRows(t *testing.T) {
+	day := int64(20000)
+	old := today
+	today = func() int64 { return day }
+	t.Cleanup(func() { today = old })
+
+	dir := t.TempDir()
+	tr, paths := synthTree(6)
+	var src []string
+	for _, p := range paths {
+		if lang(p) != "" {
+			src = append(src, p)
+		}
+	}
+	keep, drop := src[:3], src[3:]
+
+	c, _ := Open(dir)
+	for _, p := range src {
+		if _, err := c.Scan(tr, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Close()
+
+	count := func() int {
+		db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dir, dbName)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var n int
+		if err := db.QueryRow(`SELECT count(*) FROM scan`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := count(); n != len(src) {
+		t.Fatalf("rows after first run: %d, want %d", n, len(src))
+	}
+
+	// Ten days later the kept files are read again (hits): they are marked used.
+	day += 10
+	c2, _ := Open(dir)
+	for _, p := range keep {
+		if _, err := c2.Scan(tr, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c2.Hits != len(keep) {
+		t.Fatalf("hits=%d, want %d", c2.Hits, len(keep))
+	}
+	c2.Close()
+	if n := count(); n != len(src) {
+		t.Fatalf("nothing is idle yet: rows=%d, want %d", n, len(src))
+	}
+
+	// maxIdleDays after the first run, the files not read since are pruned; the kept ones are not.
+	day += maxIdleDays - 10 + 1
+	c3, _ := Open(dir)
+	if _, err := c3.Scan(tr, keep[0]); err != nil {
+		t.Fatal(err)
+	}
+	c3.Close()
+	if n := count(); n != len(keep) {
+		t.Fatalf("rows after prune: %d, want %d", n, len(keep))
+	}
+
+	c4, _ := Open(dir)
+	defer c4.Close()
+	ct := &countTree{Tree: tr}
+	for _, p := range keep {
+		if _, err := c4.Scan(ct, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ct.reads.Load() != 0 {
+		t.Fatalf("kept rows must still hit: reads=%d", ct.reads.Load())
+	}
+	if _, err := c4.Scan(ct, drop[0]); err != nil || ct.reads.Load() != 1 {
+		t.Fatalf("a pruned row is a miss and is re-scanned: reads=%d err=%v", ct.reads.Load(), err)
+	}
+}
+
+func TestCheckOutsideRepo(t *testing.T) {
+	repo := t.TempDir()
+	other := t.TempDir()
+	for _, tc := range []struct {
+		dir    string
+		inside bool
+	}{
+		{repo, true},
+		{filepath.Join(repo, ".bgraph-state"), true},
+		{filepath.Join(repo, "a", "b"), true},
+		{filepath.Join(repo, "..", filepath.Base(repo)+"-state"), false},
+		{other, false},
+	} {
+		err := CheckOutsideRepo(tc.dir, repo)
+		if got := errors.Is(err, ErrStateInRepo); got != tc.inside {
+			t.Errorf("%s: inside=%v, want %v (err %v)", tc.dir, got, tc.inside, err)
+		}
+	}
+	link := filepath.Join(other, "link")
+	if err := os.Symlink(repo, link); err == nil {
+		if err := CheckOutsideRepo(filepath.Join(link, "state"), repo); !errors.Is(err, ErrStateInRepo) {
+			t.Errorf("a symbolic link into the repo must count as inside: %v", err)
+		}
+	}
+
+	t.Setenv("BGRAPH_CACHE_DIR", filepath.Join(repo, "cache"))
+	if _, err := DefaultDir(repo); !errors.Is(err, ErrStateInRepo) {
+		t.Fatalf("BGRAPH_CACHE_DIR inside the repo must be refused: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "cache")); err == nil {
+		t.Fatal("nothing must be created in the repo")
+	}
+}
+
+func TestPrefetchBatchSQLite(t *testing.T) {
+	// > 2 full batchLookupSize (500) chunks + remainder, duplicate content keys, and an unscannable file.
+	const nFiles = 1125
+	files := make(map[string]string, nFiles+5)
+	paths := make([]string, 0, nFiles+5)
+	for i := range nFiles {
+		p := fmt.Sprintf("src/m%d/f%d.ts", i%25, i)
+		files[p] = fmt.Sprintf("import { x } from './dep%d'; export const v = %d;\n", i%50, i)
+		paths = append(paths, p)
+	}
+	// Duplicate content across multiple paths + unscannable markdown.
+	files["src/dup1.ts"] = files["src/m0/f0.ts"]
+	files["src/dup2.ts"] = files["src/m0/f0.ts"]
+	files["README.md"] = "# docs"
+	paths = append(paths, "src/dup1.ts", "src/dup2.ts", "README.md", "missing/nope.ts")
+
+	tr := tree.NewMapTree(files)
+	dir := t.TempDir()
+
+	// 1. Cold Prefetch + Flush populates SQLite.
+	c1, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.Prefetch(context.Background(), tr, paths, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Corrupt one row in SQLite to verify lookupBatch skips corrupt rows with a warning and recovers by re-scanning.
+	corruptPath := "src/m0/f0.ts"
+	corruptCK := cacheKey(lang(corruptPath), corruptPath, tr.Key(corruptPath))
+	rawDB, err := sql.Open("sqlite", dsn(filepath.Join(dir, dbName)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`UPDATE scan SET result = ? WHERE key = ?`, []byte{0xff, 0x01, 0x02}, corruptCK); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	// 3. Reopen fresh cache + add one new cold file to mix warm batched hits + corrupt recovery + cold miss.
+	files["src/fresh_cold.ts"] = "import { z } from './z';\n"
+	paths2 := append(append([]string(nil), paths...), "src/fresh_cold.ts")
+	tr2 := tree.NewMapTree(files)
+	ct := &countTree{Tree: tr2}
+
+	c2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	if err := c2.Prefetch(context.Background(), ct, paths2, 8); err != nil {
+		t.Fatal(err)
+	}
+	// Only the corrupt key (deduped across f0/dup1/dup2), fresh_cold.ts, and missing/nope.ts (fails Read) should read the tree.
+	if got := ct.reads.Load(); got != 3 {
+		t.Fatalf("warm+1cold+1corrupt reads = %d, want 3", got)
+	}
+	if len(c2.Warnings()) == 0 {
+		t.Fatal("expected corrupt-row warning during batched lookup")
+	}
+	// Verify every scannable existing file matches a sequential scan and triggers 0 further reads.
+	seq := New()
+	readsBefore := ct.reads.Load()
+	for _, p := range paths2 {
+		if lang(p) == "" || !tr2.Has(p) {
+			continue
+		}
+		want, err := seq.Scan(tr2, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c2.Scan(ct, p)
+		if err != nil || !reflect.DeepEqual(norm(got), norm(want)) {
+			t.Fatalf("%s mismatch: got=%+v want=%+v err=%v", p, got, want, err)
+		}
+	}
+	if ct.reads.Load() != readsBefore {
+		t.Fatalf("Scan after Prefetch performed %d extra reads", ct.reads.Load()-readsBefore)
+	}
+
+	// 4. Concurrent Prefetch calls on the same Cache under -race.
+	c3, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c3.Prefetch(context.Background(), tr, paths, 4); err != nil {
+				t.Errorf("concurrent Prefetch: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// TestPrefetchDuplicateContentCountsHits: files with the same content (same cache key) are scanned once; the other copies
+// count as hits, as they did when each copy went through Scan.
+func TestPrefetchDuplicateContentCountsHits(t *testing.T) {
+	tr := tree.NewMapTree(map[string]string{
+		"src/a.ts": "import x from './x'\n",
+		"src/b.ts": "import x from './x'\n",
+		"src/c.ts": "import x from './x'\n",
+	})
+	c := New()
+	if err := c.Prefetch(context.Background(), tr, []string{"src/a.ts", "src/b.ts", "src/c.ts"}, 4); err != nil {
+		t.Fatal(err)
+	}
+	if c.Misses != 1 || c.Hits != 2 {
+		t.Fatalf("misses=%d hits=%d, want 1 and 2", c.Misses, c.Hits)
+	}
+}
+
+// TestPrefetchColdSkipsPerKeyStoreLookups: on a cold store, the batch lookup already found every key missing, so the
+// Prefetch workers scan the files without a single-key store query each.
+func TestPrefetchColdSkipsPerKeyStoreLookups(t *testing.T) {
+	tr, paths := synthTree(50)
+	c, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Prefetch(context.Background(), tr, paths, 8); err != nil {
+		t.Fatal(err)
+	}
+	if c.Misses != 50 {
+		t.Fatalf("misses=%d, want 50", c.Misses)
+	}
+	if c.getCalls != 0 {
+		t.Fatalf("Prefetch ran %d single-key store queries after its batch lookup, want 0", c.getCalls)
+	}
+	// Scan of a file not prefetched still asks the store.
+	if _, err := c.Scan(tree.NewMapTree(map[string]string{"z/new.ts": "export const z = 1\n"}), "z/new.ts"); err != nil {
+		t.Fatal(err)
+	}
+	if c.getCalls != 1 {
+		t.Fatalf("Scan of an unknown key: getCalls=%d, want 1", c.getCalls)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -49,11 +50,11 @@ func safeArg(p string) string {
 
 // pythonCommands turns selected pytest and Django units into commands: one per (project, config).
 func pythonCommands(tests []model.SelectedTest, opt Options) ([]Command, []string, error) {
-	type key struct{ runner, project, config string }
+	type key struct{ runner, project, config, setup string }
 	groups := map[key][]model.SelectedTest{}
 	var keys []key
 	for _, t := range tests {
-		k := key{t.Runner, cleanProject(t.Project), t.Config}
+		k := key{t.Runner, cleanProject(t.Project), t.Config, setupKey(t)}
 		if _, ok := groups[k]; !ok {
 			keys = append(keys, k)
 		}
@@ -67,7 +68,10 @@ func pythonCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 		if a.runner != b.runner {
 			return a.runner < b.runner
 		}
-		return a.config < b.config
+		if a.config != b.config {
+			return a.config < b.config
+		}
+		return a.setup < b.setup
 	})
 	var cmds []Command
 	var notes []string
@@ -78,7 +82,7 @@ func pythonCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 		if k.runner == "django" {
 			c, n = djangoCommands(k.project, k.config, groups[k], opt)
 		} else {
-			c, n, err = pytestCommands(k.project, k.config, groups[k], opt)
+			c, n, err = pytestCommands(k.project, k.config, k.setup, groups[k], opt)
 		}
 		if err != nil {
 			return nil, nil, err
@@ -89,7 +93,8 @@ func pythonCommands(tests []model.SelectedTest, opt Options) ([]Command, []strin
 	return cmds, notes, nil
 }
 
-func pytestCommands(project, config string, tests []model.SelectedTest, opt Options) ([]Command, []string, error) {
+func pytestCommands(project, config, setup string, tests []model.SelectedTest, opt Options) ([]Command, []string, error) {
+	rArgs, rEnv := tests[0].RunnerArgs, tests[0].RunnerEnv
 	prefix := []string{"python", "-m", "pytest"}
 	if config != "" {
 		prefix = append(prefix, "--rootdir", relFrom(project, path.Dir(config)), "-c", relFrom(project, config))
@@ -112,35 +117,31 @@ func pytestCommands(project, config string, tests []model.SelectedTest, opt Opti
 		}
 	}
 	if whole {
-		return []Command{{Runner: "pytest", Project: project, Argv: prefix,
+		return []Command{{Runner: "pytest", Project: project, Argv: append(slices.Clone(prefix), rArgs...), Env: mergeEnv(rEnv),
 			Note: "test file set of the project is computed: running the whole project"}}, []string{project + "/pytest: running the whole project suite"}, nil
 	}
 	args = dedupe(args)
 	max := maxArgs(opt)
-	size := 0
-	for _, a := range prefix {
-		size += len(a) + 1
-	}
-	for _, a := range args {
-		size += len(a) + 1
-	}
+	size := argLen(prefix) + argLen(args) + argLen(rArgs)
 	if size > max && opt.ListDir != "" {
 		if err := os.MkdirAll(opt.ListDir, 0o755); err != nil {
 			return nil, nil, err
 		}
-		file := filepath.Join(opt.ListDir, "pytest-"+sanitize(project)+".txt")
+		file := filepath.Join(opt.ListDir, "pytest-"+sanitize(project)+setupSlug(setup)+".txt")
 		if err := os.WriteFile(file, []byte(strings.Join(args, "\n")+"\n"), 0o644); err != nil {
 			return nil, nil, err
 		}
-		return []Command{{Runner: "pytest", Project: project, Argv: append(prefix, "@"+file), ListFile: file}}, []string{pytestArgfileNote}, nil
+		argv := append(append(slices.Clone(prefix), "@"+file), rArgs...)
+		return []Command{{Runner: "pytest", Project: project, Argv: argv, Env: mergeEnv(rEnv), ListFile: file}}, []string{pytestArgfileNote}, nil
 	}
-	cmds, notes := batch("pytest", project, prefix, args, max)
+	cmds, notes := batchWith("pytest", project, prefix, args, rArgs, rEnv, max)
 	return cmds, notes, nil
 }
 
 // djangoCommands: `python tests/runtests.py <labels>` (Django's own layout) or `python manage.py test <labels>`; labels are dotted
 // module paths relative to the directory the driver imports from.
 func djangoCommands(project, driver string, tests []model.SelectedTest, opt Options) ([]Command, []string) {
+	rArgs, rEnv := tests[0].RunnerArgs, tests[0].RunnerEnv
 	var prefix []string
 	base := project
 	if path.Base(driver) == "manage.py" {
@@ -160,12 +161,13 @@ func djangoCommands(project, driver string, tests []model.SelectedTest, opt Opti
 		for _, f := range files {
 			rel := relFrom(base, f)
 			if strings.HasPrefix(rel, "../") || !strings.HasSuffix(rel, ".py") {
-				return []Command{{Runner: "django", Project: project, Argv: prefix, Note: "a test file lies outside the label root: running the whole suite"}},
+				return []Command{{Runner: "django", Project: project, Argv: append(slices.Clone(prefix), rArgs...), Env: mergeEnv(rEnv),
+						Note: "a test file lies outside the label root: running the whole suite"}},
 					[]string{fmt.Sprintf("%s/django: running the whole suite", project)}
 			}
 			labels = append(labels, strings.ReplaceAll(strings.TrimSuffix(rel, ".py"), "/", "."))
 		}
 	}
-	cmds, notes := batch("django", project, prefix, dedupe(labels), maxArgs(opt))
+	cmds, notes := batchWith("django", project, prefix, dedupe(labels), rArgs, rEnv, maxArgs(opt))
 	return cmds, notes
 }

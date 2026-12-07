@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -202,5 +203,151 @@ func TestGoJSONEdgeCases(t *testing.T) {
 	r, err = ParseBytes([]byte(`{"Action":"pass","Package":"p","Test":"TestA"}`+"\n"+`{"Action":"pass","Package":"p"}`), FormatGoJSON)
 	if err != nil || r.Total != 1 || len(r.Failures) != 0 {
 		t.Errorf("passing: %+v, %v", r, err)
+	}
+}
+
+func TestTRX(t *testing.T) {
+	r := parseFile(t, "vstest.trx", "auto")
+	if r.Format != FormatTRX || r.Total != 6 || len(r.Failures) != 3 {
+		t.Fatalf("got format=%s total=%d failures=%+v", r.Format, r.Total, r.Failures)
+	}
+	f0 := r.Failures[0]
+	if f0.Classname != "App.Auth.Tests.TokenTests+Nested" || f0.Case != "RejectsExpiredToken" ||
+		f0.Test != "App.Auth.Tests.TokenTests+Nested.RejectsExpiredToken" || f0.Message != "Assert.False() Failure" ||
+		f0.Storage != `C:\repo\tests\App.Auth.Tests\bin\Debug\net8.0\App.Auth.Tests.dll` {
+		t.Errorf("f0: %+v", f0)
+	}
+	f1 := r.Failures[1]
+	if f1.Classname != "App.Auth.Tests.SerializerTests`1" || f1.Case != "HandlesGeneric (row 2)" ||
+		f1.Message != "Expected 42, got 0" || f1.Storage != `C:\repo\artifacts\bin\App.Auth.Tests\debug\App.Auth.Tests.dll` {
+		t.Errorf("f1: %+v", f1)
+	}
+	f2 := r.Failures[2]
+	if f2.Classname != "App.Legacy.Tests.OldSuite" || f2.Case != "LegacyCheck" || f2.Message != "Test exceeded 5000ms" {
+		t.Errorf("f2: %+v", f2)
+	}
+
+	// Aborted host without a failed UnitTestResult is still reported as a failure, never silently clean.
+	aborted := `<?xml version="1.0"?><TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">` +
+		`<TestDefinitions><UnitTest id="1" storage="/repo/tests/A.Tests/bin/A.Tests.dll"><TestMethod className="A.Tests.T" name="X"/></UnitTest></TestDefinitions>` +
+		`<Results><UnitTestResult testId="1" outcome="Passed"/></Results>` +
+		`<ResultSummary outcome="Aborted"><Counters aborted="1"/><RunInfos><RunInfo outcome="Error"><Text>The active test run was aborted. Reason: Test host process crashed</Text></RunInfo></RunInfos></ResultSummary>` +
+		`</TestRun>`
+	ra, err := ParseBytes([]byte(aborted), "auto")
+	if err != nil || ra.Format != FormatTRX || len(ra.Failures) != 1 || ra.Failures[0].Test != "(test run aborted)" ||
+		ra.Failures[0].Storage != "/repo/tests/A.Tests/bin/A.Tests.dll" {
+		t.Fatalf("aborted: %+v, %v", ra, err)
+	}
+
+	// A completed passing run with a benign Warning RunInfo mentioning "crashed" or "aborted" must NOT fabricate a failure.
+	benignWarn := `<?xml version="1.0"?><TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">` +
+		`<TestDefinitions><UnitTest id="1"><TestMethod className="A.Tests.T" name="X"/></UnitTest></TestDefinitions>` +
+		`<Results><UnitTestResult testId="1" outcome="Passed"/></Results>` +
+		`<ResultSummary outcome="Completed"><Counters total="1" executed="1" passed="1" error="0" aborted="0"/>` +
+		`<RunInfos><RunInfo outcome="Warning"><Text>Collector note: no test host crashed or aborted</Text></RunInfo></RunInfos></ResultSummary>` +
+		`</TestRun>`
+	rb, err := ParseBytes([]byte(benignWarn), "auto")
+	if err != nil || rb.Format != FormatTRX || rb.Total != 1 || len(rb.Failures) != 0 {
+		t.Fatalf("benign warning should have 0 failures: %+v, %v", rb, err)
+	}
+
+	// Non-test XML (e.g. Cobertura coverage) must be rejected rather than parsed as 0 failures.
+	for _, mode := range []string{"auto", "junit", "trx"} {
+		if _, err := ParseBytes([]byte(`<?xml version="1.0"?><coverage line-rate="0.5"/>`), mode); err == nil {
+			t.Errorf("mode %s accepted <coverage/> XML", mode)
+		}
+	}
+}
+
+func TestJUnitPHPClassAndSuiteFailure(t *testing.T) {
+	xml := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="Tests\Feature\UserTest" file="/repo/tests/Feature/UserTest.php">
+    <testcase name="testLogin" class="Tests\Feature\UserTest" classname="Tests.Feature.UserTest" file="/repo/tests/Feature/UserTest.php">
+      <failure message="401 unauthorized"/>
+    </testcase>
+  </testsuite>
+  <testsuite name="com.example.BrokenBeforeAllTest">
+    <error message="static init boom"/>
+  </testsuite>
+</testsuites>`
+	r, err := ParseBytes([]byte(xml), "auto")
+	if err != nil || len(r.Failures) != 2 {
+		t.Fatalf("got %+v, %v", r, err)
+	}
+	if r.Failures[0].Classname != `Tests\Feature\UserTest` || r.Failures[0].Case != "testLogin" {
+		t.Errorf("php case: %+v", r.Failures[0])
+	}
+	if r.Failures[1].Classname != "com.example.BrokenBeforeAllTest" || r.Failures[1].Message != "static init boom" {
+		t.Errorf("suite error: %+v", r.Failures[1])
+	}
+}
+
+func TestTRXAbortAfterFailuresAndCodeBase(t *testing.T) {
+	// A test failed, then the host crashed: the crash must still surface (the tests that never ran may have been narrowed
+	// out). codeBase keeps the real case while VSTest lowercases storage, so codeBase wins.
+	crashed := `<?xml version="1.0"?><TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">` +
+		`<TestDefinitions>` +
+		`<UnitTest id="1" storage="/home/ci/myrepo/tests/a.tests/bin/debug/a.tests.dll"><TestMethod codeBase="/home/ci/MyRepo/tests/A.Tests/bin/Debug/A.Tests.dll" className="A.Tests.Y" name="Fails"/></UnitTest>` +
+		`<UnitTest id="2" storage="/home/ci/myrepo/tests/a.tests/bin/debug/a.tests.dll"><TestMethod codeBase="/home/ci/MyRepo/tests/A.Tests/bin/Debug/A.Tests.dll" className="A.Tests.X" name="Overflows"/></UnitTest>` +
+		`</TestDefinitions>` +
+		`<Results><UnitTestResult testId="1" testName="Fails" outcome="Failed"/></Results>` +
+		`<ResultSummary outcome="Failed"><Counters total="2" executed="1" failed="1"/><RunInfos><RunInfo outcome="Error"><Text>The active test run was aborted. Reason: Test host process crashed : Stack overflow.</Text></RunInfo></RunInfos></ResultSummary>` +
+		`</TestRun>`
+	r, err := ParseBytes([]byte(crashed), "trx")
+	if err != nil || len(r.Failures) != 2 || r.Failures[0].Case != "Fails" || r.Failures[1].Test != "(test run aborted)" {
+		t.Fatalf("crash after a failure: %+v, %v", r, err)
+	}
+	const want = "/home/ci/MyRepo/tests/A.Tests/bin/Debug/A.Tests.dll"
+	if r.Failures[0].Storage != want || r.Failures[1].Storage != want {
+		t.Errorf("storage should come from codeBase: %+v", r.Failures)
+	}
+
+	// An ordinary failing run (outcome Failed, error counter for an Error-outcome test) gets no fabricated abort.
+	failing := `<?xml version="1.0"?><TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">` +
+		`<TestDefinitions><UnitTest id="1"><TestMethod className="A.Tests.Y" name="Fails"/></UnitTest></TestDefinitions>` +
+		`<Results><UnitTestResult testId="1" testName="Fails" outcome="Error"/></Results>` +
+		`<ResultSummary outcome="Failed"><Counters total="1" executed="1" error="1"/></ResultSummary>` +
+		`</TestRun>`
+	r, err = ParseBytes([]byte(failing), "trx")
+	if err != nil || len(r.Failures) != 1 || r.Failures[0].Case != "Fails" {
+		t.Fatalf("failing run: %+v, %v", r, err)
+	}
+}
+
+func TestJUnitSuiteFailureWithNestedSuitesAndCases(t *testing.T) {
+	xml := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="com.x.OuterTest">
+    <error message="@BeforeAll boom"/>
+    <testsuite name="com.x.OuterTest$Inner">
+      <testcase classname="com.x.OuterTest$Inner" name="ok"/>
+    </testsuite>
+  </testsuite>
+  <testsuite name="com.x.AfterAllTest">
+    <testcase classname="com.x.AfterAllTest" name="a"><failure message="assert a"/></testcase>
+    <error message="@AfterAll cleanup failed"/>
+  </testsuite>
+  <testsuite name="com.x.CopiedTest">
+    <testcase classname="com.x.CopiedTest" name="b"><failure message="assert b"/></testcase>
+    <failure message="assert b"/>
+  </testsuite>
+</testsuites>`
+	r, err := ParseBytes([]byte(xml), "junit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, f := range r.Failures {
+		got = append(got, f.Test+"|"+f.Message)
+	}
+	want := []string{
+		"com.x.OuterTest|@BeforeAll boom",
+		"com.x.AfterAllTest > a|assert a",
+		"com.x.AfterAllTest|@AfterAll cleanup failed",
+		"com.x.CopiedTest > b|assert b",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("failures:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }

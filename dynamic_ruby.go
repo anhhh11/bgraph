@@ -151,8 +151,23 @@ func (ix *Index) recordRuby(ctx context.Context, opt RecordOptions, rf *rules.Fi
 	if err != nil {
 		return nil, skipped, fmt.Errorf("ruby environment fingerprint: %w", err)
 	}
-	sum.Units += len(todo)
+	env = mixEnv(env, opt.runnerKey)
 	sum.Env = env
+	if opt.Resume {
+		current := resumable(opt, wt, dynamic.Current(ix.resumeRecords(opt, rbdyn.Eco), rbdyn.Eco, env, rbdyn.CollectorID, wt))
+		var kept []rbdyn.Unit
+		for _, u := range todo {
+			if _, ok := current[u.ID]; ok {
+				sum.Reused++
+				continue
+			}
+			kept = append(kept, u)
+		}
+		todo = kept
+		if len(todo) == 0 {
+			return nil, skipped, nil
+		}
+	}
 	jobs := opt.Jobs
 	if jobs <= 0 {
 		jobs = rbdyn.DefaultJobs()
@@ -169,12 +184,14 @@ func (ix *Index) recordRuby(ctx context.Context, opt RecordOptions, rf *rules.Fi
 		}
 	}
 	outs, err := rbdyn.Collect(ctx, ropt, todo)
-	if err != nil {
+	partial := err != nil && ctx.Err() != nil && len(outs) > 0
+	if err != nil && !partial {
 		return nil, skipped, err
 	}
+	sum.Units += len(outs)
 	recs := make([]dynamic.Record, 0, len(outs))
-	for i, o := range outs {
-		recs = append(recs, rbdyn.RecordOf(o, todo[i], wt, ix.repo.Root, env, head, now))
+	for _, o := range outs {
+		recs = append(recs, rbdyn.RecordOf(o, byID[o.Unit], wt, ix.repo.Root, env, head, now))
 	}
-	return recs, skipped, nil
+	return recs, skipped, err
 }
