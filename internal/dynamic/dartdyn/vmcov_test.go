@@ -125,8 +125,94 @@ func TestLoadPackageConfigWorkspaceAndResolve(t *testing.T) {
 	if got := RepoRel(root, abs); got != "packages/core/lib/math.dart" {
 		t.Fatalf("RepoRel = %q, want packages/core/lib/math.dart", got)
 	}
-	lines := pc.FingerprintLines(root)
+	lines, err := pc.FingerprintLines(root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Equal(lines, []string{"pkg:core=repo:packages/core@3.4", "pkg:test=ext:pub.dev/test-1.31.1@3.4"}) {
 		t.Fatalf("FingerprintLines = %v", lines)
+	}
+}
+
+// A path dependency outside the repository is fingerprinted by content: editing it changes the fingerprint, while pub cache
+// and Flutter SDK packages are named by their versioned directory.
+func TestFingerprintOutOfRepoPathPackage(t *testing.T) {
+	top := t.TempDir()
+	root := filepath.Join(top, "repo")
+	shared := filepath.Join(top, "shared")
+	write := func(p, s string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(shared, "lib", "s.dart"), "int s() => 1;\n")
+	write(filepath.Join(shared, "pubspec.yaml"), "name: shared\n")
+	write(filepath.Join(shared, ".dart_tool", "noise"), "1")
+	write(filepath.Join(root, ".dart_tool", "package_config.json"), `{
+  "configVersion": 2,
+  "packages": [
+    {"name": "app", "rootUri": "../", "packageUri": "lib/", "languageVersion": "3.4"},
+    {"name": "shared", "rootUri": "../../shared", "packageUri": "lib/", "languageVersion": "3.4"},
+    {"name": "test", "rootUri": "file:///home/u/.pub-cache/hosted/pub.dev/test-1.31.1", "packageUri": "lib/", "languageVersion": "3.4"},
+    {"name": "flutter", "rootUri": "file:///opt/flutter/packages/flutter", "packageUri": "lib/", "languageVersion": "3.4"},
+    {"name": "sky_engine", "rootUri": "file:///opt/flutter/bin/cache/pkg/sky_engine", "packageUri": "lib/", "languageVersion": "3.4"},
+    {"name": "dep", "rootUri": "file:///home/u/.pub-cache/git/dep-0123456789abcdef0123456789abcdef01234567/pkgs/dep", "packageUri": "lib/", "languageVersion": "3.4"}
+  ]
+}`)
+	lines := func() []string {
+		t.Helper()
+		pc, err := LoadPackageConfig(root, ".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := pc.FingerprintLines(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	first := lines()
+	var sharedLine string
+	for _, l := range first {
+		switch {
+		case strings.HasPrefix(l, "pkg:shared="):
+			sharedLine = l
+			if !strings.HasPrefix(l, "pkg:shared=path:") {
+				t.Errorf("path dependency line %q is not a content digest", l)
+			}
+		case strings.HasPrefix(l, "pkg:test="), strings.HasPrefix(l, "pkg:flutter="), strings.HasPrefix(l, "pkg:sky_engine="),
+			strings.HasPrefix(l, "pkg:dep="):
+			if !strings.Contains(l, "=ext:") {
+				t.Errorf("cache or SDK package line %q is not named by its directory", l)
+			}
+		}
+	}
+	if !slices.Equal(first, lines()) {
+		t.Fatal("fingerprint lines are not stable")
+	}
+	write(filepath.Join(shared, ".dart_tool", "noise"), "2") // ignored
+	if !slices.Equal(first, lines()) {
+		t.Fatal(".dart_tool contents changed the fingerprint")
+	}
+	write(filepath.Join(shared, "lib", "s.dart"), "int s() => 2;\n")
+	second := lines()
+	if slices.Contains(second, sharedLine) {
+		t.Fatalf("editing the path dependency left its line %q unchanged", sharedLine)
+	}
+
+	// An unreadable path dependency refuses the fingerprint.
+	if err := os.RemoveAll(shared); err != nil {
+		t.Fatal(err)
+	}
+	pc, err := LoadPackageConfig(root, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pc.FingerprintLines(root); err == nil || !strings.Contains(err.Error(), "path dependency outside the repository") {
+		t.Fatalf("missing path dependency: err = %v", err)
 	}
 }

@@ -1716,7 +1716,10 @@ and never narrows.
 
 Per package directory and runner, `sha256` of: the collector ID (`dart-vm-cov-2`), OS and architecture, `dart --version`
 (and the framework version and revision, engine revision, channel and Dart SDK version from `flutter --version --machine` for Flutter packages, cached by executable path, modification time and size),
-`DART_VM_OPTIONS` when set, every installed package from `.dart_tool/package_config.json` (walking up to workspace roots),
+`DART_VM_OPTIONS` when set, every installed package from `.dart_tool/package_config.json` (walking up to workspace roots;
+a repository package by its path, a pub cache or Flutter SDK package by its versioned directory, and any other package —
+a path dependency outside the repository — by a digest of its files, skipping `.dart_tool`, `.git` and `build`: one that
+cannot be read, contains a symbolic link or exceeds 20,000 files or 256 MiB has no fingerprint),
 and the content keys of `dart_test.yaml`, `l10n.yaml`, `melos.yaml`, `pubspec_overrides.yaml`, `build.yaml` and
 `build.<name>.yaml` in the tree. Packages without `.dart_tool/package_config.json` on disk have no fingerprint and are not
 narrowed.
