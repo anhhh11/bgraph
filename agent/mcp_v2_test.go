@@ -103,7 +103,8 @@ func TestCompactModePayloadReduction(t *testing.T) {
 	if !strings.Contains(string(fullAffJSON), `"reasons"`) || !strings.Contains(string(fullAffJSON), `"files"`) {
 		t.Fatalf("full affected_tests missing reasons/files: %s", fullAffJSON)
 	}
-	if strings.Contains(string(compactAffJSON), `"reasons"`) || strings.Contains(string(compactAffJSON), `"files"`) {
+	// compact keeps the keys (the output schema requires them) but nulls them.
+	if strings.Contains(string(compactAffJSON), `"reasons":[`) || strings.Contains(string(compactAffJSON), `"files":[`) {
 		t.Fatalf("compact affected_tests still contains reasons/files: %s", compactAffJSON)
 	}
 	fullAff := fullAffRes.Structured.(AffectedOutput)
@@ -144,7 +145,7 @@ func TestCompactModePayloadReduction(t *testing.T) {
 	if !strings.Contains(string(fullDepJSON), `"chain"`) || !strings.Contains(string(fullDepJSON), `"reasons"`) {
 		t.Fatalf("full dependents_of missing chain/reasons: %s", fullDepJSON)
 	}
-	if strings.Contains(string(compactDepJSON), `"chain"`) || strings.Contains(string(compactDepJSON), `"reasons"`) {
+	if strings.Contains(string(compactDepJSON), `"chain":[`) || strings.Contains(string(compactDepJSON), `"reasons":[`) {
 		t.Fatalf("compact dependents_of still contains chain/reasons: %s", compactDepJSON)
 	}
 	fullDep := fullDepRes.Structured.(DependentsOutput)
@@ -470,12 +471,40 @@ func TestParityOptionsAndStoreWarnings(t *testing.T) {
 	if len(tcList.Commands) != 1 || tcList.Commands[0].ListFile == "" {
 		t.Fatalf("expected single @argfile pytest command with ListDir, got %+v", tcList)
 	}
-	wantPrefix := filepath.Join(root, ".bgraph-lists")
+	// A relative list_dir goes under the state directory, never into the working tree (nor the CWD): list files there would
+	// be untracked changes of the next selection.
+	wantPrefix := filepath.Join(stateDir, "lists", ".bgraph-lists")
 	if !strings.HasPrefix(tcList.Commands[0].ListFile, wantPrefix) {
-		t.Errorf("ListFile = %q, want under repo root %q (not CWD %q)", tcList.Commands[0].ListFile, wantPrefix, otherWD)
+		t.Errorf("ListFile = %q, want under the state dir %q (not the repo %q nor CWD %q)", tcList.Commands[0].ListFile, wantPrefix, root, otherWD)
 	}
 	if _, err := os.Stat(tcList.Commands[0].ListFile); err != nil {
 		t.Errorf("ListFile not written: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".bgraph-lists")); err == nil {
+		t.Errorf("list files were written into the working tree")
+	}
+	again, err := tools.TestCommands(ctx, TestCommandsInput{Base: "HEAD", Exclude: []string{"sub/.agent-state/**"}, ListDir: ".bgraph-lists"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ChangedTotal != tcList.ChangedTotal || again.Scope != tcList.Scope {
+		t.Errorf("second call changed: %d %s, first: %d %s (list files must not become changes)", again.ChangedTotal, again.Scope, tcList.ChangedTotal, tcList.Scope)
+	}
+	// A list_dir inside the repository, or a relative one leaving the list directory, is refused.
+	for _, bad := range []string{filepath.Join(root, "lists"), root, filepath.Join("..", "escape")} {
+		if _, err := tools.TestCommands(ctx, TestCommandsInput{Base: "HEAD", ListDir: bad}); err == nil {
+			t.Errorf("list_dir %q should be refused", bad)
+		}
+	}
+
+	// A memory-only index has no state directory: a relative list_dir goes under a per-repository temporary directory.
+	mem, err := bgraph.Open(ctx, root, bgraph.Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mem.Close()
+	if got, err := NewTools(mem).resolveListDir("l"); err != nil || !strings.HasPrefix(got, os.TempDir()) || insideDir(root, got) {
+		t.Errorf("memory-only resolveListDir = %q, %v; want under %s", got, err, os.TempDir())
 	}
 
 	// Dependents surfaces store warnings in Notes too.
@@ -526,4 +555,45 @@ func BenchmarkAffectedCompact(b *testing.B) {
 			b.SetBytes(int64(len(raw)))
 		}
 	})
+}
+
+// TestCompactKeepsRunnerFieldsAndShape: compact nulls only files/reasons/chain; runner_paths and test_modules (what a runner
+// needs to target the selected tests) are kept, and the files/reasons/chain keys are always present, as in bgraph's own types.
+func TestCompactKeepsRunnerFieldsAndShape(t *testing.T) {
+	in := []bgraph.SelectedTest{{Unit: "php:.", RunnerPaths: []string{"tests/A.php"}, TestModules: []string{"CoreTests"}, Reasons: []string{"r"}}}
+	for _, compact := range []bool{false, true} {
+		st := toSelectedTests(in, compact)[0]
+		if !slices.Equal(st.RunnerPaths, in[0].RunnerPaths) || !slices.Equal(st.TestModules, in[0].TestModules) {
+			t.Errorf("compact=%v dropped runner fields: %+v", compact, st)
+		}
+		b, _ := json.Marshal(st)
+		if !strings.Contains(string(b), `"files":`) || !strings.Contains(string(b), `"reasons":`) {
+			t.Errorf("compact=%v: files/reasons keys missing: %s", compact, b)
+		}
+		d, _ := json.Marshal(toDependents([]bgraph.Dependent{{File: "a"}}, compact)[0])
+		if !strings.Contains(string(d), `"chain":`) {
+			t.Errorf("compact=%v: chain key missing: %s", compact, d)
+		}
+	}
+	_, out, err := schemas[AffectedInput, AffectedOutput]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(out)
+	if !strings.Contains(string(b), `"required":["unit","files","reasons"]`) {
+		t.Errorf("SelectedTest schema must require unit, files and reasons: %s", b)
+	}
+}
+
+// TestNormalizePrefixRootedRelative: a rooted but not absolute path_prefix (`\src`, and `/src` on Windows) names the
+// repository's src directory; it used to become "/src", which matches no repo-relative file.
+func TestNormalizePrefixRootedRelative(t *testing.T) {
+	for in, want := range map[string]string{`\src`: "src", `\src\`: "src/", `\.\src`: "src", "/src": "src", "/./src/": "src/"} {
+		if filepath.IsAbs(in) {
+			continue // e.g. "/src" on Linux: an absolute path, checked against the repository root
+		}
+		if got, err := (&Tools{}).normalizePrefix(in); err != nil || got != want {
+			t.Errorf("normalizePrefix(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
 }

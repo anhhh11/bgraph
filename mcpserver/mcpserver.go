@@ -36,9 +36,12 @@ func AddTools(srv *mcp.Server, t *agent.Tools) error {
 	}
 	for _, s := range specs {
 		tool := &mcp.Tool{Name: s.Name, Description: s.Description, InputSchema: s.InputSchema, OutputSchema: s.OutputSchema}
+		f := false
 		if s.ReadOnly {
-			f := false
 			tool.Annotations = &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &f}
+		} else {
+			// Writes files (test_commands: runner list files into list_dir) but deletes nothing (agent.ToolSpec.ReadOnly).
+			tool.Annotations = &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: &f, IdempotentHint: true, OpenWorldHint: &f}
 		}
 		name := s.Name
 		srv.AddTool(tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

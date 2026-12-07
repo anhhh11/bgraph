@@ -49,7 +49,7 @@ Usage:
   bgraph unresolved [--root DIR] [--class unknown|dynamic|ambiguous|uncertain_scan]
   bgraph command   [--root DIR] [--base REF] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--json] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
   bgraph index     [--root DIR]
-  bgraph mcp       [--root DIR]        (MCP server on stdio)
+  bgraph mcp       [--root DIR] [--state-dir DIR] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]  (MCP server on stdio)
   bgraph agent install   [--root DIR] [--target auto|claude|agents|claude,agents] [--skill] [--hook] [--mcp] [--json]
   bgraph agent uninstall [--root DIR] [--json]
   bgraph agent hook      (PostToolUse hook of Claude Code and Codex, reads stdin)

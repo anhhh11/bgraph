@@ -204,7 +204,8 @@ func fullSuiteSegment(f []string) bool {
 			hasFlag(args, "-I") || hasFlag(args, "--tests-information") || hasFlag(args, "-L") || hasFlag(args, "--label-regex") ||
 			hasFlag(args, "-LE") || hasFlag(args, "--label-exclude") || hasFlag(args, "--rerun-failed") ||
 			hasFlag(args, "-N") || hasFlag(args, "--show-only") || hasFlag(args, "-S") || hasFlag(args, "--script") ||
-			hasFlag(args, "--version") || hasFlag(args, "-h") || hasFlag(args, "--help") {
+			hasFlag(args, "--tests-from-file") || hasFlag(args, "--exclude-from-file") || hasFlag(args, "-U") || hasFlag(args, "--union") ||
+			hasFlag(args, "--print-labels") || hasFlag(args, "--version") || hasFlag(args, "-h") || hasFlag(args, "--help") {
 			return false
 		}
 		rest := dropValueFlags(args, "--test-dir", "-C", "--build-config", "-j", "--parallel", "--timeout", "--StopTime",

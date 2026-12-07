@@ -72,8 +72,9 @@ replaces *which* tests, at a moment the agent has already chosen.
 bgraph mcp [--root DIR] [--state-dir DIR] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
 ```
 
-`bgraph mcp` serves six read-only tools over stdio, keeping one `*bgraph.Index` open for the session so the scan cache,
-analysis memo and dynamic-layer interpreter probes stay warm. Durable cache warnings (`ix.Warnings()`) are surfaced in
+`bgraph mcp` serves six tools over stdio (all read-only except `test_commands`, which writes runner list files into
+`list_dir`: a relative one goes under the state directory, never the working tree), keeping one `*bgraph.Index` open
+for the session so the scan cache, analysis memo and dynamic-layer interpreter probes stay warm. Durable cache warnings (`ix.Warnings()`) are surfaced in
 `notes` across tool responses. The server instructions tell the agent to call `test_commands` after editing code and run
 what it returns, to treat `scope: full` as "run the whole suite", and to read the `widening` section.
 
@@ -87,9 +88,10 @@ what it returns, to treat `scope: full` as "run the whole suite", and to read th
 | `repo_status` | `eco?` | check repository health: `HEAD`, `default_base`, `bgraph.toml` validity, graph stats, detected ecosystems/runners, cache warnings and dynamic record stores |
 
 **Token-saving `compact` mode.** On large repositories or high-fan-out files, per-item `reasons`, `files` and `chain`
-arrays dominate `affected_tests` and `dependents_of` payloads. Passing `"compact": true` omits those verbose arrays in
-JSON and condenses preview lists in `Text()`, typically cutting payload bytes by 65–80% while keeping every fail-closed
-field (`scope`, `widening`, `warnings`, `unresolved`, `truncated` and `*_total` counts) intact. When an agent needs the
+arrays dominate `affected_tests` and `dependents_of` payloads. Passing `"compact": true` sets those verbose arrays to
+null in JSON (`runner_paths` and `test_modules`, which a runner needs, are kept) and condenses preview lists in
+`Text()`, typically cutting payload bytes by 65–80% while keeping every fail-closed field (`scope`, `widening`,
+`warnings`, `unresolved`, `truncated` and `*_total` counts) intact. When an agent needs the
 exact dependency chain for a specific test or file, it can follow up with `explain_selection`.
 
 ## Go API

@@ -164,6 +164,11 @@ func TestIsFullSuiteCommand(t *testing.T) {
 		"ctest -N",
 		"ctest -S ci.cmake",
 		"ctest --version",
+		"ctest --test-dir build --tests-from-file failed.txt",
+		"ctest --exclude-from-file=skip.txt",
+		"ctest -U -R a -L b",
+		"ctest --union -R a",
+		"ctest --print-labels",
 		"meson test -C build unit_a",
 		"meson test -C build --suite fast",
 		"meson test --list",
@@ -422,8 +427,8 @@ func TestSpecs(t *testing.T) {
 		if err := json.Unmarshal(s.OutputSchema, &out); err != nil || out["type"] != "object" {
 			t.Errorf("%s output schema: %s", s.Name, s.OutputSchema)
 		}
-		if !s.ReadOnly || s.Description == "" {
-			t.Errorf("%s: %+v", s.Name, s)
+		if s.ReadOnly == (s.Name == ToolTestCommands) || s.Description == "" {
+			t.Errorf("%s: %+v (only test_commands, which writes list files, is not read-only)", s.Name, s)
 		}
 	}
 	if strings.Join(names, ",") != "affected_tests,test_commands,dependents_of,explain_selection,unresolved_imports,repo_status" {
