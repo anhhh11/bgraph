@@ -388,6 +388,9 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		if u.Detail != "" {
 			w.Detail += " (" + u.Detail + ")"
 		}
+		if u.WidenOrphan {
+			w.OrphanFallback, w.Eco = true, u.Eco
+		}
 		s.widen(w)
 		seeds = append(seeds, graph.Seed{Path: u.File, Reason: string(u.Class) + " import, " + hit + " changed in " + scopeName(u.ScopeDir)})
 	}
@@ -460,11 +463,13 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		}
 		if isUnresolvedReason(w.Reason) {
 			// Unresolved imports are handled via seeds: only the dependents of the file containing the import are affected.
-			// Fail-closed guard: if a module/package-scoped Unresolved is attached to a config, manifest, lock, or
-			// untagged/virtual node (not a source/data/test file) with no dependents in the graph (and not itself a test
-			// unit), fall back to widening its scope so an unattached config/module error can never fail open.
+			// Fail-closed guard, only for Unresolveds that ask for it (WidenOrphan: a broken config whose dependents the
+			// ecosystem cannot know): if it is attached to a config, manifest, lock, or untagged/virtual node (not a
+			// source/data/test file) with no dependents in the graph (and not itself a test unit), widen to its ecosystem's
+			// units in scope so an unattached config error can never fail open.
 			role := g.Role(w.Path)
-			if role == model.RoleSource || role == model.RoleData || role == model.RoleTest || g.HasDependents(w.Path) || unitFiles[w.Path] {
+			if !w.OrphanFallback || role == model.RoleSource || role == model.RoleData || role == model.RoleTest ||
+				g.HasDependents(w.Path) || unitFiles[w.Path] {
 				continue
 			}
 			orphanWidened[i] = true

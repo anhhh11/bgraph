@@ -2,6 +2,7 @@ package selector_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/qxbao/bgraph/internal/eco"
@@ -170,7 +171,7 @@ func TestOrphanConfigUnresolvedFallback(t *testing.T) {
 			},
 			Unresolved: []model.Unresolved{{
 				File: "app/broken.cfg", Spec: "broken.cfg", Class: model.UnresolvedUnknown,
-				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable",
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable", WidenOrphan: true, Eco: "stub",
 			}},
 		})
 		if res.Selection.Scope != model.TierModule {
@@ -201,7 +202,7 @@ func TestOrphanConfigUnresolvedFallback(t *testing.T) {
 			},
 			Unresolved: []model.Unresolved{{
 				File: "app/broken.cfg", Spec: "manifest", Class: model.UnresolvedUnknown,
-				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "manifest unreadable",
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "manifest unreadable", WidenOrphan: true, Eco: "stub",
 			}},
 		})
 		if res.Selection.Scope != model.TierModule || len(res.Selection.Tests) != 2 {
@@ -223,7 +224,7 @@ func TestOrphanConfigUnresolvedFallback(t *testing.T) {
 			},
 			Unresolved: []model.Unresolved{{
 				File: "<untagged:app>", Spec: "manifest", Class: model.UnresolvedUnknown,
-				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "untagged module error",
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "untagged module error", WidenOrphan: true, Eco: "stub",
 			}},
 		})
 		if res.Selection.Scope != model.TierModule {
@@ -280,7 +281,7 @@ func TestOrphanConfigUnresolvedFallback(t *testing.T) {
 			},
 			Unresolved: []model.Unresolved{{
 				File: "app/broken.cfg", Spec: "broken.cfg", Class: model.UnresolvedUnknown,
-				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable",
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable", WidenOrphan: true, Eco: "stub",
 			}},
 		})
 		if res.Selection.Scope != model.TierGraph {
@@ -288,6 +289,60 @@ func TestOrphanConfigUnresolvedFallback(t *testing.T) {
 		}
 		if len(res.Selection.Tests) != 1 || res.Selection.Tests[0].Unit != "app/a.test" {
 			t.Fatalf("tests = %+v, want only [app/a.test]", res.Selection.Tests)
+		}
+	})
+
+	// A Python noxfile.py/setup.py with a dynamic import (RoleConfig, nothing depends on it, ScopeDir ".") must not widen to
+	// the whole repo: only Unresolveds that opt in (WidenOrphan) use the fallback.
+	t.Run("orphan config without WidenOrphan does not widen", func(t *testing.T) {
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    baseUnits,
+			Edges:    []model.Edge{refEdge},
+			Roles: map[string]model.Role{
+				"app/broken.cfg":   model.RoleConfig,
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Unresolved: []model.Unresolved{{
+				File: "app/broken.cfg", Spec: "importlib", Class: model.UnresolvedDynamic,
+				ScopeTier: model.TierModule, ScopeDir: ".", Detail: "dynamic import",
+			}},
+		})
+		if res.Selection.Scope != model.TierNone || len(res.Selection.Tests) != 0 {
+			t.Fatalf("scope = %s, tests = %+v; want none with 0 tests", res.Selection.Scope, res.Selection.Tests)
+		}
+	})
+
+	// The fallback widens to the reporting ecosystem's units only: another ecosystem's unit in the same directory stays out.
+	t.Run("orphan fallback is restricted to its ecosystem", func(t *testing.T) {
+		units := append(slices.Clone(baseUnits), model.TestUnit{Eco: "py", ID: "app/test_x.py", Project: "app", Files: []string{"app/test_x.py"}})
+		res := runStub(&eco.Analysis{
+			Projects: baseProjects,
+			Tests:    units,
+			Edges:    []model.Edge{refEdge},
+			Roles: map[string]model.Role{
+				"app/broken.cfg":   model.RoleConfig,
+				"app/consumer.src": model.RoleSource,
+				"app/src/a.txt":    model.RoleSource,
+				"app/a.test":       model.RoleTest,
+				"app/b.test":       model.RoleTest,
+				"other/o.test":     model.RoleTest,
+			},
+			Unresolved: []model.Unresolved{{
+				File: "app/broken.cfg", Spec: "broken.cfg", Class: model.UnresolvedUnknown,
+				ScopeTier: model.TierModule, ScopeDir: "app", Detail: "config unreadable", WidenOrphan: true, Eco: "stub",
+			}},
+		})
+		var got []string
+		for _, st := range res.Selection.Tests {
+			got = append(got, st.Unit)
+		}
+		if !slices.Equal(got, []string{"app/a.test", "app/b.test"}) {
+			t.Fatalf("tests = %v, want [app/a.test app/b.test] (no py unit)", got)
 		}
 	})
 }
