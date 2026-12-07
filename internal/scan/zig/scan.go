@@ -18,7 +18,8 @@ func ClassifyImportSpec(spec string) string {
 	if spec == "std" || spec == "builtin" {
 		return ImportStd
 	}
-	if strings.HasSuffix(spec, ".zig") || strings.ContainsAny(spec, "/\\") || strings.HasPrefix(spec, ".") {
+	// A .zon file (Zig 0.14+ imports ZON data with @import) is a file like a .zig one, never a named module.
+	if strings.HasSuffix(spec, ".zig") || strings.HasSuffix(spec, ".zon") || strings.ContainsAny(spec, "/\\") || strings.HasPrefix(spec, ".") {
 		return ImportFile
 	}
 	return ImportModule
@@ -148,12 +149,15 @@ func callEnd(toks []Token, i int) (int, bool) {
 	return 0, false
 }
 
+// isDeclBoundary reports whether toks[i] starts a container member: at the start of the file or after `;`, `}`, `{` or the
+// `,` that ends a container field (`count: u32,` in a file used as a struct). `test` is a keyword, so it never follows a
+// `,` as an argument or an element.
 func isDeclBoundary(toks []Token, i int) bool {
 	if i == 0 {
 		return true
 	}
 	prev := toks[i-1]
-	return prev.Kind == Punct && (prev.Text == ";" || prev.Text == "}" || prev.Text == "{")
+	return prev.Kind == Punct && (prev.Text == ";" || prev.Text == "}" || prev.Text == "{" || prev.Text == ",")
 }
 
 // matchTestDecl recognizes Zig test declarations: `test { ... }`, `test "name" { ... }`, and `test Ident { ... }`.

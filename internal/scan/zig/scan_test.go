@@ -137,3 +137,28 @@ func TestScanUncertain(t *testing.T) {
 		})
 	}
 }
+
+// A test block that follows a container field (a file used as a struct) is still a test declaration.
+func TestScanTestAfterContainerField(t *testing.T) {
+	src := "const Self = @This();\ncount: u32,\n\ntest \"inc\" {\n    var s: Self = .{ .count = 0 };\n    s.count += 1;\n}\n"
+	got := Scan([]byte(src))
+	if got.Uncertain || got.Zig == nil || !got.Zig.HasTests || !reflect.DeepEqual(got.Zig.TestNames, []string{"inc"}) {
+		t.Fatalf("test after a container field not detected: %+v", got.Zig)
+	}
+}
+
+// @import of a .zon file is a file import, not a named module.
+func TestClassifyImportSpecZon(t *testing.T) {
+	for spec, want := range map[string]string{
+		"build.zig.zon": ImportFile,
+		"config.zon":    ImportFile,
+		"data/x.zon":    ImportFile,
+		"util.zig":      ImportFile,
+		"util":          ImportModule,
+		"std":           ImportStd,
+	} {
+		if got := ClassifyImportSpec(spec); got != want {
+			t.Errorf("ClassifyImportSpec(%q) = %q, want %q", spec, got, want)
+		}
+	}
+}
