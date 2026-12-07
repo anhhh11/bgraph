@@ -165,14 +165,26 @@ func (ix *Index) recordRust(ctx context.Context, opt RecordOptions, rf *rules.Fi
 	if why := rustdyn.CheckFlags(opt.buildArgs(), opt.runEnv()); why != "" {
 		return nil, nil, fmt.Errorf("rust: %s", why)
 	}
-	exe, probe, err := ix.rustProbe(ctx, rf, opt.Env)
+	// The base probe (the caller's environment) makes the fingerprint, as at selection time, which then mixes in the runner key;
+	// the build and the test processes run with the runner environment too, so the toolchain they use (rustc, sysroot,
+	// llvm-profdata, llvm-cov) is probed with it: a [runner_env] RUSTUP_TOOLCHAIN or RUSTC picks another toolchain.
+	exe, baseProbe, err := ix.rustProbe(ctx, rf, opt.Env)
 	if err != nil {
 		return nil, nil, err
+	}
+	probe := baseProbe
+	if len(opt.runnerEnv) > 0 {
+		if _, probe, err = ix.rustProbe(ctx, rf, opt.runEnv()); err != nil {
+			return nil, nil, err
+		}
 	}
 	if why := rustdyn.Check(probe); why != "" {
 		return nil, nil, fmt.Errorf("rust: %s", why)
 	}
-	env := mixEnv(rustdyn.Fingerprint(probe, opt.BuildArgs, opt.Env), opt.runnerKey)
+	if why := rustdyn.CheckRustflags(ix.repo.Root, opt.runEnv(), opt.buildArgs(), probe.Host); why != "" {
+		return nil, nil, fmt.Errorf("rust: %s", why)
+	}
+	env := mixEnv(rustdyn.Fingerprint(baseProbe, opt.BuildArgs, opt.Env), opt.runnerKey)
 	var current map[string]bool
 	if opt.Resume {
 		current = rustdyn.Current(ix.resumeRecords(opt, rustdyn.Eco), env, wt)

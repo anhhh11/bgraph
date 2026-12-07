@@ -26,7 +26,7 @@ const Eco = "rust"
 
 // CollectorID identifies the collector and its record format: bump it whenever what the collector observes or writes changes
 // (records of other versions are not used).
-const CollectorID = "rust-llvm-cov-1"
+const CollectorID = "rust-llvm-cov-2"
 
 // ResolveCargo turns the configured cargo command into an executable path: a name without separator is looked up on PATH,
 // anything else is relative to the repo root. Empty: "cargo".
@@ -356,40 +356,6 @@ func rustEnv(extra []string) []string {
 		out = append(out, kv)
 	}
 	return out
-}
-
-// withCoverageRustflags returns env with `-C instrument-coverage` appended to CARGO_ENCODED_RUSTFLAGS (merging any prior
-// CARGO_ENCODED_RUSTFLAGS or RUSTFLAGS) and RUSTFLAGS removed so Cargo uses the encoded flags unambiguously.
-func withCoverageRustflags(env []string) []string {
-	var out []string
-	var encoded, plain string
-	hasEncoded, hasPlain := false, false
-	for _, kv := range env {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		switch {
-		case k == "CARGO_ENCODED_RUSTFLAGS" || runtime.GOOS == "windows" && strings.EqualFold(k, "CARGO_ENCODED_RUSTFLAGS"):
-			encoded, hasEncoded = v, true
-			continue
-		case k == "RUSTFLAGS" || runtime.GOOS == "windows" && strings.EqualFold(k, "RUSTFLAGS"):
-			plain, hasPlain = v, true
-			continue
-		case strings.EqualFold(k, "LLVM_PROFILE_FILE"):
-			continue
-		}
-		out = append(out, kv)
-	}
-	var parts []string
-	switch {
-	case hasEncoded && encoded != "":
-		parts = strings.Split(encoded, "\x1f")
-	case hasPlain && strings.TrimSpace(plain) != "":
-		parts = strings.Fields(plain)
-	}
-	parts = append(parts, "-C", "instrument-coverage")
-	return append(out, "CARGO_ENCODED_RUSTFLAGS="+strings.Join(parts, "\x1f"))
 }
 
 // forbiddenBuildFlags are flags the collector sets itself or that conflict with per-target building.

@@ -1674,7 +1674,7 @@ narrowable Rust unit.
 
 ### 13.3 Records
 
-Collector ID `rust-llvm-cov-1`. Two record kinds, in `<state dir>/dynamic/rust.jsonl`:
+Collector ID `rust-llvm-cov-2`. Two record kinds, in `<state dir>/dynamic/rust.jsonl`:
 
 - **Target list** (`<pkgdir>::<kind>[:<name>]`): `classes` = the test names from `--list --format=terse`; `deps` = compiled
   repository files, every tracked `.rs` file under the package directory, ancestor manifests/lockfiles/Cargo configs and
@@ -1689,7 +1689,15 @@ Collector ID `rust-llvm-cov-1`. Two record kinds, in `<state dir>/dynamic/rust.j
 
 `bgraph record --eco rust [--units GLOB] [--jobs N] [--timeout D] [--cargo EXE] [--resume]` builds one coverage-instrumented
 test binary per narrowable target into a temporary `--target-dir` (leaving the repository's `target/` untouched) with
-`-C instrument-coverage` merged into `CARGO_ENCODED_RUSTFLAGS`:
+the project's own rustflags plus `-C instrument-coverage` in `CARGO_ENCODED_RUSTFLAGS`. The project's rustflags are the
+ones Cargo would use for the same `cargo test`: `CARGO_ENCODED_RUSTFLAGS`, else `RUSTFLAGS`, else every matching
+`target.<triple>.rustflags` (joined), else `build.rustflags`, from the `.cargo/config.toml` files of the package directory
+and its ancestors and of `CARGO_HOME`, the `CARGO_BUILD_RUSTFLAGS` and `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` variables and
+`--config KEY=VALUE` build arguments (arrays joined in Cargo's precedence order). The recording refuses, with the reason,
+when they cannot be determined exactly: a `target.'cfg(...)'.rustflags` entry (whether it matches needs the target's
+cfg values), a string value merged with other sources, a `--config FILE`, a `build.target` list, or an unreadable
+configuration file. Without it, a `--cfg` from `.cargo/config.toml` would be missing from the recording build, and a test
+would be recorded taking a different branch than in the project's own runs:
 
 ```text
 cargo test --no-run --message-format=json-render-diagnostics --target-dir <tmp>/target -p <pkg> <target-flag>
@@ -1712,7 +1720,7 @@ covered an unmapped/uncompiled file, or failed the canary (target root missing f
 
 ### 13.5 Environment fingerprint
 
-`sha256` of: the collector ID (`rust-llvm-cov-1`); `cargo --version` and `rustc --version --verbose` (`host`, `release`,
+`sha256` of: the collector ID (`rust-llvm-cov-2`); `cargo --version` and `rustc --version --verbose` (`host`, `release`,
 `commit-hash`, `LLVM version`; sysroot path is excluded so CI and developer checkouts share fingerprints) of the configured
 `cargo` (`[dynamic_layer] cargo`, `--cargo`, `Options.Cargo`, default `cargo` on PATH); build-affecting environment variables
 (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_*`, `CARGO_PROFILE_*`, `CARGO_CFG_*`, `CARGO_UNSTABLE_*`,

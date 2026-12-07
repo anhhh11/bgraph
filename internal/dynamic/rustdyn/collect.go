@@ -218,7 +218,12 @@ func buildTarget(ctx context.Context, opt RunOptions, targetDir, discardProfile 
 	cmd.Dir = pkgAbs
 	// Redirect LLVM_PROFILE_FILE into a temporary scratch dir so instrumented build scripts and proc-macros run during
 	// `cargo test --no-run` never drop default_*.profraw files into the repository working tree.
-	cmd.Env = append(withCoverageRustflags(rustEnv(opt.Env)), "LLVM_PROFILE_FILE="+discardProfile)
+	buildEnv, why := coverageEnv(rustEnv(opt.Env), pkgAbs, opt.BuildArgs, opt.Probe.Host)
+	if why != "" {
+		tg.Err = why
+		return
+	}
+	cmd.Env = append(buildEnv, "LLVM_PROFILE_FILE="+discardProfile)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	setProcessGroup(cmd)

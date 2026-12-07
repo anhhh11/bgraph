@@ -61,7 +61,16 @@ func TestMain(m *testing.M) {
 	case "cargo", "rustc", "llvm-profdata", "llvm-cov", "fake-rust-testbin":
 		os.Exit(runFakeTool(role, os.Args[1:]))
 	}
-	os.Exit(m.Run())
+	// The recording reads Cargo's configuration (rustflags) from CARGO_HOME: the developer's ~/.cargo/config.toml must not
+	// change the tests.
+	home, err := os.MkdirTemp("", "bgraph-cargo-home-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("CARGO_HOME", home)
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
 }
 
 func runFakeTool(role string, args []string) int {
@@ -389,8 +398,11 @@ func TestProbeFingerprintAndFlags(t *testing.T) {
 		t.Errorf("valid flags refused: %s", why)
 	}
 
-	// withCoverageRustflags preserves prior flags and strips RUSTFLAGS.
-	merged := withCoverageRustflags([]string{"RUSTFLAGS=-D warnings", "LLVM_PROFILE_FILE=/old.profraw", "HOME=/h"})
+	// coverageEnv preserves prior flags and strips RUSTFLAGS.
+	merged, why := coverageEnv([]string{"RUSTFLAGS=-D warnings", "LLVM_PROFILE_FILE=/old.profraw", "HOME=/h", "CARGO_HOME=" + t.TempDir()}, t.TempDir(), nil, "x86_64-unknown-linux-gnu")
+	if why != "" {
+		t.Fatal(why)
+	}
 	var gotEnc string
 	for _, kv := range merged {
 		if strings.HasPrefix(kv, "RUSTFLAGS=") || strings.HasPrefix(kv, "LLVM_PROFILE_FILE=") {
