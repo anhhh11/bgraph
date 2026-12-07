@@ -191,7 +191,6 @@ func (ix *Index) Doctor(ctx context.Context) (DoctorReport, error) {
 		}
 		ecos := Ecosystems(rf)
 		analyses := make([]*eco.Analysis, 0, len(ecos))
-		var allUnits []model.TestUnit
 		totalEdges := 0
 		totalUnres := 0
 		for _, e := range ecos {
@@ -201,12 +200,11 @@ func (ix *Index) Doctor(ctx context.Context) (DoctorReport, error) {
 				return rep, err
 			}
 			analyses = append(analyses, a)
-			allUnits = append(allUnits, a.Tests...)
 			totalEdges += len(a.Edges)
 
 			realUnres := 0
 			for _, u := range a.Unresolved {
-				if u.File == rules.FileName && u.ScopeTier == model.TierNone {
+				if configDiagnostic(u) {
 					msg := fmt.Sprintf("bgraph.toml %s: %s", u.Spec, u.Detail)
 					rep.Config.Warnings = append(rep.Config.Warnings, msg)
 					continue
@@ -242,7 +240,7 @@ func (ix *Index) Doctor(ctx context.Context) (DoctorReport, error) {
 		}
 		ix.cache.Flush()
 
-		dedupUnits := selector.DedupUnits(allUnits)
+		dedupUnits := distinctUnits(analyses)
 		rep.Index = &DoctorIndex{
 			Files:      len(wt.Files()),
 			Edges:      totalEdges,

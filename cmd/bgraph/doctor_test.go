@@ -124,8 +124,8 @@ func TestDoctorBrokenConfigStillReportsIndex(t *testing.T) {
 	write(t, root, "bgraph.toml", "unknown_table_key = 123\n")
 
 	code, out, errs := runCLI("doctor", "--root", root, "--json")
-	if code != 0 {
-		t.Fatalf("doctor --json on broken bgraph.toml: exit %d\nerr: %s", code, errs)
+	if code != 1 { // issues found: doctor fails so CI can stop on a broken setup
+		t.Fatalf("doctor --json on broken bgraph.toml: exit %d, want 1\nerr: %s", code, errs)
 	}
 	var rep bgraph.DoctorReport
 	if err := json.Unmarshal([]byte(out), &rep); err != nil {
@@ -146,7 +146,7 @@ func TestDoctorBrokenConfigStillReportsIndex(t *testing.T) {
 	}
 
 	code, textOut, _ := runCLI("doctor", "--root", root)
-	if code != 0 || !strings.Contains(textOut, "status: issues found") || !strings.Contains(textOut, "bgraph.toml: INVALID (local)") {
+	if code != 1 || !strings.Contains(textOut, "status: issues found") || !strings.Contains(textOut, "bgraph.toml: INVALID (local)") {
 		t.Errorf("text output:\n%s", textOut)
 	}
 }
@@ -196,8 +196,8 @@ owner = "packages/gone"
 	git(t, root, "commit", "-q", "-m", "init")
 
 	code, out, errs := runCLI("doctor", "--root", root, "--json")
-	if code != 0 {
-		t.Fatalf("doctor: exit %d\n%s", code, errs)
+	if code != 1 { // an affects target matching no unit is an issue
+		t.Fatalf("doctor: exit %d, want 1\n%s", code, errs)
 	}
 	var rep bgraph.DoctorReport
 	if err := json.Unmarshal([]byte(out), &rep); err != nil {
@@ -339,7 +339,7 @@ owner = "./"
 		`[[dynamic]] #1 file = "no_python_here.py": file does not exist`,
 		`[[dynamic]] #2 file = "deleted_loader.rb": file does not exist`,
 		`[[dynamic]] #3 file = "packages/ui/index.ts": is neither a Python nor a Ruby file`,
-		`HEAD status unavailable:`,
+		`dynamic: HEAD analysis failed, record status read from the stores only:`,
 	} {
 		if !strings.Contains(joinedWarns, want) {
 			t.Errorf("missing warning %q in:\n%s", want, joinedWarns)

@@ -25,7 +25,7 @@ repository; default `.`).
 | Code | Meaning |
 |---|---|
 | `0` | success (for `audit`: clean) |
-| `1` | tool error (git cannot run, unreadable file, write failure...) |
+| `1` | tool error (git cannot run, unreadable file, write failure...); for `doctor`: issues found (`ok: false`) |
 | `2` | usage error (unknown command or flag, wrong arguments) |
 | `3` | `audit` only: a failed test lies outside the selection (with `--strict`, also an unmapped failure) |
 
@@ -185,6 +185,8 @@ bgraph dependents [--root DIR] [--rev REF] [--json] <file> [<file> ...]
 Lists the files that depend (transitively) on the queried files (`--rev REF` analyzes a commit instead of the working
 tree), tests first, each with its dependency chain, followed by the reached test units and any unresolved imports whose
 scope contains a queried file (they may also depend on it). `--json` prints `{files, missing, dependents, tests, unresolved}`.
+Relative paths are taken from the current directory when it is inside the repository (as git does), otherwise from the
+repository root.
 
 ## `unresolved`
 
@@ -205,7 +207,9 @@ bgraph index [--root DIR] [--rev REF] [--json]
 
 Analyzes the working tree (or commit `--rev REF`) and prints `files`, `edges`, `test units`, `unresolved` and `elapsed`
 (`--json`: `{rev, files, edges, test_units, unresolved, elapsed_ms}`). It also warms the
-[caches](architecture.md#index-and-caches).
+[caches](architecture.md#index-and-caches). `test_units` counts distinct units and `unresolved` the unresolved imports
+(stale `bgraph.toml` declarations are listed by `unresolved` and reported by `doctor` as warnings), the same counts as
+`doctor`'s index section.
 
 ## `audit`
 
@@ -412,7 +416,11 @@ Inspects the repository and local setup without modifying project files:
   `php`, `go`).
 
 `--json` prints the structured `DoctorReport` (`ok`, `root`, `git`, `config`, `cache`, `index`, `ecosystems`, `dynamic`,
-`issues`, `warnings`).
+`issues`, `warnings`). In `dynamic`, `test_units` counts the working tree's units (as `index` does) and
+`head_test_units` those at `HEAD`, the commit record status is computed against.
+
+Exit code `0` when no issue is found (warnings alone do not fail), `1` when the report lists issues (`ok: false`) or doctor
+cannot run.
 
 ## `version`
 

@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -202,7 +203,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 				Files:      st.Files,
 				Edges:      st.Edges,
 				TestUnits:  st.Units,
-				Unresolved: len(st.Unresolved),
+				Unresolved: st.UnresolvedImports(),
 				ElapsedMS:  st.Elapsed.Milliseconds(),
 			})
 		}
@@ -210,7 +211,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "rev: %s\n", st.Rev)
 		}
 		fmt.Fprintf(stdout, "files: %d\nedges: %d\ntest units: %d\nunresolved: %d\nelapsed: %s\n",
-			st.Files, st.Edges, st.Units, len(st.Unresolved), st.Elapsed.Round(1e6))
+			st.Files, st.Edges, st.Units, st.UnresolvedImports(), st.Elapsed.Round(1e6))
 		return 0
 	case "unresolved":
 		list, err := ix.UnresolvedAt(ctx, rev)
@@ -245,7 +246,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "total: %d\n", len(items))
 		return 0
 	case "dependents":
-		res, err := ix.Dependents(ctx, bgraph.DependentsQuery{Files: fs.Args(), Rev: rev})
+		res, err := ix.Dependents(ctx, bgraph.DependentsQuery{Files: cwdPaths(ix.Root(), fs.Args()), Rev: rev})
 		if err != nil {
 			return fail(err)
 		}
@@ -471,4 +472,34 @@ func suggestRule(u model.Unresolved) string {
 
 func indent(s, pre string) string {
 	return pre + strings.ReplaceAll(s, "\n", "\n"+pre)
+}
+
+// cwdPaths resolves relative file arguments against the current directory when it lies inside the repository at root (in
+// src/, `a.ts` means src/a.ts, as for git); from outside the repository (--root pointing elsewhere) they stay repo-relative.
+func cwdPaths(root string, args []string) []string {
+	cwd, err := os.Getwd()
+	if err != nil || !dirWithin(root, cwd) {
+		return args
+	}
+	out := make([]string, len(args))
+	for i, a := range args {
+		if filepath.IsAbs(a) {
+			out[i] = a
+		} else {
+			out[i] = filepath.Join(cwd, a)
+		}
+	}
+	return out
+}
+
+// dirWithin reports whether dir is root or below it (comparing resolved paths: symlinks, Windows short names).
+func dirWithin(root, dir string) bool {
+	if r, err := filepath.EvalSymlinks(root); err == nil {
+		root = r
+	}
+	if d, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = d
+	}
+	rel, err := filepath.Rel(root, dir)
+	return err == nil && !filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
