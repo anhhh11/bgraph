@@ -10,7 +10,7 @@ const (
 	Name            = "zig"
 	RunnerZigBuild  = "zig-build"
 	RunnerZigTest   = "zig-test"
-	AnalyzerVersion = "zig-1"
+	AnalyzerVersion = "zig-2"
 )
 
 var encodeID = strings.NewReplacer("%", "%25", ":", "%3A")

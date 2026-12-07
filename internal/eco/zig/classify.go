@@ -9,14 +9,14 @@ import (
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
-func (*Eco) ClassifyChange(f string, base, head tree.Tree, a *eco.Analysis) ([]model.Widening, bool) {
+func (e *Eco) ClassifyChange(f string, base, head tree.Tree, a *eco.Analysis) ([]model.Widening, bool) {
 	dir := path.Dir(f)
 	manifestFile := isManifest(f)
 	if !manifestFile {
 		// Orphan .zig file outside every Zig project when the repo has Zig projects (and not imported by any Zig project):
 		// fail closed at full scope; stray .zig files in repos with NO Zig projects are left to general rules.
 		if path.Ext(f) == ".zig" && a != nil && len(a.Projects) > 0 && a.Roles[f] == "" {
-			if _, ok := eco.NearestProject(a.Projects, dir); !ok && nearest(loadProjects(base), dir) == nil {
+			if _, ok := eco.NearestProject(a.Projects, dir); !ok && nearest(e.projectsOf(base), dir) == nil {
 				return []model.Widening{{
 					Path: f, Tier: model.TierFull, Reason: model.ReasonUnreferenced,
 					Detail: "Zig source is outside every Zig project",
@@ -26,7 +26,7 @@ func (*Eco) ClassifyChange(f string, base, head tree.Tree, a *eco.Analysis) ([]m
 		return nil, false
 	}
 
-	before, after := loadProjects(base), loadProjects(head)
+	before, after := e.projectsOf(base), e.projectsOf(head)
 	old, cur := before[dir], after[dir]
 	if old == nil && cur == nil {
 		return nil, false
@@ -71,7 +71,9 @@ func (*Eco) ClassifyChange(f string, base, head tree.Tree, a *eco.Analysis) ([]m
 		}
 	}
 
-	// Propagate to in-repository consumers depending on any affected Zig project via local build.zig.zon paths.
+	// Propagate to in-repository consumers depending on any affected Zig project via local build.zig.zon paths. An opaque
+	// project is a consumer like any other: what its build.zig reads outside its directory is in the graph (helper imports,
+	// local dependencies), so a manifest change elsewhere does not widen it.
 	for changed := true; changed; {
 		changed = false
 		for _, side := range []map[string]*project{before, after} {
@@ -80,7 +82,7 @@ func (*Eco) ClassifyChange(f string, base, head tree.Tree, a *eco.Analysis) ([]m
 					continue
 				}
 				for target := range dirs {
-					if p.opaque != "" || slices.Contains(p.deps, target) || matchesMissing(target, p.missing) {
+					if slices.Contains(p.deps, target) || matchesMissing(target, p.missing) {
 						dirs[d], changed = true, true
 						break
 					}
