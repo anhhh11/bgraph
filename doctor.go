@@ -25,7 +25,6 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic/rbdyn"
 	"github.com/qxbao/bgraph/internal/eco"
 	"github.com/qxbao/bgraph/internal/gitx"
-	"github.com/qxbao/bgraph/internal/glob"
 	"github.com/qxbao/bgraph/internal/graph"
 	"github.com/qxbao/bgraph/internal/model"
 	"github.com/qxbao/bgraph/internal/rules"
@@ -318,18 +317,6 @@ func (ix *Index) Doctor(ctx context.Context) (DoctorReport, error) {
 	return rep, nil
 }
 
-func (ix *Index) defaultBaseWithRef(ctx context.Context) (base, ref string, err error) {
-	for _, r := range []string{"origin/HEAD", "origin/main", "main", "master"} {
-		if _, err := ix.repo.RevParse(ctx, r); err != nil {
-			continue
-		}
-		if mb, err := ix.repo.MergeBase(ctx, "HEAD", r); err == nil {
-			return mb, r, nil
-		}
-	}
-	return "", "", errors.New("no default base found (origin/HEAD, origin/main, main, master); use --base")
-}
-
 func (ix *Index) inspectConfig(wt tree.Tree, wtChanges []gitx.ChangedFile, out *DoctorConfig) (*rules.File, string, error) {
 	var raw []byte
 	var err error
@@ -415,7 +402,7 @@ func checkRuleSemantics(rf *rules.File, wt tree.Tree, g *graph.Graph, units []mo
 			continue
 		}
 		for _, target := range r.Affects {
-			if !slices.ContainsFunc(units, func(u model.TestUnit) bool { return doctorRuleTargetMatches(u, target) }) {
+			if !slices.ContainsFunc(units, func(u model.TestUnit) bool { return selector.RuleTargetMatches(u, target) }) {
 				out.Issues = append(out.Issues, fmt.Sprintf("bgraph.toml rule #%d: affects target %q matches no test unit (widens selection to full when triggered)", r.Index+1, target))
 			}
 		}
@@ -467,29 +454,6 @@ func doctorRubyFile(t tree.Tree, p string) bool {
 	}
 	line, _, _ := strings.Cut(string(src), "\n")
 	return strings.Contains(line, "ruby")
-}
-
-func doctorRuleTargetMatches(u model.TestUnit, t string) bool {
-	if t == u.ID {
-		return true
-	}
-	if strings.ContainsAny(t, "*?[{") {
-		pat, err := glob.Compile(t)
-		if err != nil {
-			return false
-		}
-		return slices.ContainsFunc(u.Files, pat.Match)
-	}
-	d := path.Clean(t)
-	if eco.Within(u.Project, d) || (u.Dir != "" && eco.Within(u.Dir, d)) {
-		return true
-	}
-	for _, f := range u.Files {
-		if eco.Within(f, d) {
-			return true
-		}
-	}
-	return false
 }
 
 func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File, wtUnits int, canQueryHeadStatus bool) DoctorDynamic {
