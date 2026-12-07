@@ -187,6 +187,8 @@ type Change struct {
 	// Dynamic: whether the dynamic layer (docs/dynamic-layer.md) narrows widened units. DynamicDefault follows bgraph.toml
 	// [dynamic_layer] ecosystems.
 	Dynamic DynamicMode
+	// SkipNoop: enable the pure-Go fail-closed semantic no-op diff filter (same as bgraph.toml [precision] semantic_noop = true).
+	SkipNoop bool
 	// Exclude: glob patterns (bgraph.toml syntax, forward slashes, relative to the repository root, e.g. ".tool/state/**") of
 	// changed files that are inputs of no test, such as an embedding program's own state files in the working tree. Matching
 	// changed files are dropped from the change set before selection (not in Selection.Changed, no widening, no seed); the
@@ -199,7 +201,7 @@ type Change struct {
 
 // Select computes the selection. Infrastructure errors (git cannot run) return an error; everything else uncertain becomes a widening in the Selection.
 func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
-	in := selector.Input{Head: ch.Head, PreviouslyFailed: ch.PreviouslyFailed, Scanner: ix.cache}
+	in := selector.Input{Head: ch.Head, PreviouslyFailed: ch.PreviouslyFailed, Scanner: ix.cache, SkipNoop: ch.SkipNoop}
 	for _, e := range ch.Exclude {
 		p, err := glob.Compile(e)
 		if err != nil {

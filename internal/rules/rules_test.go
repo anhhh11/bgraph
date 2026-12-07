@@ -224,3 +224,34 @@ func TestLockfileLevel(t *testing.T) {
 		t.Fatal("L3 must be rejected")
 	}
 }
+
+func TestPrecision(t *testing.T) {
+	if (*File)(nil).SemanticNoop() || (*File)(nil).IgnoreLineShifts() || (*File)(nil).BarrelNarrowing() {
+		t.Fatal("nil File precision helpers must default to false")
+	}
+	def, err := Parse("bgraph.toml", []byte(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.SemanticNoop() || def.IgnoreLineShifts() || def.BarrelNarrowing() {
+		t.Fatalf("defaults must be false: %+v", def.Precision)
+	}
+
+	src := `
+[precision]
+semantic_noop = true
+ignore_line_shifts = true
+barrel_narrowing = true
+`
+	f, err := Parse("bgraph.toml", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f.SemanticNoop() || !f.IgnoreLineShifts() || !f.BarrelNarrowing() {
+		t.Fatalf("expected all [precision] flags true: %+v", f.Precision)
+	}
+
+	if _, err := Parse("bgraph.toml", []byte("[precision]\nunknown_flag = true\n")); err == nil {
+		t.Fatal("unknown key in [precision] must be rejected")
+	}
+}

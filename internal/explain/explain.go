@@ -72,7 +72,10 @@ func Lines(sel model.Selection, target string) []string {
 			}
 		}
 	}
-	if slices.Contains(sel.Changed, target) {
+	if slices.Contains(sel.NoopFiles, target) {
+		line := fmt.Sprintf("%s is a changed file skipped as a semantic no-op (comments/formatting only)", target)
+		out = append(out, line)
+	} else if slices.Contains(sel.Changed, target) {
 		line := fmt.Sprintf("%s is a changed file", target)
 		if n == 0 {
 			line += " but no test was selected because of it"
@@ -86,7 +89,9 @@ func Lines(sel model.Selection, target string) []string {
 
 func linesFull(sel model.Selection, target string) []string {
 	out := []string{"scope is full: the entire test suite runs (individual test units are not listed)"}
-	if slices.Contains(sel.Changed, target) {
+	if slices.Contains(sel.NoopFiles, target) {
+		out = append(out, fmt.Sprintf("%s is a changed file skipped as a semantic no-op (comments/formatting only)", target))
+	} else if slices.Contains(sel.Changed, target) {
 		out = append(out, fmt.Sprintf("%s is a changed file", target))
 	}
 	ws := make([]model.Widening, 0, len(sel.Widening))

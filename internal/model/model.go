@@ -193,6 +193,39 @@ type ScanResult struct {
 	Elixir *ElixirScan `json:"elixir,omitempty"`
 	// JVM is set by the JVM source scanner (.scala, .sc, .groovy files).
 	JVM *JVMScan `json:"jvm,omitempty"`
+	// JS is set by the JS/TS scanner when the file contains static import bindings or pure barrel re-exports.
+	JS *JSScan `json:"js,omitempty"`
+}
+
+// JSScan holds JS/TS export-barrel and named-import binding metadata extracted by the JS/TS scanner.
+type JSScan struct {
+	// PureBarrel is true when every top-level statement in the file is a static named re-export
+	// (`export { ... } from '...'` or `export type { ... } from '...'`), with no local executable statements,
+	// no side-effect imports, no `export *`, and no dynamic/require/mock calls.
+	PureBarrel bool `json:"pure_barrel,omitempty"`
+	// ReExports lists every named re-export in a PureBarrel file.
+	ReExports []JSReExport `json:"re_exports,omitempty"`
+	// Bindings lists per-statement static import/re-export binding requests (`import { A, B as C } from '...'`,
+	// `import type { T } from '...'`, `import * as ns from '...'`, side-effect `import '...'`, etc.).
+	Bindings []JSImportBinding `json:"bindings,omitempty"`
+}
+
+// JSReExport is one named re-export specifier inside a pure export barrel (`export { Local as Exported } from 'Spec'`).
+type JSReExport struct {
+	Exported string `json:"exported"`
+	Local    string `json:"local"`
+	Spec     string `json:"spec"`
+	TypeOnly bool   `json:"type_only,omitempty"`
+	Line     int    `json:"line,omitempty"`
+}
+
+// JSImportBinding describes the imported binding names of one static import or re-export statement.
+type JSImportBinding struct {
+	Spec     string   `json:"spec"`
+	Names    []string `json:"names,omitempty"`
+	TypeOnly bool     `json:"type_only,omitempty"`
+	Opaque   bool     `json:"opaque,omitempty"`
+	Line     int      `json:"line,omitempty"`
 }
 
 // ZigScan holds Zig-specific lexical facts besides imports/embeds/cIncludes.
@@ -436,6 +469,8 @@ type Selection struct {
 	Warnings  []Widening     `json:"warnings,omitempty"` // do not change the scope (case_mismatch, rule_rejected...)
 	AlwaysRun []string       `json:"always_run,omitempty"`
 	// Narrowed: widened units removed by the dynamic layer (docs/dynamic-layer.md); they are not in Tests.
-	Narrowed   []NarrowedTest `json:"narrowed,omitempty"`
+	Narrowed []NarrowedTest `json:"narrowed,omitempty"`
+	// NoopFiles: changed source/test files skipped as proven comment/formatting-only semantic no-ops.
+	NoopFiles  []string       `json:"noop_files,omitempty"`
 	IndexStats map[string]int `json:"index_stats,omitempty"`
 }
