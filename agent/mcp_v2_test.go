@@ -324,7 +324,7 @@ func TestRepoStatusTool(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(elixirOnly.Ecosystems) != 1 || elixirOnly.Ecosystems[0].Eco != "elixir" || len(elixirOnly.Dynamic) != 0 {
+		if len(elixirOnly.Ecosystems) != 1 || elixirOnly.Ecosystems[0].Eco != "elixir" || len(elixirOnly.Dynamic) != 1 || elixirOnly.Dynamic[0].Eco != "elixir" {
 			t.Fatalf("elixir filter = %+v", elixirOnly)
 		}
 		if _, err := tools.RepoStatus(ctx, RepoStatusInput{Eco: "cobol"}); err == nil {

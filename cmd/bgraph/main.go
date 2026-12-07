@@ -45,25 +45,26 @@ func main() {
 const usage = `bgraph - select affected tests from the file-level import graph (fail-closed)
 
 Usage:
-  bgraph affected   [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--order alpha|fail-fast] [--json] [--failed ID,...] [--skip-noop] [--dynamic[=false]] [--reuse-passed] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
-  bgraph explain    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--skip-noop] [--dynamic[=false]] [--reuse-passed] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] <test|file>
+  bgraph affected   [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--order alpha|fail-fast] [--json] [--failed ID,...] [--skip-noop] [--dynamic[=false]] [--reuse-passed] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env]
+  bgraph explain    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--skip-noop] [--dynamic[=false]] [--reuse-passed] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env] <test|file>
   bgraph unresolved [--root DIR] [--state-dir DIR] [--rev REF] [--class unknown|dynamic|ambiguous|uncertain_scan] [--json]
-  bgraph command    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--order alpha|fail-fast] [--failed ID,...] [--full-threshold RATIO] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--rust-runner auto|cargo|nextest] [--no-runner-args] [--strip-coverage[=false]] [--shard I/N | --matrix-json [--max-shards K] [--min-units-per-shard M]] [--json] [--skip-noop] [--dynamic[=false]] [--reuse-passed] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
-  bgraph impact     [--root DIR] [--state-dir DIR] [--rev REF] [--status M|A|D] [--order alpha|fail-fast] [--json] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] <file> [<file> ...]
+  bgraph command    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--order alpha|fail-fast] [--failed ID,...] [--full-threshold RATIO] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--rust-runner auto|cargo|nextest] [--no-runner-args] [--strip-coverage[=false]] [--shard I/N | --matrix-json [--max-shards K] [--min-units-per-shard M]] [--json] [--skip-noop] [--dynamic[=false]] [--reuse-passed] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env]
+  bgraph impact     [--root DIR] [--state-dir DIR] [--rev REF] [--status M|A|D] [--order alpha|fail-fast] [--json] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env] <file> [<file> ...]
   bgraph dependents [--root DIR] [--state-dir DIR] [--rev REF] [--json] <file> [<file> ...]
   bgraph index      [--root DIR] [--state-dir DIR] [--rev REF] [--json]
-  bgraph mcp        [--root DIR] [--state-dir DIR] [--text-only] [--ops-log FILE] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] (MCP server on stdio)
+  bgraph mcp        [--root DIR] [--state-dir DIR] [--remote[=ADDR]] [--local-fallback] [--text-only] [--ops-log FILE] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env] (MCP server on stdio)
+  bgraph serve      [--root DIR] [--state-dir DIR] [--addr ADDR] [--idle D] [--status|--stop] [--json] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env]
   bgraph agent install   [--root DIR] [--target auto|claude|agents|claude,agents] [--skill] [--hook] [--mcp[=auto|all|claude,cursor,vscode,codex]] [--mcp-target auto|all|claude,cursor,vscode,codex] [--json]
   bgraph agent uninstall [--root DIR] [--json]
   bgraph agent hook      (PostToolUse hook of Claude Code and Codex, reads stdin)
-  bgraph audit      --results FILE [--results FILE ...] [--format auto|junit|trx|jest-json|playwright-json|go-json] [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--log FILE] [--strict] [--record-results] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env]
+  bgraph audit      --results FILE [--results FILE ...] [--format auto|junit|trx|jest-json|playwright-json|go-json] [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--log FILE] [--strict] [--record-results] [--skip-noop] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env]
   bgraph audit      --summary --log FILE [--json | --markdown] [--gate SPEC]
-  bgraph record     [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust|dart] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--units GLOB] [--shard I/N] [--jobs N] [--timeout D] [--allow-dirty] [--resume] [--out FILE] [--build-args ARGS] [--keep-logs] [--quiet] [--json]
+  bgraph record     [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust|dart|elixir] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env] [--units GLOB] [--shard I/N] [--jobs N] [--timeout D] [--allow-dirty] [--resume] [--out FILE] [--build-args ARGS] [--keep-logs] [--quiet] [--json]
   bgraph dynamic import [--root DIR] [--state-dir DIR] FILE
   bgraph dynamic merge  -o OUT [--json] FILE [FILE ...]
-  bgraph dynamic status [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust|dart] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--json]
+  bgraph dynamic status [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust|dart|elixir] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env] [--json]
   bgraph update     [--check] [--version VERSION] [--force]
-  bgraph doctor     [--root DIR] [--state-dir DIR] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--json]
+  bgraph doctor     [--root DIR] [--state-dir DIR] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--elixir EXE] [--trust-native-env] [--json]
   bgraph init       [--root DIR] [--state-dir DIR] [--write] [--force] [--agent] [--json]
   bgraph version | --version | help
 `
@@ -84,6 +85,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "mcp":
 		return runMCP(rest, stderr)
+	case "serve":
+		return runServe(rest, stdout, stderr)
 	case "audit":
 		return runAudit(rest, stdout, stderr)
 	case "record":
@@ -110,7 +113,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
 	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
-	var base, head, rev, failed, class, order, listDir, buildDir, buildConfig, rustRunner, shardSpec, python, nodeExe, rubyExe, phpExe, goExe, cargoExe, dartExe, flutterExe string
+	var base, head, rev, failed, class, order, listDir, buildDir, buildConfig, rustRunner, shardSpec, python, nodeExe, rubyExe, phpExe, goExe, cargoExe, dartExe, flutterExe, elixirExe string
 	var fullThreshold float64
 	var asJSON, noRunnerArgs, matrixJSON, reusePassed bool
 	var maxShards, minUnitsPerShard int
@@ -130,6 +133,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fs.StringVar(&cargoExe, "cargo", "", "cargo command of the dynamic layer (overrides bgraph.toml [dynamic_layer] cargo)")
 		fs.StringVar(&dartExe, "dart", "", "dart executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] dart)")
 		fs.StringVar(&flutterExe, "flutter", "", "flutter executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] flutter)")
+		fs.StringVar(&elixirExe, "elixir", "", "elixir executable of the dynamic layer (overrides bgraph.toml [dynamic_layer] elixir)")
 		fs.BoolVar(&trust, "trust-native-env", false, "as bgraph.toml [dynamic_layer] trust_native_env = true")
 	}
 	switch cmd {
@@ -223,7 +227,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ctx := context.Background()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: python, Node: nodeExe, Ruby: rubyExe, PHP: phpExe, Go: goExe, Cargo: cargoExe, Dart: dartExe, Flutter: flutterExe, TrustNativeEnv: trust})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: python, Node: nodeExe, Ruby: rubyExe, PHP: phpExe, Go: goExe, Cargo: cargoExe, Dart: dartExe, Flutter: flutterExe, Elixir: elixirExe, TrustNativeEnv: trust})
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1

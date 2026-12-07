@@ -17,6 +17,7 @@ import (
 
 	"github.com/qxbao/bgraph/internal/audit"
 	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
+	"github.com/qxbao/bgraph/internal/dynamic/elixirdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
 	"github.com/qxbao/bgraph/internal/dynamic/nodedyn"
 	"github.com/qxbao/bgraph/internal/dynamic/phpdyn"
@@ -86,6 +87,8 @@ type Options struct {
 	Dart string
 	// Flutter: flutter executable of the dynamic layer (docs/dynamic-layer.md §14), overriding bgraph.toml [dynamic_layer] flutter.
 	Flutter string
+	// Elixir: elixir executable of the dynamic layer, overriding bgraph.toml [dynamic_layer] elixir.
+	Elixir string
 	// RunnerArgs: arguments the caller adds to a test runner's command (-tags dev, -m "not slow"...), by runner ("go", "pytest",
 	// "jest"...) or "<runner>@<project directory>" (a project of a monorepo; wins over "<runner>"). They replace bgraph.toml
 	// [runner_args] entries with the same key. The dynamic layer records with them and uses a record only when they still match
@@ -120,6 +123,8 @@ type Index struct {
 	// resCache is the lazily opened TASTING verifying-trace result cache (<stateDir>/results.sqlite).
 	resCacheMu sync.Mutex
 	resCache   *resultcache.Store
+	// elixirProbes caches the Elixir/OTP toolchain probe.
+	elixirProbes elixirdyn.ProbeCache
 }
 
 // Open opens the repo containing root.
@@ -241,7 +246,7 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 	}
 	in.Base = base
 	if ch.Worktree || ch.Head == "" {
-		change, wt, err := ix.memo.snapshot(ctx, ix.repo, base)
+		change, wt, err := ix.memo.snapshotWithExcludes(ctx, ix.repo, base, ix.diskIndexExcludes())
 		if err != nil {
 			return Selection{}, err
 		}
@@ -386,6 +391,70 @@ func (ix *Index) loadRules(t tree.Tree) (rf *rules.File, key string, err error) 
 	}
 	rf, err = rules.Parse(rules.FileName, b)
 	return rf, string(b), err
+}
+
+// diskIndexExcludes reads explicit [index] exclude patterns from <repoRoot>/bgraph.toml on disk for accelerating
+// `git status --untracked-files=all` on working-tree snapshots. Returns nil on missing or invalid bgraph.toml (fail-closed),
+// and skips any pattern that could match bgraph.toml or overlap a [[rule]]/[[generated]]/[[config]]/[[dynamic]] declaration.
+func (ix *Index) diskIndexExcludes() []string {
+	b, err := os.ReadFile(filepath.Join(ix.repo.Root, rules.FileName))
+	if err != nil {
+		return nil
+	}
+	rf, err := rules.Parse(rules.FileName, b)
+	if err != nil || !rf.HasExclude() {
+		return nil
+	}
+	var guarded []*glob.Pattern
+	addPat := func(raw string) {
+		if p, err := glob.Compile(raw); err == nil {
+			guarded = append(guarded, p)
+		}
+	}
+	for _, r := range rf.Rules {
+		guarded = append(guarded, r.Paths...)
+	}
+	for _, g := range rf.Generated {
+		guarded = append(guarded, g.Outputs...)
+		guarded = append(guarded, g.Sources...)
+	}
+	for _, c := range rf.Configs {
+		addPat(c.File)
+		for _, s := range c.Sources {
+			addPat(s)
+		}
+	}
+	for _, d := range rf.Dynamics {
+		addPat(d.File)
+		guarded = append(guarded, d.Loads...)
+	}
+	var out []string
+	for i, raw := range rf.Index.RawExclude {
+		if i >= len(rf.Index.Exclude) {
+			break
+		}
+		ep := rf.Index.Exclude[i]
+		if ep.Match(rules.FileName) {
+			continue
+		}
+		epPrefix := ep.StaticPrefix()
+		if epPrefix == "" && len(guarded) > 0 {
+			continue
+		}
+		overlaps := false
+		for _, gp := range guarded {
+			gpPrefix := gp.StaticPrefix()
+			if gpPrefix == "" || epPrefix == gpPrefix ||
+				strings.HasPrefix(epPrefix, gpPrefix+"/") || strings.HasPrefix(gpPrefix, epPrefix+"/") {
+				overlaps = true
+				break
+			}
+		}
+		if !overlaps {
+			out = append(out, raw)
+		}
+	}
+	return out
 }
 
 // localRules: f is a bgraph.toml at the repository root that git does not track (untracked, not ignored). It is a local

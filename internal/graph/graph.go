@@ -282,6 +282,84 @@ func (g *Graph) IsNode(p string) bool {
 // link) is itself a test or has dependents: an alias nobody uses does not make p used.
 func (g *Graph) HasDependents(p string) bool { return g.hasDependents(p, map[string]bool{p: true}) }
 
+// HasNonContractDependents reports whether p has an incoming edge (direct or glob) other than EdgeContract.
+func (g *Graph) HasNonContractDependents(p string) bool {
+	return g.hasNonContractDependents(p, map[string]bool{p: true})
+}
+
+// HasNonTestOwner reports whether p has a non-contract build/module/source owner edge (as opposed to a test
+// fixture reader edge from a RoleTest file or a test unit node in testNodes).
+func (g *Graph) HasNonTestOwner(p string, testNodes map[string]bool) bool {
+	return g.hasNonTestOwner(p, testNodes, map[string]bool{p: true})
+}
+
+func (g *Graph) hasNonTestOwner(p string, testNodes map[string]bool, seen map[string]bool) bool {
+	isOwner := func(e model.Edge) bool {
+		if e.Kind == model.EdgeContract {
+			return false
+		}
+		if e.Kind == model.EdgeImplicit {
+			// Ecosystem-owned directory/module/package implicit edge (e.g. <maven:core>, <golib:m/schema>).
+			return true
+		}
+		return g.roles[e.From] != model.RoleTest && !testNodes[e.From]
+	}
+	for _, e := range g.rev[p] {
+		if e.Kind == model.EdgeContract {
+			continue
+		}
+		if e.Kind == model.EdgeSymlink {
+			if seen[e.From] {
+				continue
+			}
+			seen[e.From] = true
+			if g.hasNonTestOwner(e.From, testNodes, seen) {
+				return true
+			}
+			continue
+		}
+		if isOwner(e) {
+			return true
+		}
+	}
+	found := false
+	g.candidates(p, func(pe patternEdge) bool {
+		if pe.edge.From != p && pe.pat.Match(p) && isOwner(pe.edge) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func (g *Graph) hasNonContractDependents(p string, seen map[string]bool) bool {
+	for _, e := range g.rev[p] {
+		if e.Kind == model.EdgeContract {
+			continue
+		}
+		if e.Kind != model.EdgeSymlink {
+			return true
+		}
+		if seen[e.From] {
+			continue
+		}
+		seen[e.From] = true
+		if g.roles[e.From] == model.RoleTest || g.hasNonContractDependents(e.From, seen) {
+			return true
+		}
+	}
+	found := false
+	g.candidates(p, func(pe patternEdge) bool {
+		if pe.edge.Kind != model.EdgeContract && pe.edge.From != p && pe.pat.Match(p) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 func (g *Graph) hasDependents(p string, seen map[string]bool) bool {
 	for _, e := range g.rev[p] {
 		if e.Kind != model.EdgeSymlink {

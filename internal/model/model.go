@@ -67,6 +67,9 @@ const (
 	ReasonRuleRejected    = "rule_rejected"  // an affects="none" rule matched a file that is a graph node: ignored (warning only, no widening)
 	// ReasonDynamicSkipped (warnings only): the dynamic layer is enabled but did not narrow this selection; Detail says why.
 	ReasonDynamicSkipped = "dynamic_skipped"
+	// ReasonSchemaContractWidened: a polyglot schema/contract spec (.proto, OpenAPI, .graphql, SQL migration)
+	// failed to parse, contained a dynamic/unresolved contract reference, or changed an unmatched contract symbol.
+	ReasonSchemaContractWidened = "schema_contract_widened"
 )
 
 // Widening records one widening. Path is the file that caused it; Scope is the widened scope (package/project directory; empty when Tier=full).
@@ -342,6 +345,8 @@ const (
 	EdgeMock        EdgeKind = "mock"
 	// EdgeSymlink: From is a path that reads To through a symbolic link (a file link, or a file under a directory link).
 	EdgeSymlink EdgeKind = "symlink"
+	// EdgeContract: From depends on To through a polyglot schema/contract bridge (.proto, OpenAPI, .graphql, SQL).
+	EdgeContract EdgeKind = "contract"
 )
 
 // Provenance is where an edge came from.

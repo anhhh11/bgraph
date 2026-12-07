@@ -162,21 +162,29 @@ func (m *memo) revParse(ctx context.Context, r *gitx.Repo, rev string) (string, 
 }
 
 func (m *memo) snapshot(ctx context.Context, r *gitx.Repo, base string) (gitx.Change, *gitx.WorkTree, error) {
+	return m.snapshotWithExcludes(ctx, r, base, nil)
+}
+
+func (m *memo) snapshotWithExcludes(ctx context.Context, r *gitx.Repo, base string, excludeGlobs []string) (gitx.Change, *gitx.WorkTree, error) {
+	key := base
+	if len(excludeGlobs) > 0 {
+		key = base + "\x00" + strings.Join(excludeGlobs, "\x00")
+	}
 	m.mu.Lock()
-	snap := m.wtSnaps[base]
+	snap := m.wtSnaps[key]
 	m.mu.Unlock()
 	if snap != nil && snap.probe != nil && snap.probe.Fresh(time.Now()) {
 		return snap.change, snap.wt, nil
 	}
 	capturedAt := time.Now()
-	ch, wt, err := r.Snapshot(ctx, base)
+	ch, wt, err := r.SnapshotWithExcludes(ctx, base, excludeGlobs)
 	if err != nil {
 		return gitx.Change{}, nil, err
 	}
 	probe := r.CaptureWorkTreeProbe(wt, ch, capturedAt)
 	if probe == nil {
 		m.mu.Lock()
-		delete(m.wtSnaps, base)
+		delete(m.wtSnaps, key)
 		m.wtByPtr = nil
 		m.mu.Unlock()
 		return ch, wt, nil
@@ -190,7 +198,7 @@ func (m *memo) snapshot(ctx context.Context, r *gitx.Repo, base string) (gitx.Ch
 	}
 	var existing []snapProbe
 	for k, s := range m.wtSnaps {
-		if k != base && s != nil {
+		if k != key && s != nil {
 			existing = append(existing, snapProbe{key: k, probe: s.probe})
 		}
 	}
@@ -217,7 +225,7 @@ func (m *memo) snapshot(ctx context.Context, r *gitx.Repo, base string) (gitx.Ch
 	if m.wtSnaps == nil {
 		m.wtSnaps = map[string]*wtSnapshot{}
 	}
-	m.wtSnaps[base] = &wtSnapshot{base: base, change: ch, wt: wt, probe: probe}
+	m.wtSnaps[key] = &wtSnapshot{base: base, change: ch, wt: wt, probe: probe}
 	return ch, wt, nil
 }
 

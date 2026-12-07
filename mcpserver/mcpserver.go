@@ -48,6 +48,11 @@ type OpsRecord struct {
 	IsError         bool    `json:"is_error,omitempty"`
 }
 
+// ToolCaller dispatches MCP tool calls (implemented by *agent.Tools locally and by *daemon.Client / *daemon.FallbackCaller remotely).
+type ToolCaller interface {
+	Call(ctx context.Context, name string, args json.RawMessage) (agent.Result, error)
+}
+
 // New builds the MCP server for ix, with agent.Instructions as its instructions. It does not take ownership of ix: the caller
 // closes it.
 func New(ix *bgraph.Index, version string) (*mcp.Server, error) {
@@ -56,8 +61,18 @@ func New(ix *bgraph.Index, version string) (*mcp.Server, error) {
 
 // NewWithOptions builds the MCP server for ix with explicit wire and telemetry Options.
 func NewWithOptions(ix *bgraph.Index, version string, opt Options) (*mcp.Server, error) {
+	return NewWithCallerOptions(agent.NewTools(ix), version, opt)
+}
+
+// NewWithCaller builds the MCP server backed by caller (local *agent.Tools or a warm daemon proxy).
+func NewWithCaller(caller ToolCaller, version string) (*mcp.Server, error) {
+	return NewWithCallerOptions(caller, version, Options{})
+}
+
+// NewWithCallerOptions builds the MCP server backed by caller with explicit wire and telemetry Options.
+func NewWithCallerOptions(caller ToolCaller, version string, opt Options) (*mcp.Server, error) {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "bgraph", Version: version}, &mcp.ServerOptions{Instructions: agent.Instructions})
-	if err := AddToolsWithOptions(srv, agent.NewTools(ix), opt); err != nil {
+	if err := AddToolsWithCallerOptions(srv, caller, opt); err != nil {
 		return nil, err
 	}
 	return srv, nil
@@ -71,6 +86,16 @@ func AddTools(srv *mcp.Server, t *agent.Tools) error {
 
 // AddToolsWithOptions registers every agent tool of t on srv with explicit wire and telemetry Options.
 func AddToolsWithOptions(srv *mcp.Server, t *agent.Tools, opt Options) error {
+	return AddToolsWithCallerOptions(srv, t, opt)
+}
+
+// AddToolsWithCaller registers every agent tool on srv using caller to execute calls.
+func AddToolsWithCaller(srv *mcp.Server, caller ToolCaller) error {
+	return AddToolsWithCallerOptions(srv, caller, Options{})
+}
+
+// AddToolsWithCallerOptions registers every agent tool on srv using caller with explicit wire and telemetry Options.
+func AddToolsWithCallerOptions(srv *mcp.Server, caller ToolCaller, opt Options) error {
 	specs, err := agent.Specs()
 	if err != nil {
 		return err
@@ -111,7 +136,7 @@ func AddToolsWithOptions(srv *mcp.Server, t *agent.Tools, opt Options) error {
 				args = ensureDefaultTextOnly(args)
 			}
 			compact, budget := peekCallFlags(args)
-			res, err := t.Call(ctx, name, args)
+			res, err := caller.Call(ctx, name, args)
 			elapsedMs := math.Round(float64(time.Since(start).Microseconds())/10.0) / 100.0
 			if err != nil {
 				errText := err.Error()
@@ -221,7 +246,17 @@ func Run(ctx context.Context, ix *bgraph.Index, version string) error {
 
 // RunWithOptions serves ix on stdio with explicit wire and telemetry Options.
 func RunWithOptions(ctx context.Context, ix *bgraph.Index, version string, opt Options) error {
-	srv, err := NewWithOptions(ix, version, opt)
+	return RunWithCallerOptions(ctx, agent.NewTools(ix), version, opt)
+}
+
+// RunWithCaller serves caller on stdio until the client disconnects or ctx ends.
+func RunWithCaller(ctx context.Context, caller ToolCaller, version string) error {
+	return RunWithCallerOptions(ctx, caller, version, Options{})
+}
+
+// RunWithCallerOptions serves caller on stdio with explicit wire and telemetry Options.
+func RunWithCallerOptions(ctx context.Context, caller ToolCaller, version string, opt Options) error {
+	srv, err := NewWithCallerOptions(caller, version, opt)
 	if err != nil {
 		return err
 	}

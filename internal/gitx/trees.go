@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/qxbao/bgraph/internal/glob"
 	"github.com/qxbao/bgraph/internal/tree"
 )
 
@@ -109,7 +110,7 @@ type WorkTree struct {
 	subs []string
 }
 
-func buildWorkTree(root string, idx []indexEntry, ls lsFiles, diff []ChangedFile) *WorkTree {
+func buildWorkTree(root string, idx []indexEntry, ls lsFiles, diff []ChangedFile, excludedPats []*glob.Pattern) *WorkTree {
 	ents := make(map[string]*wtEntry, len(idx)+len(ls.untracked))
 	var subs []string
 	conflicted := map[string]bool{}
@@ -149,9 +150,42 @@ func buildWorkTree(root string, idx []indexEntry, ls lsFiles, diff []ChangedFile
 		}
 	}
 	// The working tree's mode wins over the index's (an unstaged file ↔ symlink type change): the diff against the base reports it.
+	// Also mark entries whose working-tree content differs from the index (zero new-OID in diff --raw) as dirty, so tracked
+	// modifications under [index] exclude pathspecs still hash fresh disk content.
 	for _, f := range diff {
-		if e, ok := ents[f.Path]; ok && (f.NewMode == "100644" || f.NewMode == "100755" || f.NewMode == tree.ModeSymlink) {
-			e.mode = f.NewMode
+		if e, ok := ents[f.Path]; ok {
+			if f.NewMode == "100644" || f.NewMode == "100755" || f.NewMode == tree.ModeSymlink {
+				e.mode = f.NewMode
+			}
+			if f.wtDirty && f.Status != 'D' {
+				e.dirty = true
+			}
+		}
+	}
+	// When git status skipped [index] exclude pathspecs, ensure any tracked index entry matching those
+	// globs still reflects working-tree deletions and lazily hashes disk content on Key() (even when
+	// base != HEAD caused git diff --raw to omit a file reverted to base content).
+	if len(excludedPats) > 0 {
+		for _, ie := range idx {
+			e, ok := ents[ie.path]
+			if !ok {
+				continue
+			}
+			matched := false
+			for _, gp := range excludedPats {
+				if gp.Match(ie.path) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			if lstatMissing(root, ie.path) {
+				delete(ents, ie.path)
+			} else {
+				e.dirty = true
+			}
 		}
 	}
 	for _, p := range ls.untracked {

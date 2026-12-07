@@ -154,6 +154,8 @@ var neutralFlags = map[string][]string{
 		"--chain-stack-traces", "--no-chain-stack-traces", "--fail-fast", "--timeout="},
 	"flutter": {"-r=", "--reporter=", "--file-reporter=", "-j=", "--concurrency=", "--color", "--no-color",
 		"--suppress-analytics", "--no-pub"},
+	"mix": {"--trace", "--color", "--no-color", "--slowest=", "--max-failures=", "--max-cases=",
+		"--seed=", "--formatter=", "--warnings-as-errors"},
 }
 
 // neutral reports whether argument a of runner run is a neutral flag, and whether it takes the next argument as its value.

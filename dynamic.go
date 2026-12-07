@@ -8,6 +8,7 @@ import (
 	"github.com/qxbao/bgraph/internal/dynamic"
 	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/dotnetdyn"
+	"github.com/qxbao/bgraph/internal/dynamic/elixirdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
 	"github.com/qxbao/bgraph/internal/dynamic/jvmdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/nodedyn"
@@ -93,6 +94,9 @@ func (ix *Index) ecoEnv(ctx context.Context, eco string, rf *rules.File, t tree.
 	case dartdyn.Eco:
 		// Dart/Flutter records carry the environment of their package (its .dart_tool/package_config.json and runner): see dartUnitEnvs.
 		return "", dartdyn.CollectorID, errors.New("dart environments are per package")
+	case elixirdyn.Eco:
+		// Elixir records carry the portable environment of their Mix project (Elixir/OTP + mix.exs/mix.lock/config/*.exs): see elixirUnitEnvs.
+		return "", elixirdyn.CollectorID, errors.New("elixir environments are per project")
 	}
 	return "", "", errors.New("no dynamic layer for ecosystem " + eco)
 }
@@ -170,6 +174,10 @@ func (ix *Index) applyDynamic(ctx context.Context, ch Change, in selector.Input,
 		}
 		if eco == dartdyn.Eco {
 			sel = ix.applyDartTests(ctx, in, res, sel) // per-test-file Dart/Flutter layer (docs/dynamic-layer.md §14)
+			continue
+		}
+		if eco == elixirdyn.Eco {
+			sel = ix.applyElixirTests(ctx, in, res, sel) // per-test-file Elixir BEAM :cover layer
 			continue
 		}
 		candidate := false
