@@ -254,3 +254,17 @@ func TestBodyGuardLineShift(t *testing.T) {
 		t.Fatalf("approximate diff: shift=%v first=%d why=%q", shift, first, why)
 	}
 }
+
+// Comments the lexer drops but that change the language version or the coverage report refuse narrowing.
+func TestBodyGuardRefusesSemanticComments(t *testing.T) {
+	body := "int add(int a, int b) {\n  return a + b;\n}\n"
+	const want = "comment that carries semantics"
+	mustRefuse(t, "lib/sample.dart", body, "// @dart=2.12\n"+body, want)
+	mustRefuse(t, "lib/sample.dart", "// @dart=2.12\n"+body, body, want)
+	mustRefuse(t, "lib/sample.dart", "// @dart=2.12\n"+body, "// @dart = 2.19\n"+body, want)
+	mustRefuse(t, "lib/sample.dart", body, "int add(int a, int b) {\n  return a + b; // coverage:ignore-line\n}\n", want)
+	mustRefuse(t, "lib/sample.dart", "// coverage:ignore-file\n"+body, "// plain\n"+body, want)
+	// Unchanged markers and ordinary comment edits still pass.
+	mustGuard(t, "// @dart=2.12\n// note\n"+body, "// @dart=2.12\n// other note\n"+body)
+	mustGuard(t, "// @dart=2.12\n"+body, "//   @dart=2.12\n"+body)
+}
