@@ -242,14 +242,15 @@ func (ix *Index) ImpactPreview(ctx context.Context, opt ImpactOptions) (ImpactRe
 
 	rawEcos := Ecosystems(rf)
 	in := selector.Input{
-		Base:     "current",
-		Head:     "preview",
-		Changed:  selChanged,
-		BaseTree: analyzeBase,
-		HeadTree: headTree,
-		Scanner:  ix.cache,
-		Rules:    rf,
-		RulesErr: rerr,
+		Base:        "current",
+		Head:        "preview",
+		Changed:     selChanged,
+		BaseTree:    analyzeBase,
+		HeadTree:    headTree,
+		Scanner:     ix.cache,
+		Rules:       rf,
+		RulesErr:    rerr,
+		DisableNoop: true,
 	}
 	for _, e := range rawEcos {
 		me := memoEco{Ecosystem: e, m: &ix.memo, rules: rulesKey}
@@ -290,6 +291,8 @@ func (ix *Index) ImpactPreview(ctx context.Context, opt ImpactOptions) (ImpactRe
 		sel.Order = rules.OrderFailFast
 	}
 	ix.attachRunnerSetup(rf, &sel)
+	sel.ConfigStripCoverage = rf.StripCoverage()
+	ix.annotateKnownFlaky(&sel)
 
 	// Determine true TotalUnits and g.Unresolved even when selector.Run exited early on TierFull (e.g. Makefile / broken bgraph.toml).
 	totalUnits := sel.IndexStats["units"]

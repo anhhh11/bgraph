@@ -53,6 +53,9 @@ type Input struct {
 	Exclude []*glob.Pattern
 	// SkipNoop: enable the pure-Go fail-closed semantic no-op diff filter (same as Rules.SemanticNoop()).
 	SkipNoop bool
+	// DisableNoop: suppress semantic no-op filtering even when Rules.SemanticNoop() is enabled (used by ImpactPreview
+	// where simulated 'M' edits share identical BaseTree/HeadTree bytes and must evaluate full blast radius).
+	DisableNoop bool
 }
 
 type state struct {
@@ -300,7 +303,7 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	}
 	var ruleTargets []ruleTarget
 	noopSet := map[string]bool{}
-	skipNoop := in.SkipNoop || in.Rules.SemanticNoop()
+	skipNoop := !in.DisableNoop && (in.SkipNoop || in.Rules.SemanticNoop())
 	noopOpt := noop.Options{IgnoreLineShifts: in.Rules.IgnoreLineShifts()}
 	goSelfRead := map[string]bool{}
 

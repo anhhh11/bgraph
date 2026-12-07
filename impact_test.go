@@ -438,3 +438,30 @@ func TestImpactPreviewFullThresholdAndOutsideRepoPaths(t *testing.T) {
 		t.Fatalf("FullThreshold fallback did not promote ImpactPreview to fail-closed TierFull: %+v", resFull)
 	}
 }
+
+func TestImpactPreviewIgnoresSemanticNoop(t *testing.T) {
+	// Even when bgraph.toml enables [precision] semantic_noop = true (V5), ImpactPreview (V8) simulates a real
+	// hypothetical edit on 'M' files (where BaseTree and HeadTree have identical bytes) and must NOT skip them as no-ops!
+	root := initPolyglotRepo(t, map[string]string{
+		"bgraph.toml":   "[precision]\nsemantic_noop = true\n",
+		"package.json":  `{"name":"noop-impact","devDependencies":{"vitest":"^1.0.0"}}`,
+		"src/a.ts":      "export const a = 1\n",
+		"src/a.test.ts": "import { a } from './a'\nconsole.log(a)\n",
+		"src/b.test.ts": "console.log('b')\n",
+	})
+
+	ctx := context.Background()
+	ix, err := bgraph.Open(ctx, root, bgraph.Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+
+	res, err := ix.ImpactPreview(ctx, bgraph.ImpactOptions{Files: []string{"src/a.ts"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Scope != bgraph.TierGraph || res.SelectedTotal != 1 || len(res.Tests) != 1 || res.Tests[0].Unit != "src/a.test.ts" {
+		t.Fatalf("ImpactPreview was falsely suppressed by semantic_noop=true: %+v", res)
+	}
+}
