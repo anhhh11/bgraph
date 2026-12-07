@@ -48,6 +48,7 @@ type Cache struct {
 	links    map[string]string   // blob OID of a symbolic link → its target (see LinkTarget)
 	newLinks map[string]struct{} // links not yet written to the store
 	warnings []string
+	getCalls int // single-key store queries run by lookup (tests)
 	Hits     int
 	Misses   int
 }
@@ -169,14 +170,20 @@ func cacheKey(l, p, key string) string {
 	return ScannerVersion + ":" + l + ":" + strings.ToLower(path.Ext(p)) + ":" + key
 }
 
-// lookup searches memory, then the durable store. Does not touch Hits/Misses.
-func (c *Cache) lookup(ck string) (model.ScanResult, bool) {
+// lookup searches memory, then (if store) the durable store. Does not touch Hits/Misses.
+func (c *Cache) lookup(ck string, store bool) (model.ScanResult, bool) {
 	c.mu.Lock()
 	if r, ok := c.m[ck]; ok {
 		c.mu.Unlock()
 		return r, true
 	}
 	stmt := c.get
+	if !store {
+		stmt = nil
+	}
+	if stmt != nil {
+		c.getCalls++
+	}
 	c.mu.Unlock()
 	if stmt == nil {
 		return model.ScanResult{}, false
@@ -203,7 +210,10 @@ func (c *Cache) lookup(ck string) (model.ScanResult, bool) {
 }
 
 // Scan scans file p of tree t.
-func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) {
+func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) { return c.scan(t, p, true) }
+
+// scan is Scan; store=false skips the durable store lookup, for keys a batch lookup already found missing there.
+func (c *Cache) scan(t tree.Tree, p string, store bool) (model.ScanResult, error) {
 	l := lang(p)
 	if l == "" {
 		return model.ScanResult{}, fmt.Errorf("no scanner for %s", p)
@@ -212,7 +222,7 @@ func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) {
 	ck := ""
 	if key != "" {
 		ck = cacheKey(l, p, key)
-		if r, ok := c.lookup(ck); ok {
+		if r, ok := c.lookup(ck, store); ok {
 			c.mu.Lock()
 			c.Hits++
 			c.mu.Unlock()
@@ -334,6 +344,7 @@ func (c *Cache) Prefetch(ctx context.Context, t tree.Tree, paths []string, worke
 				continue
 			}
 			if _, dup := seenMiss[it.ck]; dup {
+				hits++ // same content as a miss scanned below: served from the cache once that scan is done
 				continue
 			}
 			seenMiss[it.ck] = struct{}{}
@@ -359,7 +370,8 @@ func (c *Cache) Prefetch(ctx context.Context, t tree.Tree, paths []string, worke
 				if ctx.Err() != nil {
 					continue
 				}
-				_, _ = c.Scan(t, p) // read errors are left for a later Scan to report
+				// Every miss was looked up in the store by lookupBatch above (or there is no store): skip the per-key query.
+				_, _ = c.scan(t, p, false) // read errors are left for a later Scan to report
 			}
 		}()
 	}

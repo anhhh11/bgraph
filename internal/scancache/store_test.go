@@ -423,7 +423,7 @@ func BenchmarkLoadStrategy(b *testing.B) {
 					b.Fatal(got, err)
 				}
 				for _, k := range keys {
-					if _, ok := c.lookup(k); !ok {
+					if _, ok := c.lookup(k, true); !ok {
 						b.Fatal("miss")
 					}
 				}
@@ -434,7 +434,7 @@ func BenchmarkLoadStrategy(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				c, _ := Open(dir)
 				for _, k := range keys {
-					if _, ok := c.lookup(k); !ok {
+					if _, ok := c.lookup(k, true); !ok {
 						b.Fatal("miss")
 					}
 				}
@@ -449,7 +449,7 @@ func BenchmarkLoadStrategy(b *testing.B) {
 					c, _ := Open(dir)
 					_, _ = c.loadAll()
 					for _, k := range sub {
-						c.lookup(k)
+						c.lookup(k, true)
 					}
 					c.Close()
 				}
@@ -458,7 +458,7 @@ func BenchmarkLoadStrategy(b *testing.B) {
 				for i := 0; i < b.N; i++ {
 					c, _ := Open(dir)
 					for _, k := range sub {
-						c.lookup(k)
+						c.lookup(k, true)
 					}
 					c.Close()
 				}
@@ -628,4 +628,48 @@ func TestPrefetchBatchSQLite(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// TestPrefetchDuplicateContentCountsHits: files with the same content (same cache key) are scanned once; the other copies
+// count as hits, as they did when each copy went through Scan.
+func TestPrefetchDuplicateContentCountsHits(t *testing.T) {
+	tr := tree.NewMapTree(map[string]string{
+		"src/a.ts": "import x from './x'\n",
+		"src/b.ts": "import x from './x'\n",
+		"src/c.ts": "import x from './x'\n",
+	})
+	c := New()
+	if err := c.Prefetch(context.Background(), tr, []string{"src/a.ts", "src/b.ts", "src/c.ts"}, 4); err != nil {
+		t.Fatal(err)
+	}
+	if c.Misses != 1 || c.Hits != 2 {
+		t.Fatalf("misses=%d hits=%d, want 1 and 2", c.Misses, c.Hits)
+	}
+}
+
+// TestPrefetchColdSkipsPerKeyStoreLookups: on a cold store, the batch lookup already found every key missing, so the
+// Prefetch workers scan the files without a single-key store query each.
+func TestPrefetchColdSkipsPerKeyStoreLookups(t *testing.T) {
+	tr, paths := synthTree(50)
+	c, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Prefetch(context.Background(), tr, paths, 8); err != nil {
+		t.Fatal(err)
+	}
+	if c.Misses != 50 {
+		t.Fatalf("misses=%d, want 50", c.Misses)
+	}
+	if c.getCalls != 0 {
+		t.Fatalf("Prefetch ran %d single-key store queries after its batch lookup, want 0", c.getCalls)
+	}
+	// Scan of a file not prefetched still asks the store.
+	if _, err := c.Scan(tree.NewMapTree(map[string]string{"z/new.ts": "export const z = 1\n"}), "z/new.ts"); err != nil {
+		t.Fatal(err)
+	}
+	if c.getCalls != 1 {
+		t.Fatalf("Scan of an unknown key: getCalls=%d, want 1", c.getCalls)
+	}
 }
