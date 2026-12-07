@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -21,12 +22,12 @@ type xmlCase struct {
 	Class         string       `xml:"class,attr"`
 	File          string       `xml:"file,attr"`
 	Time          string       `xml:"time,attr"`
-	Skipped       []struct{}   `xml:"skipped"`
 	Failures      []xmlProblem `xml:"failure"`
 	Errors        []xmlProblem `xml:"error"`
+	Skipped       []xmlProblem `xml:"skipped"`
 	FlakyFailures []xmlProblem `xml:"flakyFailure"`
-	RerunFailures []xmlProblem `xml:"rerunFailure"`
 	FlakyErrors   []xmlProblem `xml:"flakyError"`
+	RerunFailures []xmlProblem `xml:"rerunFailure"`
 	RerunErrors   []xmlProblem `xml:"rerunError"`
 }
 
@@ -66,6 +67,7 @@ func walkSuite(s xmlSuite, r *Result) {
 		// (a deterministic failure, never flaky).
 		hasExplicitFlaky := len(c.FlakyFailures)+len(c.FlakyErrors) > 0
 		hasRerunTag := len(c.RerunFailures)+len(c.RerunErrors) > 0
+		probs := append(append([]xmlProblem(nil), c.Failures...), c.Errors...)
 		name := c.Name
 		if c.Classname != "" && c.Name != "" {
 			name = c.Classname + " > " + c.Name
@@ -79,9 +81,11 @@ func walkSuite(s xmlSuite, r *Result) {
 		}
 		cands := nonEmpty(c.File, s.File, c.Classname, s.Name)
 
-		probs := append(append([]xmlProblem(nil), c.Failures...), c.Errors...)
 		if len(probs) == 0 {
-			if hasExplicitFlaky || hasRerunTag {
+			// Classify flaky-retried and skipped cases explicitly so result caching poisons flaky units and excludes partial/skipped units.
+			flakyProbs := slices.Concat(c.FlakyFailures, c.FlakyErrors, c.RerunFailures, c.RerunErrors)
+			switch {
+			case hasExplicitFlaky || hasRerunTag || len(flakyProbs) > 0:
 				r.Cases = append(r.Cases, TestCase{
 					Test:        name,
 					Outcome:     OutcomeFlaked,
@@ -91,7 +95,37 @@ func walkSuite(s xmlSuite, r *Result) {
 					Suite:       s.Name,
 					Case:        c.Name,
 				})
-			} else if len(c.Skipped) == 0 {
+				msg := ""
+				if len(flakyProbs) > 0 {
+					msg = flakyProbs[0].Message
+					if msg == "" {
+						msg = flakyProbs[0].Text
+					}
+				}
+				r.Flaky = append(r.Flaky, Failure{
+					Test:        name,
+					Message:     clip(msg),
+					Candidates:  cands,
+					Classname:   cls,
+					Suite:       s.Name,
+					Case:        c.Name,
+					Flaky:       true,
+					DurationSec: dur,
+				})
+			case len(c.Skipped) > 0:
+				msg := c.Skipped[0].Message
+				if msg == "" {
+					msg = c.Skipped[0].Text
+				}
+				r.Skipped = append(r.Skipped, Failure{
+					Test:       name,
+					Message:    clip(msg),
+					Candidates: cands,
+					Classname:  cls,
+					Suite:      s.Name,
+					Case:       c.Name,
+				})
+			default:
 				r.Cases = append(r.Cases, TestCase{
 					Test:        name,
 					Outcome:     OutcomePass,
@@ -100,6 +134,14 @@ func walkSuite(s xmlSuite, r *Result) {
 					Classname:   cls,
 					Suite:       s.Name,
 					Case:        c.Name,
+				})
+				r.Passed = append(r.Passed, PassedCase{
+					Test:       name,
+					Candidates: cands,
+					Classname:  cls,
+					Suite:      s.Name,
+					Case:       c.Name,
+					DurationMs: parseSecondsMs(c.Time),
 				})
 			}
 			continue // passed (or flaked-then-passed) or skipped
@@ -156,6 +198,18 @@ func walkSuite(s xmlSuite, r *Result) {
 		}
 		walkSuite(sub, r)
 	}
+}
+
+func parseSecondsMs(s string) int64 {
+	s = strings.TrimSpace(strings.ReplaceAll(s, ",", ""))
+	if s == "" {
+		return 0
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	return int64(math.Round(v * 1000))
 }
 
 func nonEmpty(ss ...string) []string {

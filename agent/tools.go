@@ -150,6 +150,7 @@ type AffectedInput struct {
 	Order            string   `json:"order,omitempty" jsonschema:"test ordering: alpha (default) or fail_fast (previously_failed and 1-hop RTP_add before widened suites)"`
 	Limit            int      `json:"limit,omitempty" jsonschema:"cap for the changed/tests lists (default 200, max 5000)"`
 	Dynamic          *bool    `json:"dynamic,omitempty" jsonschema:"narrow widened tests with recorded dependencies (true) or never (false); default: bgraph.toml [dynamic_layer]"`
+	ReusePassed      bool     `json:"reuse_passed,omitempty" jsonschema:"elide precise units with a verified passing TASTING verifying-trace cache hit (opt-in, fail-closed)"`
 	Compact          bool     `json:"compact,omitempty" jsonschema:"omit per-test reasons/files arrays to save context tokens while keeping scope, widening, warnings and counts"`
 	BudgetTokens     int      `json:"budget_tokens,omitempty" jsonschema:"optional soft token budget: fairly trims non-fail-closed lists via waterFill while keeping scope, risk, widening and warnings complete"`
 	TextOnly         bool     `json:"text_only,omitempty" jsonschema:"omit duplicate structuredContent JSON on the MCP wire and return concise TextContent only"`
@@ -159,28 +160,30 @@ func (in AffectedInput) wantsTextOnly() bool { return in.TextOnly }
 
 // AffectedOutput is the structured result of affected_tests.
 type AffectedOutput struct {
-	Scope         bgraph.Tier           `json:"scope" jsonschema:"none|graph|package|module|full; full means run the whole suite"`
-	Risk          bgraph.ImpactRisk     `json:"risk,omitempty" jsonschema:"fail-closed risk tier: UNKNOWN, HIGH, MEDIUM or LOW"`
-	Order         string                `json:"order,omitempty"`
-	Base          string                `json:"base,omitempty"`
-	Head          string                `json:"head,omitempty"`
-	Changed       []string              `json:"changed"`
-	ChangedTotal  int                   `json:"changed_total"`
-	Tests         []SelectedTest        `json:"tests"`
-	TestsTotal    int                   `json:"tests_total"`
-	Widening      []bgraph.Widening     `json:"widening" jsonschema:"why the scope was widened; always present"`
-	WideningTotal int                   `json:"widening_total"`
-	Warnings      []bgraph.Widening     `json:"warnings" jsonschema:"problems that do not change the scope; always present"`
-	WarningsTotal int                   `json:"warnings_total"`
-	AlwaysRun     []string              `json:"always_run"`
-	Narrowed      []bgraph.NarrowedTest `json:"narrowed" jsonschema:"widened tests removed by the dynamic layer (recorded dependencies); always present"`
-	NarrowedTotal int                   `json:"narrowed_total"`
-	Notes         []string              `json:"notes"`
-	Truncated     bool                  `json:"truncated" jsonschema:"true when any list was cut; see the *_total counts"`
-	Limit         int                   `json:"limit"`
-	Compact       bool                  `json:"compact,omitempty"`
-	BudgetTokens  int                   `json:"budget_tokens,omitempty"`
-	textOnly      bool
+	Scope             bgraph.Tier           `json:"scope" jsonschema:"none|graph|package|module|full; full means run the whole suite"`
+	Risk              bgraph.ImpactRisk     `json:"risk,omitempty" jsonschema:"fail-closed risk tier: UNKNOWN, HIGH, MEDIUM or LOW"`
+	Order             string                `json:"order,omitempty"`
+	Base              string                `json:"base,omitempty"`
+	Head              string                `json:"head,omitempty"`
+	Changed           []string              `json:"changed"`
+	ChangedTotal      int                   `json:"changed_total"`
+	Tests             []SelectedTest        `json:"tests"`
+	TestsTotal        int                   `json:"tests_total"`
+	Widening          []bgraph.Widening     `json:"widening" jsonschema:"why the scope was widened; always present"`
+	WideningTotal     int                   `json:"widening_total"`
+	Warnings          []bgraph.Widening     `json:"warnings" jsonschema:"problems that do not change the scope; always present"`
+	WarningsTotal     int                   `json:"warnings_total"`
+	AlwaysRun         []string              `json:"always_run"`
+	Narrowed          []bgraph.NarrowedTest `json:"narrowed" jsonschema:"widened tests removed by the dynamic layer (recorded dependencies); always present"`
+	NarrowedTotal     int                   `json:"narrowed_total"`
+	CachedPassed      []bgraph.CachedTest   `json:"cached_passed,omitempty" jsonschema:"precise tests elided by the opt-in verifying-trace result cache"`
+	CachedPassedTotal int                   `json:"cached_passed_total,omitempty"`
+	Notes             []string              `json:"notes"`
+	Truncated         bool                  `json:"truncated" jsonschema:"true when any list was cut; see the *_total counts"`
+	Limit             int                   `json:"limit"`
+	Compact           bool                  `json:"compact,omitempty"`
+	BudgetTokens      int                   `json:"budget_tokens,omitempty"`
+	textOnly          bool
 }
 
 // Affected selects the tests affected by the change between in.Base and in.Head.
@@ -190,7 +193,7 @@ func (t *Tools) Affected(ctx context.Context, in AffectedInput) (AffectedOutput,
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	sel, notes, err := t.selection(ctx, in.Base, in.Head, in.PreviouslyFailed, in.Exclude, in.Dynamic, in.Order)
+	sel, notes, err := t.selection(ctx, in.Base, in.Head, in.PreviouslyFailed, in.Exclude, in.Dynamic, in.Order, in.ReusePassed)
 	if err != nil {
 		return AffectedOutput{}, err
 	}
@@ -204,7 +207,7 @@ func (t *Tools) Affected(ctx context.Context, in AffectedInput) (AffectedOutput,
 
 // selection runs Select the way the CLI does, including the default base; a missing default base is a note, not an error
 // (Select then returns scope=full / no_base). Store warnings from ix.Warnings() are surfaced in notes.
-func (t *Tools) selection(ctx context.Context, base, head string, failed, exclude []string, dyn *bool, order string) (bgraph.Selection, []string, error) {
+func (t *Tools) selection(ctx context.Context, base, head string, failed, exclude []string, dyn *bool, order string, reusePassed bool) (bgraph.Selection, []string, error) {
 	notes := []string{}
 	if base == "" {
 		b, err := t.ix.DefaultBase(ctx)
@@ -226,12 +229,14 @@ func (t *Tools) selection(ctx context.Context, base, head string, failed, exclud
 		Worktree:         head == "",
 		PreviouslyFailed: failed,
 		Dynamic:          mode,
+		ReusePassed:      reusePassed,
 		Exclude:          exclude,
 		Order:            order,
 	})
 	if err != nil {
 		return sel, notes, err
 	}
+	notes = append(notes, sel.Notes...)
 	return sel, appendWarnings(notes, t.ix.Warnings()), nil
 }
 
@@ -258,7 +263,7 @@ func affectedOutput(sel bgraph.Selection, notes []string, limit int, compact boo
 		risk = bgraph.RiskLow
 	}
 	out := AffectedOutput{Scope: sel.Scope, Risk: risk, Order: sel.Order, Base: sel.Base, Head: sel.Head, Notes: nonNil(notes), Limit: limit, Compact: compact}
-	var t1, t2, t3, t4, t5 bool
+	var t1, t2, t3, t4, t5, t6 bool
 	out.Changed, out.ChangedTotal, t1 = capList(sel.Changed, limit)
 	out.TestsTotal = len(sel.Tests)
 	cappedTests, t2 := waterFillSlice(sel.Tests, selectedTestProjectBucket, limit)
@@ -266,8 +271,11 @@ func affectedOutput(sel bgraph.Selection, notes []string, limit int, compact boo
 	out.Widening, out.WideningTotal, t3 = capList(sel.Widening, failClosedLimit(limit))
 	out.Warnings, out.WarningsTotal, t4 = capList(sel.Warnings, failClosedLimit(limit))
 	out.Narrowed, out.NarrowedTotal, t5 = capList(sel.Narrowed, limit)
+	if len(sel.CachedPassed) > 0 {
+		out.CachedPassed, out.CachedPassedTotal, t6 = capList(sel.CachedPassed, limit)
+	}
 	out.AlwaysRun = nonNil(sel.AlwaysRun)
-	out.Truncated = t1 || t2 || t3 || t4 || t5
+	out.Truncated = t1 || t2 || t3 || t4 || t5 || t6
 	return out
 }
 
@@ -280,6 +288,7 @@ type TestCommandsInput struct {
 	Order            string   `json:"order,omitempty" jsonschema:"command and test ordering: alpha (default) or fail_fast (previously_failed and 1-hop RTP_add before widened suites)"`
 	Limit            int      `json:"limit,omitempty" jsonschema:"cap for the widening/warnings lists (default 200, max 5000); commands are never truncated"`
 	Dynamic          *bool    `json:"dynamic,omitempty" jsonschema:"narrow widened tests with recorded dependencies (true) or never (false); default: bgraph.toml [dynamic_layer]"`
+	ReusePassed      bool     `json:"reuse_passed,omitempty" jsonschema:"elide precise units with a verified passing TASTING verifying-trace cache hit (opt-in, fail-closed)"`
 	ListDir          string   `json:"list_dir,omitempty" jsonschema:"directory where long runner argument list files (@file / --test-list) may be written"`
 	FullThreshold    float64  `json:"full_threshold,omitempty" jsonschema:"ratio in [0, 1] above which selected/total units switches the plan to scope=full (0 = off)"`
 	BuildDir         string   `json:"build_dir,omitempty" jsonschema:"configured CTest or Meson build directory, relative to each project or absolute; default build"`
@@ -332,7 +341,7 @@ func (t *Tools) TestCommands(ctx context.Context, in TestCommandsInput) (TestCom
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	sel, notes, err := t.selection(ctx, in.Base, in.Head, in.PreviouslyFailed, in.Exclude, in.Dynamic, in.Order)
+	sel, notes, err := t.selection(ctx, in.Base, in.Head, in.PreviouslyFailed, in.Exclude, in.Dynamic, in.Order, in.ReusePassed)
 	if err != nil {
 		return TestCommandsOutput{}, err
 	}
@@ -451,28 +460,31 @@ type ExplainInput struct {
 	Exclude          []string `json:"exclude,omitempty" jsonschema:"repo-relative globs of non-test state files to drop from the change set when unreferenced"`
 	Limit            int      `json:"limit,omitempty" jsonschema:"cap for the explanation lines (default 200, max 5000)"`
 	// Dynamic: see AffectedInput.Dynamic.
-	Dynamic  *bool `json:"dynamic,omitempty" jsonschema:"narrow widened tests with recorded dependencies (true) or never (false); default: bgraph.toml [dynamic_layer]"`
-	TextOnly bool  `json:"text_only,omitempty" jsonschema:"omit duplicate structuredContent JSON on the MCP wire and return concise TextContent only"`
+	Dynamic     *bool `json:"dynamic,omitempty" jsonschema:"narrow widened tests with recorded dependencies (true) or never (false); default: bgraph.toml [dynamic_layer]"`
+	ReusePassed bool  `json:"reuse_passed,omitempty" jsonschema:"elide precise units with a verified passing TASTING verifying-trace cache hit (opt-in, fail-closed)"`
+	TextOnly    bool  `json:"text_only,omitempty" jsonschema:"omit duplicate structuredContent JSON on the MCP wire and return concise TextContent only"`
 }
 
 func (in ExplainInput) wantsTextOnly() bool { return in.TextOnly }
 
 // ExplainOutput is the structured result of explain_selection.
 type ExplainOutput struct {
-	Target        string                `json:"target"`
-	Scope         bgraph.Tier           `json:"scope"`
-	Lines         []string              `json:"lines" jsonschema:"the explanation, one line per element"`
-	LinesTotal    int                   `json:"lines_total"`
-	Widening      []bgraph.Widening     `json:"widening" jsonschema:"always present"`
-	WideningTotal int                   `json:"widening_total"`
-	Warnings      []bgraph.Widening     `json:"warnings" jsonschema:"always present"`
-	WarningsTotal int                   `json:"warnings_total"`
-	Narrowed      []bgraph.NarrowedTest `json:"narrowed" jsonschema:"widened tests removed by the dynamic layer (recorded dependencies); always present"`
-	NarrowedTotal int                   `json:"narrowed_total"`
-	Notes         []string              `json:"notes"`
-	Truncated     bool                  `json:"truncated"`
-	Limit         int                   `json:"limit"`
-	textOnly      bool
+	Target            string                `json:"target"`
+	Scope             bgraph.Tier           `json:"scope"`
+	Lines             []string              `json:"lines" jsonschema:"the explanation, one line per element"`
+	LinesTotal        int                   `json:"lines_total"`
+	Widening          []bgraph.Widening     `json:"widening" jsonschema:"always present"`
+	WideningTotal     int                   `json:"widening_total"`
+	Warnings          []bgraph.Widening     `json:"warnings" jsonschema:"always present"`
+	WarningsTotal     int                   `json:"warnings_total"`
+	Narrowed          []bgraph.NarrowedTest `json:"narrowed" jsonschema:"widened tests removed by the dynamic layer (recorded dependencies); always present"`
+	NarrowedTotal     int                   `json:"narrowed_total"`
+	CachedPassed      []bgraph.CachedTest   `json:"cached_passed,omitempty" jsonschema:"precise tests elided by the opt-in verifying-trace result cache"`
+	CachedPassedTotal int                   `json:"cached_passed_total,omitempty"`
+	Notes             []string              `json:"notes"`
+	Truncated         bool                  `json:"truncated"`
+	Limit             int                   `json:"limit"`
+	textOnly          bool
 }
 
 // Explain explains why a test unit is selected, or where a changed file leads.
@@ -482,18 +494,21 @@ func (t *Tools) Explain(ctx context.Context, in ExplainInput) (ExplainOutput, er
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	sel, notes, err := t.selection(ctx, in.Base, in.Head, in.PreviouslyFailed, in.Exclude, in.Dynamic, "")
+	sel, notes, err := t.selection(ctx, in.Base, in.Head, in.PreviouslyFailed, in.Exclude, in.Dynamic, "", in.ReusePassed)
 	if err != nil {
 		return ExplainOutput{}, err
 	}
 	limit := clampLimit(in.Limit)
 	out := ExplainOutput{Target: in.Target, Scope: sel.Scope, Notes: nonNil(notes), Limit: limit, textOnly: in.TextOnly}
-	var t1, t2, t3, t4 bool
+	var t1, t2, t3, t4, t5 bool
 	out.Lines, out.LinesTotal, t1 = capList(bgraph.Explain(sel, in.Target), limit)
 	out.Widening, out.WideningTotal, t2 = capList(sel.Widening, failClosedLimit(limit))
 	out.Warnings, out.WarningsTotal, t3 = capList(sel.Warnings, failClosedLimit(limit))
 	out.Narrowed, out.NarrowedTotal, t4 = capList(sel.Narrowed, limit)
-	out.Truncated = t1 || t2 || t3 || t4
+	if len(sel.CachedPassed) > 0 {
+		out.CachedPassed, out.CachedPassedTotal, t5 = capList(sel.CachedPassed, limit)
+	}
+	out.Truncated = t1 || t2 || t3 || t4 || t5
 	return out, nil
 }
 

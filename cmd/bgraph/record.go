@@ -36,6 +36,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	keepLogs := fs.Bool("keep-logs", false, "jvm: keep the collector logs (debugging)")
 	trust := fs.Bool("trust-native-env", false, "as bgraph.toml [dynamic_layer] trust_native_env = true")
 	units := fs.String("units", "", "only the test units (files) matching this glob")
+	shard := fs.String("shard", "", "record only shard I/N (1-based) of sorted test units per ecosystem (e.g. 1/4)")
 	jobs := fs.Int("jobs", 0, "units run in parallel (default: half the CPUs for Python, a quarter for Node; jvm and dotnet: parallel test JVMs or test hosts, default min(4, CPUs/2))")
 	timeout := fs.Duration("timeout", 10*time.Minute, "per-unit timeout (a unit that times out gets an incomplete record)")
 	allowDirty := fs.Bool("allow-dirty", false, "record a working tree that differs from HEAD")
@@ -53,6 +54,11 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "record: extra arguments: %v\n", fs.Args())
 		return 2
 	}
+	shardIdx, shardTotal, err := bgraph.ParseShard(*shard)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 2
+	}
 	// Ctrl+C cancels the recording: the records of the units that finished are stored (Index.Record) before exiting.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -63,7 +69,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	}
 	defer ix.Close()
 	opt := bgraph.RecordOptions{Eco: *ecoName, Units: *units, Jobs: *jobs, Timeout: *timeout, AllowDirty: *allowDirty, Out: *out,
-		BuildArgs: strings.Fields(*buildArgs), KeepLogs: *keepLogs, Resume: *resume}
+		BuildArgs: strings.Fields(*buildArgs), KeepLogs: *keepLogs, Resume: *resume, ShardIndex: shardIdx, ShardTotal: shardTotal}
 	if !*quiet {
 		opt.Progress = func(done, total int, r bgraph.DynamicRecord, elapsed time.Duration, tail string) {
 			state := "complete"
@@ -128,22 +134,29 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// runDynamic implements `bgraph dynamic import FILE` and `bgraph dynamic status`.
+// runDynamic implements `bgraph dynamic import FILE`, `bgraph dynamic merge FILE... -o OUT`, and `bgraph dynamic status`.
 func runDynamic(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: bgraph dynamic import [--root DIR] [--state-dir DIR] FILE | bgraph dynamic status [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust|dart] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--json]")
+		fmt.Fprintln(stderr, "usage: bgraph dynamic import [--root DIR] [--state-dir DIR] FILE | bgraph dynamic merge -o OUT [--json] FILE [FILE ...] | bgraph dynamic status [--root DIR] [--state-dir DIR] [--eco python|node|jvm|dotnet|ruby|php|go|rust|dart] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--cargo EXE] [--dart EXE] [--flutter EXE] [--trust-native-env] [--json]")
 		return 2
 	}
 	sub, rest := args[0], args[1:]
 	fs := flag.NewFlagSet("bgraph dynamic "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	root := fs.String("root", ".", "directory inside the repo")
-	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
+	var root, stateDir, outFile *string
 	var python, nodeExe, rubyExe, phpExe, goExe, cargoExe, dartExe, flutterExe, ecoName *string
 	var asJSON, trust *bool
 	switch sub {
 	case "import":
+		root = fs.String("root", ".", "directory inside the repo")
+		stateDir = fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
+	case "merge":
+		outFile = fs.String("o", "", "output JSONL file path for merged dynamic records (required)")
+		fs.StringVar(outFile, "out", "", "alias for -o")
+		asJSON = fs.Bool("json", false, "in JSON")
 	case "status":
+		root = fs.String("root", ".", "directory inside the repo")
+		stateDir = fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 		python = fs.String("python", "", "interpreter (overrides bgraph.toml [dynamic_layer] python)")
 		nodeExe = fs.String("node", "", "node executable (overrides bgraph.toml [dynamic_layer] node)")
 		rubyExe = fs.String("ruby", "", "ruby executable (overrides bgraph.toml [dynamic_layer] ruby)")
@@ -156,14 +169,42 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 		trust = fs.Bool("trust-native-env", false, "as bgraph.toml [dynamic_layer] trust_native_env = true")
 		asJSON = fs.Bool("json", false, "in JSON")
 	default:
-		fmt.Fprintf(stderr, "dynamic: unknown subcommand %q (import, status)\n", sub)
+		fmt.Fprintf(stderr, "dynamic: unknown subcommand %q (import, merge, status)\n", sub)
 		return 2
+	}
+	if sub == "merge" {
+		// Accept both `merge -o OUT FILE...` and `merge FILE... -o OUT`.
+		rest = reorderMergeArgs(rest)
 	}
 	if err := fs.Parse(rest); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
+	}
+	if sub == "merge" {
+		if *outFile == "" || fs.NArg() == 0 {
+			fmt.Fprintln(stderr, "usage: bgraph dynamic merge -o OUT [--json] FILE [FILE ...]")
+			return 2
+		}
+		n, warn, err := bgraph.MergeRecordFiles(fs.Args(), *outFile)
+		for _, w := range warn {
+			fmt.Fprintln(stderr, "warning:", w)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, "error:", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(stdout, stderr, struct {
+				Files    int      `json:"files"`
+				Records  int      `json:"records"`
+				Out      string   `json:"out"`
+				Warnings []string `json:"warnings,omitempty"`
+			}{Files: fs.NArg(), Records: n, Out: *outFile, Warnings: warn})
+		}
+		fmt.Fprintf(stdout, "merged %d records from %d files into %s\n", n, fs.NArg(), *outFile)
+		return 0
 	}
 	if (sub == "import" && fs.NArg() != 1) || (sub == "status" && fs.NArg() != 0) {
 		fmt.Fprintf(stderr, "dynamic %s: wrong arguments: %v\n", sub, fs.Args())
@@ -251,4 +292,32 @@ func printStatus(stdout io.Writer, st bgraph.DynamicStatus) {
 			fmt.Fprintf(stdout, "  %4d  %s\n", st.Reasons[k], k)
 		}
 	}
+}
+
+// reorderMergeArgs moves recognized flags (-o, --out, --json, -h, --help) ahead of positional FILE arguments so both
+// `bgraph dynamic merge -o OUT FILE...` and `bgraph dynamic merge FILE... -o OUT` work cleanly.
+func reorderMergeArgs(args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i:]...)
+			break
+		}
+		switch {
+		case a == "-o" || a == "--out":
+			flags = append(flags, a)
+			if i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		case strings.HasPrefix(a, "-o=") || strings.HasPrefix(a, "--out="),
+			a == "--json" || a == "-json" || strings.HasPrefix(a, "--json=") || strings.HasPrefix(a, "-json="),
+			a == "-h" || a == "--help" || a == "-help":
+			flags = append(flags, a)
+		default:
+			pos = append(pos, a)
+		}
+	}
+	return append(flags, pos...)
 }

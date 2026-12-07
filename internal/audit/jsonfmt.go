@@ -75,6 +75,9 @@ func parseJest(data []byte) (Result, error) {
 		failedHere := 0
 		var sumAssertDur float64
 		executedHere := 0
+		passedHere := 0
+		skippedHere := 0
+		var durMs int64
 		for _, a := range f.Assertions {
 			r.Total++
 			name := string(a.FullName)
@@ -85,9 +88,11 @@ func parseJest(data []byte) (Result, error) {
 			if a.Duration != nil && *a.Duration > 0 {
 				dur = *a.Duration / 1000.0
 				sumAssertDur += dur
+				durMs += int64(*a.Duration)
 			}
 			switch a.Status {
 			case "passed":
+				passedHere++
 				executedHere++
 				r.Cases = append(r.Cases, TestCase{Test: name, Outcome: OutcomePass, DurationSec: dur, Candidates: nonEmpty(f.Name)})
 			case "failed":
@@ -99,6 +104,14 @@ func parseJest(data []byte) (Result, error) {
 				}
 				r.Cases = append(r.Cases, TestCase{Test: name, Outcome: OutcomeFail, DurationSec: dur, Candidates: nonEmpty(f.Name)})
 				add(f.Name, name, msg, dur)
+			default:
+				// pending, skipped, todo, disabled, or any other non-passed assertion status
+				skippedHere++
+				r.Skipped = append(r.Skipped, Failure{
+					Test:       firstNonEmpty(name, f.Name, "(skipped test)"),
+					Message:    clip(a.Status),
+					Candidates: nonEmpty(f.Name),
+				})
 			}
 		}
 		fileDur := 0.0
@@ -116,6 +129,21 @@ func parseJest(data []byte) (Result, error) {
 		if f.Status == "failed" && failedHere == 0 {
 			r.Cases = append(r.Cases, TestCase{Test: "(test suite failed to run)", Outcome: OutcomeFail, DurationSec: fileDur, Candidates: nonEmpty(f.Name)})
 			add(f.Name, "(test suite failed to run)", f.Message, fileDur)
+		} else if f.Status == "passed" && failedHere == 0 && skippedHere == 0 && passedHere > 0 && f.Name != "" {
+			if durMs == 0 && f.EndTime > f.StartTime {
+				durMs = int64(f.EndTime - f.StartTime)
+			}
+			r.Passed = append(r.Passed, PassedCase{
+				Test:       f.Name,
+				Candidates: nonEmpty(f.Name),
+				DurationMs: durMs,
+			})
+		} else if f.Status != "passed" && f.Status != "failed" && failedHere == 0 && skippedHere == 0 {
+			r.Skipped = append(r.Skipped, Failure{
+				Test:       firstNonEmpty(f.Name, "(skipped suite)"),
+				Message:    clip(f.Status),
+				Candidates: nonEmpty(f.Name),
+			})
 		}
 	}
 	return r, nil
@@ -167,24 +195,40 @@ func parsePlaywright(data []byte) (Result, error) {
 			failed := !sp.OK
 			flaky := false
 			skippedAll := len(sp.Tests) > 0
+			skipped := false
+			expectedPassed := 0
 			var durMs float64
 			msg := ""
 			for _, t := range sp.Tests {
 				if t.Status != "skipped" {
 					skippedAll = false
 				}
-				if t.Status == "unexpected" {
+				switch t.Status {
+				case "unexpected":
 					failed = true
-				}
-				if t.Status == "flaky" {
+				case "flaky":
 					flaky = true
+				case "skipped":
+					skipped = true
+				case "expected":
+					expectedPassed++
+				default:
+					skipped = true
 				}
 				for _, res := range t.Results {
 					if res.Duration > 0 {
 						durMs += res.Duration
 					}
-					if (res.Status == "failed" || res.Status == "timedOut") && msg == "" {
-						msg = res.Error.Message
+					switch res.Status {
+					case "failed", "timedOut":
+						if msg == "" {
+							msg = res.Error.Message
+						}
+						if !failed {
+							flaky = true
+						}
+					case "skipped", "interrupted":
+						skipped = true
 					}
 				}
 			}
@@ -201,10 +245,18 @@ func parsePlaywright(data []byte) (Result, error) {
 			durSec := durMs / 1000.0
 			fullName := titles + sp.Title
 			if !failed {
-				if flaky {
+				switch {
+				case flaky:
 					r.Cases = append(r.Cases, TestCase{Test: fullName, Outcome: OutcomeFlaked, DurationSec: durSec, Candidates: cands})
-				} else if !skippedAll {
+					r.Flaky = append(r.Flaky, Failure{Test: fullName, Message: clip(firstNonEmpty(msg, "flaky")), Candidates: cands, Flaky: true, DurationSec: durSec})
+				case skipped || expectedPassed == 0:
+					if !skippedAll {
+						r.Cases = append(r.Cases, TestCase{Test: fullName, Outcome: OutcomePass, DurationSec: durSec, Candidates: cands})
+					}
+					r.Skipped = append(r.Skipped, Failure{Test: fullName, Message: "skipped", Candidates: cands})
+				default:
 					r.Cases = append(r.Cases, TestCase{Test: fullName, Outcome: OutcomePass, DurationSec: durSec, Candidates: cands})
+					r.Passed = append(r.Passed, PassedCase{Test: fullName, Candidates: cands, DurationMs: int64(durMs)})
 				}
 				continue
 			}

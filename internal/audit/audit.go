@@ -76,13 +76,29 @@ type TestCase struct {
 	Package     string
 }
 
+// PassedCase is one passing (never failed, errored, skipped, or flaky-retried) test case parsed from a results file.
+// It carries the same location metadata as Failure so TASTING result caching can attribute passes unambiguously.
+type PassedCase struct {
+	Test       string
+	Candidates []string
+	Classname  string
+	Suite      string
+	Case       string
+	Storage    string
+	Package    string
+	DurationMs int64
+}
+
 // Result is the parsed content of one results file.
 type Result struct {
-	Source   string     // path of the results file ("" when parsed from memory)
-	Format   string     // the concrete format (never "auto")
-	Total    int        // test cases seen
-	Failures []Failure  // failed or errored test cases
-	Cases    []TestCase // all executed (non-skipped) test cases with outcome and duration
+	Source   string       // path of the results file ("" when parsed from memory)
+	Format   string       // the concrete format (never "auto")
+	Total    int          // test cases seen
+	Failures []Failure    // failed or errored test cases
+	Cases    []TestCase   // all executed (non-skipped) test cases with outcome and duration
+	Passed   []PassedCase // passing (never failed, errored, skipped, or flaky-retried) test cases
+	Flaky    []Failure    // retried-and-passed / flaky test cases (never in Failures or Passed)
+	Skipped  []Failure    // skipped / pending / disabled / not-executed test cases (never in Failures or Passed)
 }
 
 // Parse reads and parses a results file. format is one of Formats.

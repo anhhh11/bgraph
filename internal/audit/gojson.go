@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -28,9 +29,14 @@ func parseGoJSON(data []byte) (Result, error) {
 	var r Result
 	var order []goKey
 	var passOrder []goKey
-	passed := map[goKey]bool{}
+	passed := map[goKey]int64{}
 	failed := map[goKey]bool{}
 	elapsed := map[goKey]float64{}
+	var skipOrder []goKey
+	skipped := map[goKey]bool{}
+	pkgFailed := map[string]bool{}
+	pkgSkipped := map[string]bool{}
+	pkgPassed := map[string]bool{}
 	msg := map[goKey]string{}
 	events := 0
 	sc := bufio.NewScanner(bytes.NewReader(data))
@@ -63,14 +69,25 @@ func parseGoJSON(data []byte) (Result, error) {
 			}
 			if ev.Test != "" {
 				r.Total++
+			} else {
+				pkgPassed[ev.Package] = true
 			}
-			if !passed[k] {
-				passed[k] = true
+			if _, ok := passed[k]; !ok {
 				passOrder = append(passOrder, k)
 			}
+			var durMs int64
+			if ev.Elapsed > 0 && !math.IsNaN(ev.Elapsed) && !math.IsInf(ev.Elapsed, 0) {
+				durMs = int64(math.Round(ev.Elapsed * 1000))
+			}
+			passed[k] = durMs
 		case "skip":
 			if ev.Test != "" {
 				r.Total++
+				pkgSkipped[ev.Package] = true
+				if !skipped[k] {
+					skipped[k] = true
+					skipOrder = append(skipOrder, k)
+				}
 			}
 		case "fail":
 			if ev.Elapsed > 0 {
@@ -79,6 +96,7 @@ func parseGoJSON(data []byte) (Result, error) {
 			if ev.Test != "" {
 				r.Total++
 			}
+			pkgFailed[ev.Package] = true
 			if !failed[k] {
 				failed[k] = true
 				order = append(order, k)
@@ -100,7 +118,8 @@ func parseGoJSON(data []byte) (Result, error) {
 	}
 	pkgDurAssigned := map[string]bool{}
 	pkgHasSummary := func(pkg string) bool {
-		return passed[goKey{pkg, ""}] || failed[goKey{pkg, ""}]
+		_, hasPass := passed[goKey{pkg, ""}]
+		return hasPass || failed[goKey{pkg, ""}]
 	}
 	caseDurForPkg := func(pkg string, fallback float64) float64 {
 		if pkgDurAssigned[pkg] {
@@ -140,6 +159,23 @@ func parseGoJSON(data []byte) (Result, error) {
 		}
 		r.Cases = append(r.Cases, TestCase{Test: k.test, Outcome: OutcomeFail, DurationSec: caseDurForPkg(k.pkg, dur), Package: k.pkg})
 		r.Failures = append(r.Failures, Failure{Test: k.test, Message: clip(msg[k]), Package: k.pkg, DurationSec: dur})
+	}
+	for _, k := range skipOrder {
+		if k.test != "" {
+			r.Skipped = append(r.Skipped, Failure{Test: k.test, Message: clip(msg[k]), Package: k.pkg})
+		}
+	}
+	for _, k := range passOrder {
+		if !pkgPassed[k.pkg] || pkgFailed[k.pkg] || pkgSkipped[k.pkg] {
+			continue
+		}
+		if k.test == "" {
+			r.Passed = append(r.Passed, PassedCase{Test: "(package passed)", Package: k.pkg, DurationMs: passed[k]})
+			continue
+		}
+		if !strings.Contains(k.test, "/") && !failed[k] && !skipped[k] {
+			r.Passed = append(r.Passed, PassedCase{Test: k.test, Case: k.test, Package: k.pkg, DurationMs: passed[k]})
+		}
 	}
 	return r, nil
 }

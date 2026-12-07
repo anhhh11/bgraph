@@ -30,6 +30,8 @@ type trxRun struct {
 			Aborted             int `xml:"aborted,attr"`
 			Disconnected        int `xml:"disconnected,attr"`
 			PassedButRunAborted int `xml:"passedButRunAborted,attr"`
+			NotExecuted         int `xml:"notExecuted,attr"`
+			Inconclusive        int `xml:"inconclusive,attr"`
 		} `xml:"Counters"`
 		RunInfos []struct {
 			Outcome string `xml:"outcome,attr"`
@@ -116,19 +118,41 @@ func parseTRX(data []byte) (Result, error) {
 		}
 		dur := parseTRXDuration(ur.Duration)
 		cands := nonEmpty(def.className, caseName)
-		if strings.EqualFold(strings.TrimSpace(ur.Outcome), "Passed") {
-			r.Cases = append(r.Cases, TestCase{
-				Test:        full,
-				Outcome:     OutcomePass,
-				DurationSec: dur,
-				Candidates:  cands,
-				Classname:   def.className,
-				Case:        caseName,
-				Storage:     def.storage,
-			})
-			return
-		}
+		outcome := strings.TrimSpace(ur.Outcome)
 		if !trxFailedOutcome(ur.Outcome) {
+			if strings.EqualFold(outcome, "Passed") {
+				r.Cases = append(r.Cases, TestCase{
+					Test:        full,
+					Outcome:     OutcomePass,
+					DurationSec: dur,
+					Candidates:  cands,
+					Classname:   def.className,
+					Case:        caseName,
+					Storage:     def.storage,
+				})
+				var durMs int64
+				if dur > 0 {
+					durMs = int64(dur*1000 + 0.5)
+				}
+				r.Passed = append(r.Passed, PassedCase{
+					Test:       full,
+					Candidates: cands,
+					Classname:  def.className,
+					Case:       caseName,
+					Storage:    def.storage,
+					DurationMs: durMs,
+				})
+			} else {
+				// NotExecuted, Skipped, Inconclusive, Pending, empty, or non-Passed Completed
+				r.Skipped = append(r.Skipped, Failure{
+					Test:       full,
+					Message:    clip(outcome),
+					Candidates: cands,
+					Classname:  def.className,
+					Case:       caseName,
+					Storage:    def.storage,
+				})
+			}
 			return
 		}
 		r.Cases = append(r.Cases, TestCase{
@@ -168,6 +192,14 @@ func parseTRX(data []byte) (Result, error) {
 				Storage: soleStorage,
 			})
 		}
+	}
+	// If ResultSummary counters report NotExecuted/Inconclusive tests without individual skipped UnitTestResults, record a skipped entry.
+	if c := run.Summary.Counters; (c.NotExecuted > 0 || c.Inconclusive > 0) && len(r.Skipped) == 0 {
+		r.Skipped = append(r.Skipped, Failure{
+			Test:    "(skipped tests in run summary)",
+			Message: fmt.Sprintf("notExecuted=%d inconclusive=%d", c.NotExecuted, c.Inconclusive),
+			Storage: soleStorage,
+		})
 	}
 	return r, nil
 }

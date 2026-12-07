@@ -462,6 +462,15 @@ type NarrowedTest struct {
 	Reason   string    `json:"reason"`
 }
 
+// CachedTest is a precise test unit elided by the opt-in TASTING verifying-trace result cache.
+type CachedTest struct {
+	Unit        string    `json:"unit"`
+	Fingerprint string    `json:"fingerprint"`
+	Recorded    time.Time `json:"recorded"`
+	DurationMs  int64     `json:"duration_ms,omitempty"`
+	Reason      string    `json:"reason"`
+}
+
 // Selection is the selection result (its JSON form is documented in docs/cli.md).
 type Selection struct {
 	Scope     Tier           `json:"scope"`
@@ -476,8 +485,11 @@ type Selection struct {
 	// Narrowed: widened units removed by the dynamic layer (docs/dynamic-layer.md); they are not in Tests.
 	Narrowed []NarrowedTest `json:"narrowed,omitempty"`
 	// NoopFiles: changed source/test files skipped as proven comment/formatting-only semantic no-ops.
-	NoopFiles  []string       `json:"noop_files,omitempty"`
-	IndexStats map[string]int `json:"index_stats,omitempty"`
+	NoopFiles []string `json:"noop_files,omitempty"`
+	// CachedPassed: precise units elided by the opt-in TASTING verifying-trace result cache; they are not in Tests.
+	CachedPassed []CachedTest   `json:"cached_passed,omitempty"`
+	Notes        []string       `json:"notes,omitempty"`
+	IndexStats   map[string]int `json:"index_stats,omitempty"`
 	// ConfigStripCoverage carries bgraph.toml [options] strip_coverage to runner.Commands without altering JSON output.
 	ConfigStripCoverage bool `json:"-"`
 }

@@ -48,8 +48,12 @@ func (o AffectedOutput) Text() string {
 		if o.NarrowedTotal > 0 {
 			fmt.Fprintf(&b, "\nnarrowed by dynamic records: %d\n", o.NarrowedTotal)
 		}
+		if o.CachedPassedTotal > 0 {
+			fmt.Fprintf(&b, "\ncached passing results elided: %d\n", o.CachedPassedTotal)
+		}
 	} else {
 		writeNarrowed(&b, o.Narrowed, o.NarrowedTotal, o.textOnly)
+		writeCachedPassed(&b, o.CachedPassed, o.CachedPassedTotal, o.textOnly)
 	}
 	if o.Truncated {
 		if o.BudgetTokens > 0 {
@@ -146,6 +150,7 @@ func (o ExplainOutput) Text() string {
 	writeWidenings(&b, "widening", o.Widening, o.WideningTotal, o.textOnly)
 	writeWidenings(&b, "warnings", o.Warnings, o.WarningsTotal, o.textOnly)
 	writeNarrowed(&b, o.Narrowed, o.NarrowedTotal, o.textOnly)
+	writeCachedPassed(&b, o.CachedPassed, o.CachedPassedTotal, o.textOnly)
 	if o.Truncated {
 		fmt.Fprintf(&b, "\nTRUNCATED at limit=%d; compare the *_total counts.\n", o.Limit)
 	}
@@ -276,6 +281,24 @@ func writeNarrowed(b *strings.Builder, ns []bgraph.NarrowedTest, total int, text
 			break
 		}
 		fmt.Fprintf(b, "  %s\n", n.Unit)
+	}
+}
+
+func writeCachedPassed(b *strings.Builder, cs []bgraph.CachedTest, total int, textOnly bool) {
+	if len(cs) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "\nelided by result cache: %d (precise tests with verified passing traces)\n", total)
+	capN := textLines
+	if textOnly {
+		capN = len(cs)
+	}
+	for i, c := range cs {
+		if i == capN {
+			fmt.Fprintf(b, "  ... %d more in the structured result (cached_passed_total=%d)\n", len(cs)-i, total)
+			break
+		}
+		fmt.Fprintf(b, "  %s\n", c.Unit)
 	}
 }
 

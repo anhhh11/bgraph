@@ -15,6 +15,7 @@ import (
 type analyzed struct {
 	Tree     tree.Tree
 	Rules    *rules.File
+	RulesKey string
 	Analyses []*eco.Analysis
 }
 
@@ -60,7 +61,7 @@ func (ix *Index) analyzeRev(ctx context.Context, rev string) (*analyzed, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &analyzed{Tree: t, Rules: rf, Analyses: analyses}, nil
+	return &analyzed{Tree: t, Rules: rf, RulesKey: rulesKey, Analyses: analyses}, nil
 }
 
 // analyzeEcos runs every ecosystem's Analyze on t concurrently through memoEco,

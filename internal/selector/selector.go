@@ -107,6 +107,9 @@ type Result struct {
 	// Reach and PreciseReach are the full and changed-seed-only reverse reachability maps from Run.
 	Reach        graph.Reach
 	PreciseReach graph.Reach
+	// HeadAnalyses: head-tree ecosystem analyses (plus symlink analysis), used by the opt-in TASTING result cache
+	// so content-addressed unit fingerprints match across arbitrary base commits and branches.
+	HeadAnalyses []*eco.Analysis
 	// ChangedSeeds: the paths the precise walk starts from (the changed files that are graph nodes, the paths that read them
 	// through a symbolic link, the targets of changed links), in seed order.
 	ChangedSeeds []string
@@ -262,8 +265,10 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 		projects = append(projects, ba.Projects...)
 		units = append(units, ha.Tests...)
 	}
-	g := graph.Build(append(all, eco.LinkAnalysis(in.BaseTree), eco.LinkAnalysis(in.HeadTree))...)
+	headLink := eco.LinkAnalysis(in.HeadTree)
+	g := graph.Build(append(all, eco.LinkAnalysis(in.BaseTree), headLink)...)
 	res.Graph = g
+	res.HeadAnalyses = append(slices.Clone(headRes), headLink)
 	links := linkSides(in.BaseTree, in.HeadTree)
 	// A file read through symbolic links changes every path that reads it (its aliases): they are classified as changed files
 	// too (a manifest seen through a directory link, a glob over the link directory, a scoped unresolved import...).

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/qxbao/bgraph/internal/audit"
 	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
@@ -39,6 +40,7 @@ import (
 	"github.com/qxbao/bgraph/internal/gitx"
 	"github.com/qxbao/bgraph/internal/glob"
 	"github.com/qxbao/bgraph/internal/model"
+	"github.com/qxbao/bgraph/internal/resultcache"
 	"github.com/qxbao/bgraph/internal/rules"
 	"github.com/qxbao/bgraph/internal/scancache"
 	"github.com/qxbao/bgraph/internal/selector"
@@ -53,6 +55,8 @@ type (
 	Tier         = model.Tier
 	// UnresolvedImport is an import the graph could not resolve (Index.Unresolved, DependentsResult.Unresolved).
 	UnresolvedImport = model.Unresolved
+	// CachedTest is a precise test unit elided by the opt-in TASTING verifying-trace result cache.
+	CachedTest = model.CachedTest
 )
 
 // Options configures Index.
@@ -113,6 +117,9 @@ type Index struct {
 	rustProbes rustdyn.ProbeCache
 	// dartProbes caches the dart and flutter toolchain probes (docs/dynamic-layer.md §14.5).
 	dartProbes dartdyn.ProbeCache
+	// resCache is the lazily opened TASTING verifying-trace result cache (<stateDir>/results.sqlite).
+	resCacheMu sync.Mutex
+	resCache   *resultcache.Store
 }
 
 // Open opens the repo containing root.
@@ -174,6 +181,7 @@ func (ix *Index) Root() string { return ix.repo.Root }
 
 // Close writes the durable cache and releases the long-lived git process.
 func (ix *Index) Close() error {
+	ix.closeResultStore()
 	ix.cache.Close()
 	return ix.repo.Close()
 }
@@ -190,6 +198,9 @@ type Change struct {
 	Dynamic DynamicMode
 	// SkipNoop: enable the pure-Go fail-closed semantic no-op diff filter (same as bgraph.toml [precision] semantic_noop = true).
 	SkipNoop bool
+	// ReusePassed opts into the TASTING verifying-trace result cache: precise units with zero unresolved/dynamic/pattern/fixture
+	// edges in their closure and a verified passing cache hit (not in PreviouslyFailed) are elided into Selection.CachedPassed.
+	ReusePassed bool
 	// Exclude: glob patterns (bgraph.toml syntax, forward slashes, relative to the repository root, e.g. ".tool/state/**") of
 	// changed files that are inputs of no test, such as an embedding program's own state files in the working tree. Matching
 	// changed files are dropped from the change set before selection (not in Selection.Changed, no widening, no seed); the
@@ -281,6 +292,10 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 	ix.memo.prune()
 	ix.cache.Flush()
 	sel := ix.applyDynamic(ctx, ch, in, res)
+	ix.attachRunnerSetup(rf, in.HeadTree, &sel)
+	sel.ConfigStripCoverage = rf.StripCoverage()
+	ix.annotateKnownFlaky(&sel)
+	sel = ix.applyResultCache(ch, in, res, rulesKey, sel)
 	effOrder := order
 	if effOrder == "" {
 		effOrder = rf.TestOrder()
@@ -289,9 +304,6 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 		selector.OrderFailFast(&sel, res, ch.PreviouslyFailed)
 		sel.Order = rules.OrderFailFast
 	}
-	ix.attachRunnerSetup(rf, in.HeadTree, &sel)
-	sel.ConfigStripCoverage = rf.StripCoverage()
-	ix.annotateKnownFlaky(&sel)
 	return sel, nil
 }
 
