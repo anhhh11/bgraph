@@ -22,8 +22,7 @@ func TestDoctorHealthyRepo(t *testing.T) {
 	}
 	gitEnvFor(t)
 	root := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	isolateUserCache(t)
 
 	git(t, root, "init", "-q", "-b", "main")
 	git(t, root, "config", "core.autocrlf", "false")
@@ -110,8 +109,7 @@ func TestDoctorBrokenConfigStillReportsIndex(t *testing.T) {
 	}
 	gitEnvFor(t)
 	root := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	isolateUserCache(t)
 
 	git(t, root, "init", "-q", "-b", "main")
 	git(t, root, "config", "core.autocrlf", "false")
@@ -157,8 +155,7 @@ func TestDoctorStaleAndInvalidRuleDiagnostics(t *testing.T) {
 	}
 	gitEnvFor(t)
 	root := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	isolateUserCache(t)
 
 	git(t, root, "init", "-q", "-b", "main")
 	git(t, root, "config", "core.autocrlf", "false")
@@ -229,8 +226,7 @@ func TestDoctorUnbornAndUsage(t *testing.T) {
 	}
 	gitEnvFor(t)
 	unborn := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	isolateUserCache(t)
 	git(t, unborn, "init", "-q", "-b", "main")
 
 	code, out, errs := runCLI("doctor", "--root", unborn, "--json")
@@ -263,8 +259,7 @@ func TestDoctorReviewEdgeCases(t *testing.T) {
 	}
 	gitEnvFor(t)
 	root := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	isolateUserCache(t)
 	// Nonexistent JAVA_HOME must fail the JVM probe rather than reporting ProbeOK=true.
 	t.Setenv("JAVA_HOME", filepath.Join(t.TempDir(), "nonexistent-jdk"))
 

@@ -57,7 +57,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	defer ix.Close()
+	defer closeIndex(ix, stderr)
 	opt := bgraph.RecordOptions{Eco: *ecoName, Units: *units, Jobs: *jobs, Timeout: *timeout, AllowDirty: *allowDirty, Out: *out,
 		BuildArgs: strings.Fields(*buildArgs), KeepLogs: *keepLogs, Resume: *resume}
 	if !*quiet {
@@ -171,7 +171,7 @@ func runDynamic(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	defer ix.Close()
+	defer closeIndex(ix, stderr)
 	if sub == "import" {
 		n, warn, err := ix.ImportRecords(fs.Arg(0))
 		for _, w := range warn {

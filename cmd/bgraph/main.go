@@ -187,7 +187,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	defer ix.Close()
+	defer closeIndex(ix, stderr)
 
 	fail := func(err error) int { fmt.Fprintln(stderr, "error:", err); return 1 }
 

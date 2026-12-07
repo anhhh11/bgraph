@@ -139,8 +139,7 @@ func TestCLIExplainCommandIndexUnresolvedDependentsParity(t *testing.T) {
 	}
 	gitEnvFor(t)
 	root := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	isolateUserCache(t)
 
 	git(t, root, "init", "-q", "-b", "main")
 	git(t, root, "config", "core.autocrlf", "false")
@@ -296,8 +295,7 @@ func TestCLIDependentsRelativeToCwd(t *testing.T) {
 	}
 	gitEnvFor(t)
 	root := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	isolateUserCache(t)
 	git(t, root, "init", "-q", "-b", "main")
 	git(t, root, "config", "core.autocrlf", "false")
 	write(t, root, "package.json", `{"name":"p","devDependencies":{"vitest":"^1.0.0"}}`)
@@ -328,8 +326,7 @@ func TestCLIIndexDoctorCountsAgree(t *testing.T) {
 	}
 	gitEnvFor(t)
 	root := t.TempDir()
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	isolateUserCache(t)
 	git(t, root, "init", "-q", "-b", "main")
 	git(t, root, "config", "core.autocrlf", "false")
 	write(t, root, "package.json", `{"name":"p","devDependencies":{"vitest":"^1.0.0"}}`)
