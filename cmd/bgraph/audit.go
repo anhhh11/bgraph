@@ -42,6 +42,7 @@ type auditLogLine struct {
 	Failed   int                 `json:"failed"`
 	Missed   []bgraph.FailedTest `json:"missed"`
 	Unmapped []bgraph.FailedTest `json:"unmapped"`
+	Warnings []string            `json:"warnings,omitempty"`
 	Clean    bool                `json:"clean"`
 }
 
@@ -51,8 +52,9 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bgraph audit", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "directory inside the repo")
+	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 	var results multiFlag
-	fs.Var(&results, "results", "test results file (repeatable): JUnit XML, Jest/Vitest JSON, Playwright JSON, go test -json")
+	fs.Var(&results, "results", "test results file (repeatable): JUnit XML, VSTest TRX, Jest/Vitest JSON, Playwright JSON, go test -json")
 	format := fs.String("format", audit.FormatAuto, "results format: "+strings.Join(audit.Formats, "|"))
 	base := fs.String("base", "", "base ref (default: merge-base with origin/HEAD, origin/main, main, master)")
 	head := fs.String("head", "", "target commit (default: working tree)")
@@ -108,11 +110,11 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ctx := context.Background()
-	ix, err := bgraph.Open(ctx, *root, bgraph.Options{Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, Dart: *dartExe, Flutter: *flutterExe, TrustNativeEnv: *trust})
+	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, Dart: *dartExe, Flutter: *flutterExe, TrustNativeEnv: *trust})
 	if err != nil {
 		return fail(err)
 	}
-	defer ix.Close()
+	defer closeIndex(ix, stderr)
 
 	b := *base
 	if b == "" {
@@ -133,6 +135,9 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	ok := rep.Clean && (!*strict || len(rep.Unmapped) == 0)
 
 	if *asJSON {
+		for _, w := range rep.Warnings {
+			fmt.Fprintln(stderr, "warning:", w)
+		}
 		if code := printJSON(stdout, stderr, rep); code != 0 {
 			return code
 		}
@@ -141,7 +146,8 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	}
 	if *logPath != "" {
 		n, err := appendAuditLog(*logPath, auditLogLine{Time: time.Now().UTC().Format(time.RFC3339), Base: rep.Base, Head: rep.Head,
-			Scope: rep.Scope, Selected: rep.Selected, Total: rep.Total, Full: rep.Full, Failed: rep.Failed, Missed: rep.Missed, Unmapped: rep.Unmapped, Clean: ok})
+			Scope: rep.Scope, Selected: rep.Selected, Total: rep.Total, Full: rep.Full, Failed: rep.Failed, Missed: rep.Missed,
+			Unmapped: rep.Unmapped, Warnings: rep.Warnings, Clean: ok})
 		if err != nil {
 			return fail(err)
 		}
@@ -191,9 +197,16 @@ func printAudit(w io.Writer, rep bgraph.AuditReport, parsed []audit.Result) {
 		}
 	}
 	section("MISSED", "failed, but the selection would not have run them (unsafe miss, flaky or pre-existing failure: judge)", rep.Missed)
-	section("unmapped", "failed, but not attributable to a known test file", rep.Unmapped)
+	section("unmapped", "failed, but not attributable to a known test file or unit", rep.Unmapped)
+	for _, warn := range rep.Warnings {
+		fmt.Fprintf(w, "\nwarning: %s\n", warn)
+	}
 	if rep.Clean {
-		fmt.Fprintln(w, "\nno missed failure")
+		if len(rep.Warnings) > 0 {
+			fmt.Fprintln(w, "\nno missed failure (all failed test cases were unmapped)")
+		} else {
+			fmt.Fprintln(w, "\nno missed failure")
+		}
 	}
 }
 

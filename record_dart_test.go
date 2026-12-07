@@ -120,7 +120,7 @@ func main() {
 			_ = os.WriteFile(covPath, []byte(lcov.String()), 0o644)
 		} else if covDir != "" {
 			covEntries := []map[string]any{
-				{"source": "file://" + filepath.ToSlash(testAbs), "hits": []int{3, 1, 4, 1}},
+				{"source": "file:///" + strings.TrimPrefix(filepath.ToSlash(testAbs), "/"), "hits": []int{3, 1, 4, 1}},
 			}
 			switch {
 			case strings.Contains(testRel, "add_test.dart"):

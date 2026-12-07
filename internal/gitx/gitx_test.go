@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/qxbao/bgraph/internal/tree"
@@ -466,6 +467,10 @@ func TestCommitTreeAndCatFile(t *testing.T) {
 	if _, err := r.CommitTree(ctx, "nope-rev"); err == nil {
 		t.Error("expected an error")
 	}
+	// Sequential reads reuse a single cat-file process: Open(1) + CommitTree(1) + cat-file(1) + failing CommitTree(1) = 4.
+	if n := r.Spawns(); n != 4 {
+		t.Errorf("sequential Spawns=%d, want 4", n)
+	}
 	// Concurrent.
 	done := make(chan error, 8)
 	for i := 0; i < 8; i++ {
@@ -485,9 +490,9 @@ func TestCommitTreeAndCatFile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Open(1) + CommitTree(1) + cat-file(1) + failing CommitTree(1) = 4
-	if n := r.Spawns(); n != 4 {
-		t.Errorf("Spawns=%d, want 4", n)
+	// Pool is lazily bounded at defaultCatProcs() cat-file workers.
+	if n := r.Spawns(); n < 4 || n > int64(3+defaultCatProcs()) {
+		t.Errorf("concurrent Spawns=%d, want in [4, %d]", n, 3+defaultCatProcs())
 	}
 }
 
@@ -529,9 +534,18 @@ func TestCatFileProcessDeathAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Kill the process externally: the next read errors (no hang), the one after restarts it.
-	r.cat.smu.Lock()
-	p := r.cat.p
-	r.cat.smu.Unlock()
+	r.cat.mu.Lock()
+	var p *catProc
+	for _, s := range r.cat.slots {
+		if s.p != nil {
+			p = s.p
+			break
+		}
+	}
+	r.cat.mu.Unlock()
+	if p == nil {
+		t.Fatal("expected an active cat-file worker")
+	}
 	p.kill()
 	<-p.done
 	if _, err := ct.Read("a.txt"); err == nil {
@@ -722,5 +736,78 @@ func TestParseStatusV2(t *testing.T) {
 		if _, err := parseStatusV2([]byte(bad + "\x00")); err == nil {
 			t.Errorf("%q must fail", bad)
 		}
+	}
+}
+
+func TestCatFilePoolConcurrent(t *testing.T) {
+	dir := newRepoDir(t)
+	want := make(map[string]string, 64)
+	for i := range 64 {
+		p := fmt.Sprintf("files/f%02d.txt", i)
+		body := fmt.Sprintf("content-%02d-%s\n", i, strings.Repeat("x", i*17))
+		write(t, dir, p, body)
+		want[p] = body
+	}
+	commitAll(t, dir, "init")
+	r := open(t, dir)
+	ct, err := r.CommitTree(context.Background(), "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := r.Spawns()
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for g := range 16 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for round := range 4 {
+				for i := range 64 {
+					idx := (i + worker*7 + round*3) % 64
+					p := fmt.Sprintf("files/f%02d.txt", idx)
+					b, err := ct.Read(p)
+					if err != nil {
+						errCh <- fmt.Errorf("%s: %w", p, err)
+						return
+					}
+					if string(b) != want[p] {
+						errCh <- fmt.Errorf("%s: got %q, want %q", p, string(b), want[p])
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	catSpawns := r.Spawns() - before
+	if catSpawns < 1 || catSpawns > int64(defaultCatProcs()) {
+		t.Fatalf("cat-file spawns = %d, want in [1, %d]", catSpawns, defaultCatProcs())
+	}
+
+	// Concurrent Close while readers are active must terminate cleanly without hanging or leaking.
+	closeDone := make(chan error, 1)
+	var rwg sync.WaitGroup
+	for range 8 {
+		rwg.Add(1)
+		go func() {
+			defer rwg.Done()
+			for range 50 {
+				if _, err := ct.Read("files/f00.txt"); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	go func() { closeDone <- r.Close() }()
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	rwg.Wait()
+	if _, err := ct.Read("files/f00.txt"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Read after Close = %v, want ErrClosed", err)
 	}
 }

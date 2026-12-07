@@ -159,3 +159,66 @@ func TestForeignRoots(t *testing.T) {
 		t.Fatal("underForeign")
 	}
 }
+
+func TestHelperRawBacktickBinaryLiteral(t *testing.T) {
+	tr := tree.NewMapTree(map[string]string{
+		"go.mod":                 "module example.com/m\n\ngo 1.22\n",
+		"cmd/rawtool/main.go":    "package main\nfunc main() {}\n",
+		"cmd/parenttool/main.go": "package main\nfunc main() {}\n",
+		"cmd/jointool/main.go":   "package main\nfunc main() {}\n",
+		"cmd/dottool/main.go":    "package main\nfunc main() {}\n",
+		"cmd/wintool/main.go":    "package main\nfunc main() {}\n",
+		"helper/run.go": "package helper\n\nimport \"path/filepath\"\n\n" +
+			"var (\n" +
+			"\ta = `./bin/rawtool`\n" +
+			"\tb = `../parenttool`\n" +
+			"\tc = filepath.Join(`..`, `out`, `jointool`)\n" +
+			"\td = filepath.Join(\".\", \"bin\", \"dottool\")\n" +
+			"\te = `..\\bin\\wintool.exe`\n" +
+			")\n",
+		"app/app_test.go": "package app_test\nimport (\n\t\"testing\"\n\t_ \"example.com/m/helper\"\n)\nfunc TestApp(t *testing.T) {}\n",
+	})
+	a, err := New(nil).Analyze(context.Background(), tr, scancache.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func(from, to string, kind model.EdgeKind) bool {
+		return slices.ContainsFunc(a.Edges, func(e model.Edge) bool { return e.From == from && e.To == to && e.Kind == kind })
+	}
+	for _, target := range []string{"<golib:cmd/rawtool>", "<golib:cmd/parenttool>", "<golib:cmd/jointool>", "<golib:cmd/dottool>", "<golib:cmd/wintool>"} {
+		if !has("<golib:helper>", target, model.EdgeImplicit) {
+			t.Errorf("missing helper binary edge <golib:helper> -> %s", target)
+		}
+	}
+}
+
+func TestIdenticalGoAndTestFileFixtureEdge(t *testing.T) {
+	// A helper copied verbatim into a test file of another package (same package name, so the content is byte-identical): scanning
+	// the non-test copy first must not poison the scancache entry of the test copy.
+	src := "package fixture\n\nimport \"os\"\n\nfunc readFixture() {\n\t_, _ = os.ReadFile(\"testdata/in.json\")\n\t_ = \"go run example.com/m/cmd/x\"\n}\n"
+	tr := tree.NewMapTree(map[string]string{
+		"go.mod":                     "module example.com/m\n\ngo 1.22\n",
+		"x/fixture/fixture.go":       src,
+		"y/fixture/fixture_test.go":  src,
+		"y/fixture/testdata/in.json": "{}",
+		"cmd/x/main.go":              "package main\nfunc main() {}\n",
+	})
+	sc := scancache.New()
+	// Warm the cache with the non-test copy first (same blob key as the test copy).
+	if _, err := sc.Scan(tr, "x/fixture/fixture.go"); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(nil).Analyze(context.Background(), tr, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func(from, to string, kind model.EdgeKind) bool {
+		return slices.ContainsFunc(a.Edges, func(e model.Edge) bool { return e.From == from && e.To == to && e.Kind == kind })
+	}
+	if !has("<go:y/fixture>", "y/fixture/testdata/in.json", model.EdgeFixtureData) {
+		t.Fatalf("missing fixture edge <go:y/fixture> -> y/fixture/testdata/in.json after scanning the identical non-test copy first; edges=%+v", a.Edges)
+	}
+	if !has("<go:y/fixture>", "<golib:cmd/x>", model.EdgeImplicit) {
+		t.Fatalf("missing import-literal edge <go:y/fixture> -> <golib:cmd/x> after scanning the identical non-test copy first; edges=%+v", a.Edges)
+	}
+}

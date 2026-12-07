@@ -56,8 +56,8 @@ func TestRecordOfCompleteAndFaultInjection(t *testing.T) {
 		o := Outcome{
 			Unit: u.ID, CoverageFormat: "vm-json", Reporter: goodReporter,
 			Coverage: map[string]map[int]int{
-				"file://" + filepath.ToSlash(testAbs): {2: 1, 3: 1},
-				"package:app/math.dart":               {1: 1, 2: 1, 4: 0, 5: 0},
+				fileURI(testAbs):        {2: 1, 3: 1},
+				"package:app/math.dart": {1: 1, 2: 1, 4: 0, 5: 0},
 			},
 		}
 		r := RecordOf(o, u, wt, root, "env1", "deadbeef", now)
@@ -120,7 +120,7 @@ func TestRecordOfCompleteAndFaultInjection(t *testing.T) {
 			o := Outcome{
 				Unit: ru.ID, CoverageFormat: "vm-json", Reporter: goodReporter,
 				Coverage: map[string]map[int]int{
-					"file://" + filepath.ToSlash(filepath.Join(rRoot, "test", "add_test.dart")): {1: 1},
+					fileURI(filepath.Join(rRoot, "test", "add_test.dart")): {1: 1},
 				},
 			}
 			r := RecordOf(o, ru, rWT, rRoot, "env1", "deadbeef", now)
@@ -142,8 +142,8 @@ func TestRecordOfCompleteAndFaultInjection(t *testing.T) {
 			{"non-VM platform", Outcome{Unit: u.ID, CoverageFormat: "vm-json", Reporter: ReporterSummary{Events: 2, Done: true, Success: true, Ran: 1, NonVMPlatforms: []string{"chrome"}}}, "non-VM test platform"},
 			{"zero tests ran", Outcome{Unit: u.ID, CoverageFormat: "vm-json", Reporter: ReporterSummary{Events: 2, Done: true, Success: true, Ran: 0}}, "zero tests ran"},
 			{"untracked repo file", Outcome{Unit: u.ID, CoverageFormat: "vm-json", Reporter: goodReporter, Coverage: map[string]map[int]int{
-				"file://" + filepath.ToSlash(testAbs):                             {2: 1},
-				"file://" + filepath.ToSlash(filepath.Join(root, "lib/gen.dart")): {1: 1},
+				fileURI(testAbs): {2: 1},
+				fileURI(filepath.Join(root, "lib/gen.dart")): {1: 1},
 			}}, "untracked repository file"},
 		}
 		for _, f := range faults {
@@ -153,4 +153,9 @@ func TestRecordOfCompleteAndFaultInjection(t *testing.T) {
 			}
 		}
 	})
+}
+
+// fileURI is the file: URI the Dart VM reports for the absolute path abs (file:///C:/x on Windows, file:///x elsewhere).
+func fileURI(abs string) string {
+	return "file:///" + strings.TrimPrefix(filepath.ToSlash(abs), "/")
 }

@@ -54,10 +54,13 @@ func (e *Eco) ClassifyChange(p string, base, head tree.Tree, a *eco.Analysis) ([
 		return []model.Widening{{Tier: model.TierModule, Reason: model.ReasonManifestChanged, Path: p, Scope: dir}}, true
 	case isLockfile(p):
 		return e.classifyLock(p, base, head, a), true
-	case isTSConfig(p):
+	case isTSConfig(p) || extendedConfig(a, p):
+		// A shared base with any file name (configs/base.json) that a tsconfig extends counts as a tsconfig: the extenders'
+		// directories are affected (also those extending it through a workspace package name, known from the analysis).
 		dirs := []string{path.Dir(p)}
 		dirs = append(dirs, tsconfigExtenders(base, p)...)
 		dirs = append(dirs, tsconfigExtenders(head, p)...)
+		dirs = append(dirs, analysisExtenders(a, p)...)
 		slices.Sort(dirs)
 		dirs = slices.Compact(dirs)
 		var ws []model.Widening
@@ -110,6 +113,43 @@ func jsonEqual(a, b json.RawMessage) bool {
 	xa, _ := json.Marshal(x)
 	ya, _ := json.Marshal(y)
 	return bytes.Equal(xa, ya)
+}
+
+// extendedConfig: p is a .json file that a tsconfig/jsconfig of the analysis extends (an "extends" edge points to it).
+func extendedConfig(a *eco.Analysis, p string) bool {
+	if a == nil || !strings.HasSuffix(p, ".json") || a.Roles[p] != model.RoleConfig {
+		return false
+	}
+	return len(analysisExtenders(a, p)) > 0
+}
+
+// analysisExtenders returns the directory of every config whose extends (transitively) reach target, from the analysis's
+// "extends" edges.
+func analysisExtenders(a *eco.Analysis, target string) []string {
+	if a == nil {
+		return nil
+	}
+	from := map[string][]string{} // extended file → configs extending it
+	for _, e := range a.Edges {
+		if e.Kind == model.EdgeImplicit && e.Spec == "extends" {
+			from[e.To] = append(from[e.To], e.From)
+		}
+	}
+	seen := map[string]bool{target: true}
+	queue := []string{target}
+	var dirs []string
+	for len(queue) > 0 {
+		c := queue[0]
+		queue = queue[1:]
+		for _, f := range from[c] {
+			if !seen[f] {
+				seen[f] = true
+				dirs = append(dirs, path.Dir(f))
+				queue = append(queue, f)
+			}
+		}
+	}
+	return dirs
 }
 
 // tsconfigExtenders returns the directory of every tsconfig/jsconfig in t whose `extends` (transitively) points to target.

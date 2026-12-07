@@ -112,10 +112,17 @@ func (r *Resolver) loadEff(cfg, rootDir string, stack []string) (*tsEff, error) 
 		}
 	}
 	for _, e := range exts {
-		pp, ok := r.resolveExtends(cfg, e)
-		if !ok {
+		pp, err := r.resolveExtends(cfg, e)
+		if err != nil {
+			// The parent's options are lost: record the error (the config's scope fails closed) but keep the config's own
+			// compilerOptions, so its paths/baseUrl still resolve what they define.
+			r.recordErr(cfg, err)
 			continue
 		}
+		if pp == "" {
+			continue
+		}
+		r.exts[Extend{cfg, pp}] = true
 		if slices.Contains(stack, pp) {
 			err := fmt.Errorf("extends cycle: %s", pp)
 			r.recordErr(cfg, err)
@@ -123,6 +130,7 @@ func (r *Resolver) loadEff(cfg, rootDir string, stack []string) (*tsEff, error) 
 		}
 		pe, err := r.loadEff(pp, rootDir, append(slices.Clone(stack), pp))
 		if err != nil {
+			r.recordErr(cfg, fmt.Errorf("extends %s: %w", pp, err))
 			return nil, err
 		}
 		eff.merge(pe)
@@ -179,8 +187,8 @@ func (r *Resolver) loadEff(cfg, rootDir string, stack []string) (*tsEff, error) 
 	return eff, nil
 }
 
-// resolveExtends finds the extended file. A missing relative path → ConfigError; a package name → try the workspace, otherwise ignore.
-func (r *Resolver) resolveExtends(cfg, e string) (string, bool) {
+// resolveExtends finds the extended file. A missing relative path → error; a package name → try the workspace, otherwise ignore.
+func (r *Resolver) resolveExtends(cfg, e string) (string, error) {
 	try := func(c string) (string, bool) {
 		for _, x := range []string{c, c + ".json", c + "/tsconfig.json"} {
 			if r.t.Has(x) {
@@ -193,25 +201,75 @@ func (r *Resolver) resolveExtends(cfg, e string) (string, bool) {
 		c, ok := join(path.Dir(cfg), strings.TrimPrefix(e, "/"))
 		if ok {
 			if p, ok := try(c); ok {
-				return p, true
+				return p, nil
+			}
+			if untracked(c) {
+				// ../node_modules/@tsconfig/x/tsconfig.json, ./.nuxt/tsconfig.json, ./.svelte-kit/tsconfig.json: installed or
+				// generated outside git, like a package outside the tree: ignore.
+				return "", nil
 			}
 		}
-		r.recordErr(cfg, fmt.Errorf("extends %q does not exist", e))
-		return "", false
+		return "", fmt.Errorf("extends %q does not exist", e)
 	}
 	name, sub, ok := splitPkg(e)
 	if !ok {
-		return "", false
+		return "", nil
 	}
-	if dir, ok := r.opt.Workspaces[name]; ok {
-		c, ok := join(dir, strings.TrimPrefix(sub, "/"))
-		if ok {
+	dir, ok := r.opt.Workspaces[name]
+	if !ok {
+		return "", nil // package outside the tree: ignore
+	}
+	if c, ok := join(dir, strings.TrimPrefix(sub, "/")); ok {
+		if p, ok := try(c); ok {
+			return p, nil
+		}
+	}
+	pj, _ := r.pkgJSON(dir)
+	// A bare package name loads the package's "tsconfig" field.
+	if pj != nil && sub == "" && pj.Tsconfig != "" {
+		if c, ok := join(dir, pj.Tsconfig); ok {
 			if p, ok := try(c); ok {
-				return p, true
+				return p, nil
 			}
 		}
 	}
-	return "", false // package outside the tree: ignore
+	// A workspace package may map the subpath through its exports.
+	if pj != nil && pj.Exports != nil {
+		if kvs, ok := exportsKV(pj.Exports); ok {
+			if v, subst, pat, ok := matchKey(kvs, "."+sub); ok {
+				var t tgt
+				collectTargets(v, subst, pat, &t)
+				for _, s := range t.strs {
+					if !strings.HasPrefix(s, "./") || hasSeg(s, "..") {
+						continue
+					}
+					if c, ok := join(dir, s); ok {
+						if p, ok := try(c); ok {
+							return p, nil
+						}
+					}
+				}
+			}
+		}
+	}
+	// The package is in this repo, so its file should be too: a missing one is a broken extends, not an external package.
+	return "", fmt.Errorf("extends %q does not exist in workspace package %s", e, dir)
+}
+
+// untracked: path p lies under node_modules or a dot-directory (.nuxt, .svelte-kit, .next...), which hold installed or
+// generated files that are not in git. p's last element counts as a directory unless it names a .json file (an extends
+// target may be a directory holding tsconfig.json); a missing in-tree dot-file (./.tsconfig.base.json) is still an error.
+func untracked(p string) bool {
+	segs := strings.Split(p, "/")
+	if strings.HasSuffix(segs[len(segs)-1], ".json") {
+		segs = segs[:len(segs)-1]
+	}
+	for _, s := range segs {
+		if s == "node_modules" || (strings.HasPrefix(s, ".") && s != "." && s != "..") {
+			return true
+		}
+	}
+	return false
 }
 
 // tsMatch picks a paths entry: exact key first, then a '*' pattern with the longest prefix.

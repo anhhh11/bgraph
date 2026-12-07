@@ -1,5 +1,5 @@
-// Package audit parses test-result files (JUnit XML, Jest/Vitest JSON, Playwright JSON, `go test -json`) into a flat
-// list of failed test cases, and maps each failure to a repo-relative test file (docs/cli.md, audit).
+// Package audit parses test-result files (JUnit XML, VSTest TRX, Jest/Vitest JSON, Playwright JSON, `go test -json`) into
+// a flat list of failed test cases, and maps failures to repo-relative test files (docs/cli.md, audit).
 //
 // It only extracts facts from the results; deciding whether bgraph's selection covers a failure is done by the
 // root package (Index.Audit).
@@ -7,6 +7,7 @@ package audit
 
 import (
 	"bytes"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"os"
@@ -17,13 +18,14 @@ import (
 const (
 	FormatAuto       = "auto"
 	FormatJUnit      = "junit"
+	FormatTRX        = "trx"
 	FormatJestJSON   = "jest-json"
 	FormatPlaywright = "playwright-json"
 	FormatGoJSON     = "go-json"
 )
 
 // Formats lists every format name accepted by Parse, auto first.
-var Formats = []string{FormatAuto, FormatJUnit, FormatJestJSON, FormatPlaywright, FormatGoJSON}
+var Formats = []string{FormatAuto, FormatJUnit, FormatTRX, FormatJestJSON, FormatPlaywright, FormatGoJSON}
 
 // Failure is one failed (or errored; never skipped) test case.
 type Failure struct {
@@ -32,6 +34,15 @@ type Failure struct {
 	// Candidates are the paths that may identify the test file, best first, exactly as written in the results
 	// (not normalized). The mapper tries them in order.
 	Candidates []string
+	// Classname is the structured class, target or suite identifier reported on the test case (JUnit classname/class,
+	// TRX TestMethod.className), when present.
+	Classname string
+	// Suite is the enclosing <testsuite name="..."> (JUnit), when present.
+	Suite string
+	// Case is the leaf test method or registered test name (JUnit testcase name, TRX TestMethod.name), when present.
+	Case string
+	// Storage is the test assembly or binary path (TRX UnitTest.storage / TestMethod.codeBase), when present.
+	Storage string
 	// Package is the Go import path of the failed test's package (go-json only). Go test units are packages, so the
 	// failure maps to the unit by import path instead of by file.
 	Package string
@@ -78,6 +89,8 @@ func ParseBytes(data []byte, format string) (Result, error) {
 	switch format {
 	case FormatJUnit:
 		r, err = parseJUnit(data)
+	case FormatTRX:
+		r, err = parseTRX(data)
 	case FormatJestJSON:
 		r, err = parseJest(data)
 	case FormatPlaywright:
@@ -91,8 +104,9 @@ func ParseBytes(data []byte, format string) (Result, error) {
 	return r, err
 }
 
-// Detect guesses the format from the content: XML → junit; JSON lines whose first object has an Action key → go-json;
-// JSON with testResults → jest-json; JSON with suites and config → playwright-json.
+// Detect guesses the format from the content: XML <TestRun> → trx; XML <testsuite>/<testsuites> → junit; JSON lines
+// whose first object has an Action key → go-json; JSON with testResults → jest-json; JSON with suites and config →
+// playwright-json.
 func Detect(data []byte) (string, error) {
 	t := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 	t = bytes.TrimSpace(t)
@@ -101,7 +115,7 @@ func Detect(data []byte) (string, error) {
 	}
 	switch t[0] {
 	case '<':
-		return FormatJUnit, nil
+		return detectXML(t)
 	case '{':
 		if isGoJSON(t) {
 			return FormatGoJSON, nil
@@ -119,6 +133,37 @@ func Detect(data []byte) (string, error) {
 		return "", errors.New("unrecognized JSON results (no testResults, or suites+config)")
 	}
 	return "", errors.New("unrecognized results format (neither XML nor JSON)")
+}
+
+func detectXML(data []byte) (string, error) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return "", fmt.Errorf("xml: %w", err)
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		switch se.Name.Local {
+		case "testsuite", "testsuites":
+			return FormatJUnit, nil
+		case "TestRun":
+			return FormatTRX, nil
+		default:
+			return "", fmt.Errorf("unrecognized XML results root <%s> (want <testsuite>, <testsuites> or <TestRun>)", se.Name.Local)
+		}
+	}
+}
+
+func firstNonEmpty(ss ...string) string {
+	for _, s := range ss {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func clip(s string) string {

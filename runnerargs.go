@@ -3,6 +3,7 @@ package bgraph
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"strings"
 
 	"github.com/qxbao/bgraph/internal/dynamic"
@@ -265,4 +266,17 @@ func (ix *Index) analysisKeys(an *analyzed, eco string) map[string]string {
 		}
 	}
 	return out
+}
+
+// attachRunnerSetup populates RunnerArgs and RunnerEnv on each selected test unit from Options and bgraph.toml.
+func (ix *Index) attachRunnerSetup(rf *rules.File, sel *model.Selection) {
+	for i := range sel.Tests {
+		s := ix.runnerSetupOf(rf, sel.Tests[i].Runner, sel.Tests[i].Project)
+		if len(s.args) > 0 {
+			sel.Tests[i].RunnerArgs = slices.Clone(s.args)
+		}
+		if len(s.env) > 0 {
+			sel.Tests[i].RunnerEnv = slices.Clone(s.env)
+		}
+	}
 }

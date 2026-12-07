@@ -286,14 +286,7 @@ func (ix *Index) recordDart(ctx context.Context, opt RecordOptions, rf *rules.Fi
 	}
 
 	envOf := ix.dartUnitEnvs(dartProbe, flutterProbe, flutterErr, wt)
-	var old []dynamic.Record
-	if opt.Resume {
-		store := opt.Out
-		if store == "" {
-			store = dynamic.StorePath(ix.stateDir, dartdyn.Eco)
-		}
-		old, _ = dynamic.Load(store)
-	}
+	old := ix.resumeRecords(opt, dartdyn.Eco)
 	currentByEnv := map[string]map[string]dynamic.Record{}
 	currentOf := func(env string) map[string]dynamic.Record {
 		if !opt.Resume {
@@ -302,7 +295,8 @@ func (ix *Index) recordDart(ctx context.Context, opt RecordOptions, rf *rules.Fi
 		if c, ok := currentByEnv[env]; ok {
 			return c
 		}
-		c := dartCurrent(old, env, wt)
+		// Same rules as Python, Node, Ruby and PHP: dependencies unchanged, same caller Env, same tree paths (resumable).
+		c := resumable(opt, wt, dynamic.Current(old, dartdyn.Eco, env, dartdyn.CollectorID, wt))
 		currentByEnv[env] = c
 		return c
 	}
@@ -367,39 +361,6 @@ func (ix *Index) recordDart(ctx context.Context, opt RecordOptions, rf *rules.Fi
 		recs = append(recs, dartdyn.RecordOf(o, u, wt, ix.repo.Root, envByUnit[o.Unit], head, now))
 	}
 	return recs, skipped, err
-}
-
-// dartCurrent returns the latest Dart records for env whose dependencies are unchanged in tree wt (used by --resume).
-func dartCurrent(recs []dynamic.Record, env string, wt tree.Tree) map[string]dynamic.Record {
-	if wt == nil || env == "" {
-		return nil
-	}
-	byUnit := map[string]dynamic.Record{}
-	for _, r := range recs {
-		if r.Eco != dartdyn.Eco || r.Env != env {
-			continue
-		}
-		if cur, ok := byUnit[r.Unit]; !ok || !r.Recorded.Before(cur.Recorded) {
-			byUnit[r.Unit] = r
-		}
-	}
-	out := map[string]dynamic.Record{}
-	for unit, r := range byUnit {
-		if r.Collector != dartdyn.CollectorID || !r.Pass || len(r.Deps) == 0 {
-			continue
-		}
-		stale := false
-		for f, k := range r.Deps {
-			if !wt.Has(f) || wt.Key(f) != k {
-				stale = true
-				break
-			}
-		}
-		if !stale {
-			out[unit] = r
-		}
-	}
-	return out
 }
 
 // dartStatusEnvs builds the unit -> environment lookup for `bgraph dynamic status --eco dart`.

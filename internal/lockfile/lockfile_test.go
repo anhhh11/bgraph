@@ -2,8 +2,12 @@ package lockfile
 
 import (
 	"errors"
+	"fmt"
+	"maps"
+	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -376,5 +380,437 @@ checksum = "ddd"
 	}
 	if _, err := Parse("Cargo.lock", ".", []byte(strings.Replace(cargo4, "version = 4", "version = 2", 1))); err == nil {
 		t.Fatal("version 2 must not parse")
+	}
+}
+
+const pnpm6PatchedBase = `lockfileVersion: '6.0'
+
+patchedDependencies:
+  lodash@4.17.21:
+    hash: h1
+    path: patches/lodash.patch
+
+importers:
+  packages/a:
+    dependencies:
+      ms:
+        specifier: ^2.1.0
+        version: 2.1.3
+      lodash:
+        specifier: ^4.17.21
+        version: 4.17.21
+      wrapper:
+        specifier: ^1.0.0
+        version: 1.0.0
+      untouched:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+packages:
+  /ms@2.1.3:
+    resolution: {integrity: sha512-ms3}
+    requiresBuild: false
+
+  /ms@2.1.2:
+    resolution: {integrity: sha512-ms2}
+    requiresBuild: false
+
+  /lodash@4.17.21:
+    resolution: {integrity: sha512-lodash}
+    requiresBuild: false
+
+  /wrapper@1.0.0:
+    resolution: {integrity: sha512-wrapper}
+    requiresBuild: false
+    dependencies:
+      lodash: 4.17.21
+
+  /untouched@1.0.0:
+    resolution: {integrity: sha512-untouched}
+    requiresBuild: false
+`
+
+func TestDirectChangesWithPatchedDependencies(t *testing.T) {
+	patchHead := func(s string) string {
+		s = strings.Replace(s, "        version: 2.1.3", "        version: 2.1.2", 1)
+		return strings.Replace(s, "    hash: h1", "    hash: h2", 1)
+	}
+
+	t.Run("combined normal dep and patched dep (direct and transitive)", func(t *testing.T) {
+		base := mustParse(t, "pnpm-lock.yaml", ".", pnpm6PatchedBase)
+		head := mustParse(t, "pnpm-lock.yaml", ".", patchHead(pnpm6PatchedBase))
+		d, err := Compare(base, head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := d.ChangedProjects(); !slices.Equal(got, []string{"packages/a"}) {
+			t.Fatalf("changed projects = %v, want [packages/a]", got)
+		}
+		dc := d.DirectChanges("packages/a")
+		if dc.Risky != "" {
+			t.Fatalf("unexpected Risky: %q", dc.Risky)
+		}
+		wantDeps := []string{"lodash", "ms", "wrapper"}
+		if !slices.Equal(dc.Deps, wantDeps) {
+			t.Fatalf("DirectChanges.Deps = %v, want %v", dc.Deps, wantDeps)
+		}
+		if len(dc.Bins) != 0 {
+			t.Fatalf("unexpected Bins: %v", dc.Bins)
+		}
+	})
+
+	t.Run("patched dep with Bins is reported alongside normal dep", func(t *testing.T) {
+		bYAML := strings.Replace(pnpm6PatchedBase,
+			"  /lodash@4.17.21:\n    resolution: {integrity: sha512-lodash}\n    requiresBuild: false",
+			"  /lodash@4.17.21:\n    resolution: {integrity: sha512-lodash}\n    requiresBuild: false\n    hasBin: true", 1)
+		base := mustParse(t, "pnpm-lock.yaml", ".", bYAML)
+		head := mustParse(t, "pnpm-lock.yaml", ".", patchHead(bYAML))
+		d, err := Compare(base, head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dc := d.DirectChanges("packages/a")
+		if dc.Risky != "" {
+			t.Fatalf("unexpected Risky: %q", dc.Risky)
+		}
+		if !slices.Equal(dc.Bins, []string{"*"}) {
+			t.Fatalf("DirectChanges.Bins = %v, want [*]", dc.Bins)
+		}
+	})
+
+	t.Run("patched dep with install scripts marks Risky alongside normal dep", func(t *testing.T) {
+		bYAML := strings.Replace(pnpm6PatchedBase,
+			"  /lodash@4.17.21:\n    resolution: {integrity: sha512-lodash}\n    requiresBuild: false",
+			"  /lodash@4.17.21:\n    resolution: {integrity: sha512-lodash}\n    requiresBuild: true", 1)
+		base := mustParse(t, "pnpm-lock.yaml", ".", bYAML)
+		head := mustParse(t, "pnpm-lock.yaml", ".", patchHead(bYAML))
+		d, err := Compare(base, head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dc := d.DirectChanges("packages/a")
+		if !strings.Contains(dc.Risky, "install scripts") || !strings.Contains(dc.Risky, "lodash") {
+			t.Fatalf("DirectChanges.Risky = %q, want install scripts mentioning lodash", dc.Risky)
+		}
+	})
+
+	t.Run("patched dep with peer dependencies marks Risky alongside normal dep", func(t *testing.T) {
+		bYAML := strings.Replace(pnpm6PatchedBase,
+			"  /lodash@4.17.21:\n    resolution: {integrity: sha512-lodash}\n    requiresBuild: false",
+			"  /lodash@4.17.21:\n    resolution: {integrity: sha512-lodash}\n    requiresBuild: false\n    peerDependencies:\n      react: '^18.0.0'", 1)
+		base := mustParse(t, "pnpm-lock.yaml", ".", bYAML)
+		head := mustParse(t, "pnpm-lock.yaml", ".", patchHead(bYAML))
+		d, err := Compare(base, head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dc := d.DirectChanges("packages/a")
+		if !strings.Contains(dc.Risky, "peer dependencies") || !strings.Contains(dc.Risky, "lodash") {
+			t.Fatalf("DirectChanges.Risky = %q, want peer dependencies mentioning lodash", dc.Risky)
+		}
+	})
+}
+
+func makeGraph(nodes ...*Node) *Graph {
+	g := &Graph{Format: FormatNpm, Version: "3", Nodes: make(map[string]*Node, len(nodes)), Projects: map[string]string{}}
+	for _, n := range nodes {
+		g.Nodes[n.ID] = n
+		if n.Project != "" {
+			g.Projects[n.Project] = n.ID
+		}
+	}
+	return g
+}
+
+func TestClosureHashMatchesLegacyClosure(t *testing.T) {
+	checkPair := func(t *testing.T, name string, base, head *Graph, bid, hid string, wantChanged bool) {
+		t.Helper()
+		legacy := !maps.Equal(base.Closure(bid), head.Closure(hid))
+		got := ClosureChanged(base, head, bid, hid)
+		if legacy != wantChanged {
+			t.Fatalf("%s: legacy ClosureChanged = %v, want %v", name, legacy, wantChanged)
+		}
+		if got != legacy {
+			t.Fatalf("%s: ClosureChanged = %v, legacy = %v", name, got, legacy)
+		}
+	}
+
+	// 1. Diamond with renamed internal node IDs (identical Idents and edges).
+	dBase := makeGraph(
+		&Node{ID: "p", Ident: "P", Deps: map[string]string{"a": "a", "b": "b"}},
+		&Node{ID: "a", Ident: "A", Deps: map[string]string{"c": "c"}},
+		&Node{ID: "b", Ident: "B", Deps: map[string]string{"c": "c"}},
+		&Node{ID: "c", Ident: "C"},
+	)
+	dHeadSame := makeGraph(
+		&Node{ID: "p2", Ident: "P", Deps: map[string]string{"a": "a2", "b": "b2"}},
+		&Node{ID: "a2", Ident: "A", Deps: map[string]string{"c": "c2"}},
+		&Node{ID: "b2", Ident: "B", Deps: map[string]string{"c": "c2"}},
+		&Node{ID: "c2", Ident: "C"},
+	)
+	dHeadDiff := makeGraph(
+		&Node{ID: "p2", Ident: "P", Deps: map[string]string{"a": "a2", "b": "b2"}},
+		&Node{ID: "a2", Ident: "A", Deps: map[string]string{"c": "c2"}},
+		&Node{ID: "b2", Ident: "B", Deps: map[string]string{"c": "c2"}},
+		&Node{ID: "c2", Ident: "C-v2"},
+	)
+	checkPair(t, "diamond renamed IDs equal", dBase, dHeadSame, "p", "p2", false)
+	checkPair(t, "diamond leaf changed", dBase, dHeadDiff, "p", "p2", true)
+
+	// 2. Self-loop vs acyclic leaf.
+	selfLoop := makeGraph(&Node{ID: "a", Ident: "A", Deps: map[string]string{"self": "a"}})
+	noLoop := makeGraph(&Node{ID: "a", Ident: "A"})
+	checkPair(t, "self-loop vs leaf", selfLoop, noLoop, "a", "a", true)
+	checkPair(t, "self-loop equal", selfLoop, makeGraph(&Node{ID: "x", Ident: "A", Deps: map[string]string{"self": "x"}}), "a", "x", false)
+
+	// 3. Multi-node cycle (SCC) with outgoing leaf, entry-point swap, and renamed IDs.
+	cBase := makeGraph(
+		&Node{ID: "r", Ident: "R", Deps: map[string]string{"entry": "a"}},
+		&Node{ID: "a", Ident: "A", Deps: map[string]string{"next": "b", "leaf": "l"}},
+		&Node{ID: "b", Ident: "B", Deps: map[string]string{"next": "c"}},
+		&Node{ID: "c", Ident: "C", Deps: map[string]string{"next": "a"}},
+		&Node{ID: "l", Ident: "L"},
+	)
+	cHeadSame := makeGraph(
+		&Node{ID: "r2", Ident: "R", Deps: map[string]string{"entry": "a2"}},
+		&Node{ID: "a2", Ident: "A", Deps: map[string]string{"next": "b2", "leaf": "l2"}},
+		&Node{ID: "b2", Ident: "B", Deps: map[string]string{"next": "c2"}},
+		&Node{ID: "c2", Ident: "C", Deps: map[string]string{"next": "a2"}},
+		&Node{ID: "l2", Ident: "L"},
+	)
+	cHeadEntrySwap := makeGraph(
+		&Node{ID: "r2", Ident: "R", Deps: map[string]string{"entry": "b2"}},
+		&Node{ID: "a2", Ident: "A", Deps: map[string]string{"next": "b2", "leaf": "l2"}},
+		&Node{ID: "b2", Ident: "B", Deps: map[string]string{"next": "c2"}},
+		&Node{ID: "c2", Ident: "C", Deps: map[string]string{"next": "a2"}},
+		&Node{ID: "l2", Ident: "L"},
+	)
+	cHeadLeafDiff := makeGraph(
+		&Node{ID: "r2", Ident: "R", Deps: map[string]string{"entry": "a2"}},
+		&Node{ID: "a2", Ident: "A", Deps: map[string]string{"next": "b2", "leaf": "l2"}},
+		&Node{ID: "b2", Ident: "B", Deps: map[string]string{"next": "c2"}},
+		&Node{ID: "c2", Ident: "C", Deps: map[string]string{"next": "a2"}},
+		&Node{ID: "l2", Ident: "L2"},
+	)
+	checkPair(t, "3-cycle equal with renamed IDs", cBase, cHeadSame, "r", "r2", false)
+	checkPair(t, "3-cycle SCC internal nodes equal", cBase, cHeadSame, "a", "b2", false)
+	checkPair(t, "3-cycle entry swap detected from parent", cBase, cHeadEntrySwap, "r", "r2", true)
+	checkPair(t, "3-cycle outgoing leaf changed", cBase, cHeadLeafDiff, "r", "r2", true)
+
+	// 4. Dangling / missing target nodes.
+	mBase := makeGraph(&Node{ID: "p", Ident: "P", Deps: map[string]string{"opt": MissingID("opt")}})
+	mHeadSame := makeGraph(&Node{ID: "p", Ident: "P", Deps: map[string]string{"opt": MissingID("opt")}})
+	mHeadDiff := makeGraph(&Node{ID: "p", Ident: "P", Deps: map[string]string{"opt": MissingID("opt2")}})
+	checkPair(t, "missing target equal", mBase, mHeadSame, "p", "p", false)
+	checkPair(t, "missing target changed", mBase, mHeadDiff, "p", "p", true)
+	checkPair(t, "dangling root equal", mBase, mHeadSame, MissingID("x"), MissingID("x"), false)
+	checkPair(t, "dangling root changed", mBase, mHeadSame, MissingID("x"), MissingID("y"), true)
+
+	// 5. Randomized differential property test over unique-Ident cyclic & acyclic graphs.
+	rng := rand.New(rand.NewPCG(42, 99))
+	for trial := range 60 {
+		const nNodes = 12
+		base := &Graph{Format: FormatNpm, Version: "3", Nodes: map[string]*Node{}, Projects: map[string]string{}}
+		head := &Graph{Format: FormatNpm, Version: "3", Nodes: map[string]*Node{}, Projects: map[string]string{}}
+		for i := range nNodes {
+			id := fmt.Sprintf("n%d", i)
+			hid := fmt.Sprintf("h%d", i) // distinct Node.IDs on head to verify ID-invariance
+			ident := fmt.Sprintf("pkg-%d@1.0.0", i)
+			base.Nodes[id] = &Node{ID: id, Ident: ident, Deps: map[string]string{}}
+			head.Nodes[hid] = &Node{ID: hid, Ident: ident, Deps: map[string]string{}}
+		}
+		for i := range nNodes {
+			deg := rng.IntN(4)
+			for e := range deg {
+				dep := fmt.Sprintf("d%d", e)
+				if rng.IntN(10) == 0 {
+					m := MissingID(fmt.Sprintf("m%d", rng.IntN(3)))
+					base.Nodes[fmt.Sprintf("n%d", i)].Deps[dep] = m
+					head.Nodes[fmt.Sprintf("h%d", i)].Deps[dep] = m
+					continue
+				}
+				to := rng.IntN(nNodes)
+				base.Nodes[fmt.Sprintf("n%d", i)].Deps[dep] = fmt.Sprintf("n%d", to)
+				head.Nodes[fmt.Sprintf("h%d", i)].Deps[dep] = fmt.Sprintf("h%d", to)
+			}
+		}
+		// Apply a random mutation to head in half the trials.
+		if trial%2 == 1 {
+			switch rng.IntN(3) {
+			case 0: // mutate one Ident
+				k := fmt.Sprintf("h%d", rng.IntN(nNodes))
+				head.Nodes[k].Ident += "-mut"
+			case 1: // retarget or add one edge
+				from := fmt.Sprintf("h%d", rng.IntN(nNodes))
+				to := fmt.Sprintf("h%d", rng.IntN(nNodes))
+				head.Nodes[from].Deps[fmt.Sprintf("d%d", rng.IntN(4))] = to
+			case 2: // delete one edge if present
+				from := fmt.Sprintf("h%d", rng.IntN(nNodes))
+				for dep := range head.Nodes[from].Deps {
+					delete(head.Nodes[from].Deps, dep)
+					break
+				}
+			}
+		}
+		for i := range nNodes {
+			bid, hid := fmt.Sprintf("n%d", i), fmt.Sprintf("h%d", i)
+			legacy := !maps.Equal(base.Closure(bid), head.Closure(hid))
+			got := ClosureChanged(base, head, bid, hid)
+			if got != legacy {
+				t.Fatalf("trial %d node %d: ClosureChanged=%v, legacy=%v", trial, i, got, legacy)
+			}
+		}
+	}
+}
+
+func TestClosureHashConcurrent(t *testing.T) {
+	base, head := syntheticMonorepoLockfile(10, 40)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := range 10 {
+				p := fmt.Sprintf("packages/p%02d", (i+w)%10)
+				_ = ClosureChanged(base, head, base.Projects[p], head.Projects[p])
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func syntheticMonorepoLockfile(numProjects, numShared int) (*Graph, *Graph) {
+	build := func(mutLeaf bool, patchHash string) *Graph {
+		g := &Graph{
+			Format:       FormatPnpm,
+			Version:      "6.0",
+			Nodes:        make(map[string]*Node, numProjects+numShared),
+			Projects:     make(map[string]string, numProjects),
+			Patches:      map[string]string{"pkg-5@1.0.0": patchHash},
+			ScriptsKnown: true,
+		}
+		for i := range numShared {
+			id := fmt.Sprintf("pkg-%d", i)
+			ver := "1.0.0"
+			if mutLeaf && i == numShared-1 {
+				ver = "1.0.1"
+			}
+			n := &Node{
+				ID:      id,
+				Name:    id,
+				Package: id,
+				Version: ver,
+				Ident:   fmt.Sprintf("pnpm %s@%s sha512-%s", id, ver, ver),
+				Deps:    map[string]string{},
+			}
+			// Layered DAG with diamonds plus one small 2-cycle (nodes 10 <-> 11).
+			for step := 1; step <= 3; step++ {
+				if to := i + step*3; to < numShared {
+					n.Deps[fmt.Sprintf("d%d", step)] = fmt.Sprintf("pkg-%d", to)
+				}
+			}
+			if i == 10 && numShared > 11 {
+				n.Deps["cyc"] = "pkg-11"
+			}
+			if i == 11 {
+				n.Deps["cyc"] = "pkg-10"
+			}
+			g.Nodes[id] = n
+		}
+		for p := range numProjects {
+			dir := fmt.Sprintf("packages/p%02d", p)
+			pid := "proj:" + dir
+			deps := make(map[string]string, 25)
+			// Spread direct dependencies across the shared DAG so ~5 projects hit the mutated leaf.
+			baseIdx := (p * 3) % max(1, numShared-25)
+			for d := range 25 {
+				idx := (baseIdx + d) % numShared
+				if p >= 5 && idx == numShared-1 {
+					idx = 0
+				}
+				depID := fmt.Sprintf("pkg-%d", idx)
+				deps[depID] = depID
+			}
+			g.Nodes[pid] = &Node{ID: pid, Name: dir, Ident: "project " + dir, Project: dir, Local: true, Deps: deps}
+			g.Projects[dir] = pid
+		}
+		return g
+	}
+	return build(false, "h1"), build(true, "h2")
+}
+
+func BenchmarkCompareDirectChanges(b *testing.B) {
+	base, head := syntheticMonorepoLockfile(40, 150)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		// Reset memoized closure indices each iteration to measure cold per-commit Compare + DirectChanges cost.
+		base.ResetClosures()
+		head.ResetClosures()
+		d, err := Compare(base, head)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, pr := range d.ChangedProjects() {
+			_ = d.DirectChanges(pr)
+		}
+	}
+}
+
+// Two copies of one package (same Ident) whose children swap: the set comparison sees the same packages and edges, the
+// structural comparison sees each copy depend on another version. The structural result is the intended one: the copy
+// that P imports now loads c@1.2.
+func TestClosureStructuralDuplicateIdents(t *testing.T) {
+	base := makeGraph(
+		&Node{ID: "p", Ident: "P", Project: ".", Deps: map[string]string{"a": "a", "x": "x"}},
+		&Node{ID: "a", Ident: "A", Deps: map[string]string{"c": "c1"}},
+		&Node{ID: "x", Ident: "X", Deps: map[string]string{"a": "a2"}},
+		&Node{ID: "a2", Ident: "A", Deps: map[string]string{"c": "c2"}},
+		&Node{ID: "c1", Ident: "C@1.0"},
+		&Node{ID: "c2", Ident: "C@1.2"},
+	)
+	head := makeGraph(
+		&Node{ID: "p", Ident: "P", Project: ".", Deps: map[string]string{"a": "a", "x": "x"}},
+		&Node{ID: "a", Ident: "A", Deps: map[string]string{"c": "c2"}},
+		&Node{ID: "x", Ident: "X", Deps: map[string]string{"a": "a2"}},
+		&Node{ID: "a2", Ident: "A", Deps: map[string]string{"c": "c1"}},
+		&Node{ID: "c1", Ident: "C@1.0"},
+		&Node{ID: "c2", Ident: "C@1.2"},
+	)
+	if !maps.Equal(base.Closure("p"), head.Closure("p")) {
+		t.Fatal("fixture: the Closure sets should be equal")
+	}
+	if !ClosureChanged(base, head, "p", "p") {
+		t.Fatal("ClosureChanged = false, want true: the copy of A that P imports now depends on C@1.2")
+	}
+	if !ClosureChanged(base, head, "a", "a") {
+		t.Fatal("ClosureChanged(a) = false, want true")
+	}
+	if ClosureChanged(base, head, "c1", "c1") {
+		t.Fatal("ClosureChanged(c1) = true, want false")
+	}
+	d, err := Compare(base, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.ChangedProjects(); !slices.Equal(got, []string{"."}) {
+		t.Fatalf("ChangedProjects = %v, want [.]", got)
+	}
+	if dc := d.DirectChanges("."); !slices.Contains(dc.Deps, "a") || !slices.Contains(dc.Deps, "x") {
+		t.Fatalf("DirectChanges.Deps = %v, want a and x", dc.Deps)
+	}
+}
+
+// A Graph modified after a comparison keeps its memoized hashes until ResetClosures.
+func TestResetClosures(t *testing.T) {
+	base := makeGraph(&Node{ID: "p", Ident: "P", Deps: map[string]string{"c": "c"}}, &Node{ID: "c", Ident: "C@1"})
+	head := makeGraph(&Node{ID: "p", Ident: "P", Deps: map[string]string{"c": "c"}}, &Node{ID: "c", Ident: "C@1"})
+	if ClosureChanged(base, head, "p", "p") {
+		t.Fatal("equal graphs reported changed")
+	}
+	head.Nodes["c"].Ident = "C@2"
+	head.ResetClosures()
+	if !ClosureChanged(base, head, "p", "p") {
+		t.Fatal("after ResetClosures the modified graph should compare changed")
 	}
 }

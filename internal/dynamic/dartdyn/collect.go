@@ -170,7 +170,8 @@ func Collect(ctx context.Context, opt RunOptions, units []Unit) ([]Outcome, erro
 				// A run that ends after ctx is done may have been killed by the cancellation: do not store it as finished.
 				finished[i] = ctx.Err() == nil
 				done++
-				if opt.Progress != nil {
+				// Report only finished runs: a unit cut short by the cancellation is not stored, so it is not reported as failed.
+				if opt.Progress != nil && finished[i] {
 					opt.Progress(done, len(units), o)
 				}
 				mu.Unlock()

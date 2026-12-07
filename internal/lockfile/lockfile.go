@@ -9,18 +9,26 @@
 // A graph has one node per installed package and one node per project (workspace member). The closure of a project is
 // every node reachable from its project node, together with every resolved edge; two closures are equal when the same
 // packages (by full lockfile content: version, integrity, source, resolution...) are reached through the same edges.
+// The comparison is structural: it compares the reachable graph shape, not only the set of (package, edge) pairs, so
+// two copies of one package (same lockfile entry) whose dependencies differ are told apart, as when npm swaps which
+// nested copy is hoisted. Every closure equal under this comparison has the same Closure set, never the reverse.
 // A project reached through a workspace link is part of the closure of its dependents, so a dependency change of a
 // workspace package also changes the closure of every project that depends on it.
 package lockfile
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"path"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 // Formats.
@@ -67,7 +75,16 @@ type Graph struct {
 	Projects map[string]string
 	// ScriptsKnown: the format records which packages run install scripts (pnpm 9.0 does not).
 	ScriptsKnown bool
+
+	// closures memoizes the closure hashes on the first comparison. A Graph must not be modified (Nodes, Projects, a
+	// node's Deps or Ident) after it has been compared, unless ResetClosures is called: comparisons would otherwise use
+	// stale hashes and miss a change.
+	closures atomic.Pointer[closureIndex]
 }
+
+// ResetClosures drops the memoized closure hashes, so the next comparison recomputes them. Call it after modifying a
+// Graph that has already been compared.
+func (g *Graph) ResetClosures() { g.closures.Store(nil) }
 
 // MissingID is the node ID of a dependency the lockfile does not resolve (an optional or peer dependency not installed).
 func MissingID(name string) string { return "<missing:" + name + ">" }
@@ -157,16 +174,233 @@ func (g *Graph) Packages(id string) []string {
 	return out
 }
 
-func equalSets(a, b map[string]bool) bool {
-	if len(a) != len(b) {
-		return false
+type closureIndex struct {
+	hashes map[string][32]byte
+}
+
+type sccEdge struct {
+	from  string
+	dep   string
+	to    string
+	child [32]byte
+	ext   bool
+}
+
+func compareSCCEdge(a, b sccEdge) int {
+	if c := strings.Compare(a.from, b.from); c != 0 {
+		return c
 	}
-	for k := range a {
-		if !b[k] {
-			return false
+	if c := strings.Compare(a.dep, b.dep); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.to, b.to); c != 0 {
+		return c
+	}
+	if a.ext != b.ext {
+		if !a.ext {
+			return -1
+		}
+		return 1
+	}
+	return bytes.Compare(a.child[:], b.child[:])
+}
+
+func hashLeaf(ident string) [32]byte {
+	h := sha256.New()
+	var lenBuf [8]byte
+	h.Write([]byte{1})
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(ident)))
+	h.Write(lenBuf[:])
+	_, _ = io.WriteString(h, ident)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func (g *Graph) closureIndex() *closureIndex {
+	if idx := g.closures.Load(); idx != nil {
+		return idx
+	}
+	idx := computeClosureIndex(g)
+	if g.closures.CompareAndSwap(nil, idx) {
+		return idx
+	}
+	return g.closures.Load()
+}
+
+// closureHash returns the memoized structural SHA-256 fingerprint of node id's transitive closure.
+// Two closures with equal hashes always have equal Closure(id) sets.
+func (g *Graph) closureHash(id string) [32]byte {
+	if idx := g.closureIndex(); idx != nil {
+		if h, ok := idx.hashes[id]; ok {
+			return h
 		}
 	}
-	return true
+	return hashLeaf(id)
+}
+
+// computeClosureIndex computes structural closure hashes for every node of g in O(V + E log d) time
+// using Tarjan's strongly connected components (which pop in reverse topological order).
+func computeClosureIndex(g *Graph) *closureIndex {
+	hashes := make(map[string][32]byte, len(g.Nodes))
+	index := make(map[string]int, len(g.Nodes))
+	low := make(map[string]int, len(g.Nodes))
+	onStack := make(map[string]bool, len(g.Nodes))
+	var stack []string
+	nextIdx := 1
+
+	h := sha256.New()
+	var lenBuf [8]byte
+	writeStr := func(s string) {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		h.Write(lenBuf[:])
+		_, _ = io.WriteString(h, s)
+	}
+	hashOf := func(id string) [32]byte {
+		if v, ok := hashes[id]; ok {
+			return v
+		}
+		return hashLeaf(id)
+	}
+
+	var idents []string
+	var edges []sccEdge
+
+	hashComp := func(comp []string) [32]byte {
+		h.Reset()
+		if len(comp) == 1 {
+			id := comp[0]
+			n := g.Nodes[id]
+			if n == nil {
+				return hashLeaf(id)
+			}
+			h.Write([]byte{1})
+			writeStr(n.Ident)
+			if len(n.Deps) > 0 {
+				edges = edges[:0]
+				for dep, to := range n.Deps {
+					if to == id {
+						edges = append(edges, sccEdge{from: n.Ident, dep: dep, to: n.Ident})
+					} else {
+						edges = append(edges, sccEdge{from: n.Ident, dep: dep, to: g.ident(to), child: hashOf(to), ext: true})
+					}
+				}
+				slices.SortFunc(edges, compareSCCEdge)
+				for _, e := range edges {
+					h.Write([]byte{2})
+					writeStr(e.from)
+					writeStr(e.dep)
+					writeStr(e.to)
+					if e.ext {
+						h.Write([]byte{1})
+						h.Write(e.child[:])
+					} else {
+						h.Write([]byte{0})
+					}
+				}
+			}
+			var sum [32]byte
+			h.Sum(sum[:0])
+			return sum
+		}
+
+		inComp := make(map[string]bool, len(comp))
+		idents = idents[:0]
+		edges = edges[:0]
+		for _, id := range comp {
+			inComp[id] = true
+			if n := g.Nodes[id]; n != nil {
+				idents = append(idents, n.Ident)
+			} else {
+				idents = append(idents, id)
+			}
+		}
+		slices.Sort(idents)
+		idents = slices.Compact(idents)
+		for _, id := range comp {
+			n := g.Nodes[id]
+			if n == nil {
+				continue
+			}
+			for dep, to := range n.Deps {
+				if inComp[to] {
+					edges = append(edges, sccEdge{from: n.Ident, dep: dep, to: g.ident(to)})
+				} else {
+					edges = append(edges, sccEdge{from: n.Ident, dep: dep, to: g.ident(to), child: hashOf(to), ext: true})
+				}
+			}
+		}
+		slices.SortFunc(edges, compareSCCEdge)
+		edges = slices.Compact(edges)
+		for _, ident := range idents {
+			h.Write([]byte{1})
+			writeStr(ident)
+		}
+		for _, e := range edges {
+			h.Write([]byte{2})
+			writeStr(e.from)
+			writeStr(e.dep)
+			writeStr(e.to)
+			if e.ext {
+				h.Write([]byte{1})
+				h.Write(e.child[:])
+			} else {
+				h.Write([]byte{0})
+			}
+		}
+		var sum [32]byte
+		h.Sum(sum[:0])
+		return sum
+	}
+
+	var strongConnect func(v string)
+	strongConnect = func(v string) {
+		index[v] = nextIdx
+		low[v] = nextIdx
+		nextIdx++
+		stack = append(stack, v)
+		onStack[v] = true
+
+		if n := g.Nodes[v]; n != nil {
+			for _, w := range n.Deps {
+				if _, ok := g.Nodes[w]; !ok {
+					continue
+				}
+				if index[w] == 0 {
+					strongConnect(w)
+					if low[w] < low[v] {
+						low[v] = low[w]
+					}
+				} else if onStack[w] {
+					if index[w] < low[v] {
+						low[v] = index[w]
+					}
+				}
+			}
+		}
+
+		if low[v] == index[v] {
+			i := len(stack) - 1
+			for stack[i] != v {
+				onStack[stack[i]] = false
+				i--
+			}
+			onStack[v] = false
+			comp := stack[i:]
+			sum := hashComp(comp)
+			for _, id := range comp {
+				hashes[id] = sum
+			}
+			stack = stack[:i]
+		}
+	}
+
+	for id := range g.Nodes {
+		if index[id] == 0 {
+			strongConnect(id)
+		}
+	}
+	return &closureIndex{hashes: hashes}
 }
 
 // Diff is the comparison of two graphs of the same lockfile.
@@ -176,6 +410,11 @@ type Diff struct {
 	Changed map[string]bool
 	// Names: names of the packages whose content differs between the sides (a node identity present on one side only).
 	Names map[string]bool
+
+	basePatched        map[string]bool // base node IDs selected by a changed patch
+	headPatched        map[string]bool // head node IDs selected by a changed patch
+	baseReachesPatched map[string]bool // base node IDs whose closure reaches basePatched
+	headReachesPatched map[string]bool // head node IDs whose closure reaches headPatched
 }
 
 // IncomparableError is returned by Compare when two graphs cannot be compared (level L0).
@@ -221,7 +460,16 @@ func Compare(base, head *Graph) (*Diff, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Diff{Base: base, Head: head, Changed: map[string]bool{}, Names: map[string]bool{}}
+	d := &Diff{
+		Base:               base,
+		Head:               head,
+		Changed:            map[string]bool{},
+		Names:              map[string]bool{},
+		basePatched:        bp,
+		headPatched:        hp,
+		baseReachesPatched: ancestorsOf(base, bp),
+		headReachesPatched: ancestorsOf(head, hp),
+	}
 	dirs := map[string]bool{}
 	for p := range base.Projects {
 		dirs[p] = true
@@ -232,7 +480,7 @@ func Compare(base, head *Graph) (*Diff, error) {
 	for p := range dirs {
 		bi, ok1 := base.Projects[p]
 		hi, ok2 := head.Projects[p]
-		if !ok1 || !ok2 || !equalSets(base.Closure(bi), head.Closure(hi)) || reaches(base, bi, bp) || reaches(head, hi, hp) {
+		if !ok1 || !ok2 || base.closureHash(bi) != head.closureHash(hi) || d.baseReachesPatched[bi] || d.headReachesPatched[hi] {
 			d.Changed[p] = true
 		}
 	}
@@ -312,17 +560,39 @@ func patchedNodes(base, head *Graph) (bp, hp map[string]bool, err error) {
 	return bp, hp, nil
 }
 
-// reaches reports whether a node of ids is in the closure of id.
-func reaches(g *Graph, id string, ids map[string]bool) bool {
-	if len(ids) == 0 {
-		return false
+// ancestorsOf returns the set of node IDs in g whose closure reaches at least one node in targets.
+func ancestorsOf(g *Graph, targets map[string]bool) map[string]bool {
+	if len(targets) == 0 {
+		return nil
 	}
-	for _, n := range g.Packages(id) {
-		if ids[n] {
-			return true
+	rev := make(map[string][]string, len(g.Nodes))
+	for from, n := range g.Nodes {
+		if n == nil {
+			continue
+		}
+		for _, to := range n.Deps {
+			rev[to] = append(rev[to], from)
 		}
 	}
-	return false
+	seen := make(map[string]bool, len(targets))
+	queue := make([]string, 0, len(targets))
+	for id := range targets {
+		if !seen[id] {
+			seen[id] = true
+			queue = append(queue, id)
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, prev := range rev[cur] {
+			if !seen[prev] {
+				seen[prev] = true
+				queue = append(queue, prev)
+			}
+		}
+	}
+	return seen
 }
 
 // ChangedProjects returns the sorted directories of the projects whose closure changed.
@@ -378,7 +648,8 @@ func (d *Diff) DirectChanges(dir string) Direct {
 		if !okb || !okh {
 			return Direct{Risky: fmt.Sprintf("direct dependency %q added or removed", name)}
 		}
-		if equalSets(d.Base.Closure(bt), d.Head.Closure(ht)) {
+		if d.Base.ident(bt) == d.Head.ident(ht) && d.Base.closureHash(bt) == d.Head.closureHash(ht) &&
+			!d.baseReachesPatched[bt] && !d.headReachesPatched[ht] {
 			continue
 		}
 		for _, g := range []struct {
@@ -402,10 +673,10 @@ func (d *Diff) DirectChanges(dir string) Direct {
 		hIdent[d.Head.ident(id)] = true
 	}
 	bins := map[string]bool{}
-	check := func(g *Graph, ids []string, other map[string]bool) string {
+	check := func(g *Graph, ids []string, other, patched map[string]bool) string {
 		for _, id := range ids {
 			n, ok := g.Nodes[id]
-			if !ok || other[n.Ident] {
+			if !ok || (other[n.Ident] && !patched[id]) {
 				continue
 			}
 			for _, b := range n.Bins {
@@ -422,10 +693,10 @@ func (d *Diff) DirectChanges(dir string) Direct {
 		}
 		return ""
 	}
-	if r := check(d.Base, bc, hIdent); r != "" {
+	if r := check(d.Base, bc, hIdent, d.basePatched); r != "" {
 		return Direct{Deps: out.Deps, Risky: r}
 	}
-	if r := check(d.Head, hc, bIdent); r != "" {
+	if r := check(d.Head, hc, bIdent, d.headPatched); r != "" {
 		return Direct{Deps: out.Deps, Risky: r}
 	}
 	for b := range bins {
@@ -463,6 +734,9 @@ func join(dir, rel string) (string, bool) {
 }
 
 // ClosureChanged reports whether the closure of node bid in base differs from the closure of node hid in head.
+// The comparison is structural (see the package comment): it reports a change whenever the Closure sets differ, and
+// also when they are equal but two copies of one package swapped their dependencies. The hashes are memoized on the
+// graphs; see Graph.ResetClosures.
 func ClosureChanged(base, head *Graph, bid, hid string) bool {
-	return !equalSets(base.Closure(bid), head.Closure(hid))
+	return base.closureHash(bid) != head.closureHash(hid)
 }
