@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/qxbao/bgraph"
 )
 
 func TestUpsertRemoveBlock(t *testing.T) {
@@ -387,5 +391,81 @@ func TestSpecs(t *testing.T) {
 	}
 	if _, err := (&Tools{}).Call(context.Background(), "nope", nil); err == nil {
 		t.Error("unknown tool accepted")
+	}
+}
+
+func TestAgentTestCommandsRunnerArgsParity(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		c := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@e", "-c", "core.autocrlf=false"}, args...)...)
+		c.Dir = root
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit("init", "-q", "-b", "main")
+	write("pyproject.toml", "[tool.pytest.ini_options]\n")
+	write("src/root_mod.py", "X = 1\n")
+	write("tests/test_root.py", "from src.root_mod import X\ndef test_r(): assert X == 1\n")
+	write("services/api/pyproject.toml", "[tool.pytest.ini_options]\n")
+	write("services/api/api_mod.py", "Y = 1\n")
+	write("services/api/test_api.py", "from api_mod import Y\ndef test_a(): assert Y == 1\n")
+	write("bgraph.toml", `[runner_args]
+pytest = ["-k", "smoke"]
+"pytest@services/api" = ["-m", "not slow"]
+
+[runner_env]
+pytest = ["GLOBAL_PY=1"]
+"pytest@services/api" = ["API_ENV=staging"]
+`)
+	runGit("add", "-A")
+	runGit("commit", "-q", "-m", "init")
+	write("src/root_mod.py", "X = 2\n")
+	write("services/api/api_mod.py", "Y = 2\n")
+
+	ctx := context.Background()
+	ix, err := bgraph.Open(ctx, root, bgraph.Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+
+	tools := NewTools(ix)
+	out, err := tools.TestCommands(ctx, TestCommandsInput{Base: "HEAD"})
+	if err != nil || len(out.Commands) != 2 {
+		t.Fatalf("TestCommands: %+v (%v)", out, err)
+	}
+	// Commands sorted by project: "." then "services/api".
+	cRoot, cAPI := out.Commands[0], out.Commands[1]
+	if !slices.Equal(cRoot.Env, []string{"GLOBAL_PY=1"}) || !strings.HasSuffix(cRoot.Shell, "tests/test_root.py -k smoke") ||
+		!strings.HasPrefix(cRoot.Shell, "GLOBAL_PY=1 ") {
+		t.Errorf("root command mismatch: %+v", cRoot)
+	}
+	wantAPIShell := "(cd services/api && API_ENV=staging python -m pytest --rootdir . -c pyproject.toml test_api.py -m 'not slow')"
+	if !slices.Equal(cAPI.Env, []string{"API_ENV=staging"}) || cAPI.Shell != wantAPIShell {
+		t.Errorf("services/api command = %+v, want shell %q", cAPI, wantAPIShell)
+	}
+
+	raw, err := tools.TestCommands(ctx, TestCommandsInput{Base: "HEAD", NoRunnerArgs: true})
+	if err != nil || len(raw.Commands) != 2 {
+		t.Fatalf("TestCommands(NoRunnerArgs): %+v (%v)", raw, err)
+	}
+	if len(raw.Commands[0].Env) != 0 || strings.Contains(raw.Commands[0].Shell, "-k smoke") ||
+		len(raw.Commands[1].Env) != 0 || strings.Contains(raw.Commands[1].Shell, "not slow") {
+		t.Errorf("NoRunnerArgs failed to omit setup: %+v", raw.Commands)
 	}
 }

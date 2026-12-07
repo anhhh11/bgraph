@@ -48,7 +48,7 @@ Usage:
   bgraph affected   [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--json] [--failed ID,...] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
   bgraph explain    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--json] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env] <test|file>
   bgraph unresolved [--root DIR] [--state-dir DIR] [--rev REF] [--class unknown|dynamic|ambiguous|uncertain_scan] [--json]
-  bgraph command    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--full-threshold RATIO] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--json] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
+  bgraph command    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--full-threshold RATIO] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--no-runner-args] [--json] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
   bgraph dependents [--root DIR] [--state-dir DIR] [--rev REF] [--json] <file> [<file> ...]
   bgraph index      [--root DIR] [--state-dir DIR] [--rev REF] [--json]
   bgraph mcp        [--root DIR] [--state-dir DIR]  (MCP server on stdio)
@@ -105,7 +105,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	stateDir := fs.String("state-dir", "", "durable state and cache directory (overrides $BGRAPH_CACHE_DIR and user cache dir)")
 	var base, head, rev, failed, class, listDir, buildDir, buildConfig, python, nodeExe, rubyExe, phpExe, goExe string
 	var fullThreshold float64
-	var asJSON bool
+	var asJSON, noRunnerArgs bool
 	var dyn dynamicFlag
 	var trust bool
 	switch cmd {
@@ -147,6 +147,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fs.StringVar(&listDir, "list-dir", "", "directory to write the list file to")
 		fs.StringVar(&buildDir, "build-dir", "", "configured CTest or Meson build directory (default: build relative to each project)")
 		fs.StringVar(&buildConfig, "build-config", "", "CMake build configuration for multi-config generators")
+		fs.BoolVar(&noRunnerArgs, "no-runner-args", false, "do not apply [runner_args] and [runner_env] from bgraph.toml")
 		fs.BoolVar(&asJSON, "json", false, "in JSON")
 	}
 	if err := fs.Parse(rest); err != nil {
@@ -301,7 +302,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, l)
 		}
 	case "command":
-		plan, err := bgraph.Commands(sel, bgraph.CommandOptions{ListDir: listDir, BuildDir: buildDir, BuildConfig: buildConfig, FullThreshold: fullThreshold})
+		plan, err := bgraph.Commands(sel, bgraph.CommandOptions{ListDir: listDir, BuildDir: buildDir, BuildConfig: buildConfig, FullThreshold: fullThreshold, NoRunnerArgs: noRunnerArgs})
 		if err != nil {
 			return fail(err)
 		}

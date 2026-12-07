@@ -48,6 +48,8 @@ func phpCommands(tests []model.SelectedTest, opt Options) ([]Command, []string, 
 				}
 				argv = append(argv, "--test-directory="+dir)
 			}
+			argv = append(argv, t.RunnerArgs...)
+			env := mergeEnv(t.RunnerEnv)
 			if t.ClassFilter {
 				if len(t.Classes) == 0 {
 					notes = append(notes, fmt.Sprintf("php: PHP layer: no test file of %s is affected; nothing runs for it", t.Unit))
@@ -67,13 +69,13 @@ func phpCommands(tests []model.SelectedTest, opt Options) ([]Command, []string, 
 					narrowed = append(narrowed, rel)
 				}
 				if ok && len(strings.Join(narrowed, " ")) <= maxArgs(opt) {
-					commands = append(commands, Command{Runner: t.Runner, Project: project, Argv: narrowed,
+					commands = append(commands, Command{Runner: t.Runner, Project: project, Argv: narrowed, Env: slices.Clone(env),
 						Note: fmt.Sprintf("PHP layer: %d test files", len(t.Classes))})
 					continue
 				}
 				notes = append(notes, fmt.Sprintf("php: the %d test files kept by the PHP layer for %s do not fit on one command line: the whole unit runs", len(t.Classes), t.Unit))
 			}
-			commands = append(commands, Command{Runner: t.Runner, Project: project, Argv: argv})
+			commands = append(commands, Command{Runner: t.Runner, Project: project, Argv: argv, Env: env})
 			continue
 		}
 		if len(t.RunnerPaths) == 0 {
@@ -99,7 +101,8 @@ func phpCommands(tests []model.SelectedTest, opt Options) ([]Command, []string, 
 			if strings.HasPrefix(rel, "-") {
 				rel = "./" + rel
 			}
-			commands = append(commands, Command{Runner: t.Runner, Project: project, Argv: append(args, rel)})
+			args = append(args, t.RunnerArgs...)
+			commands = append(commands, Command{Runner: t.Runner, Project: project, Argv: append(args, rel), Env: mergeEnv(t.RunnerEnv)})
 		}
 	}
 	for _, c := range commands {

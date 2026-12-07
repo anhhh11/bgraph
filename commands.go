@@ -17,7 +17,7 @@ type (
 	Command = runner.Command
 	// CommandOptions configures Commands: ListDir (where list files are written; "" passes arguments directly),
 	// MaxArgChars (default 8000), FullThreshold (0 = off; a selected/total unit ratio above it makes the plan full),
-	// and the native runner options BuildDir and BuildConfig.
+	// NoRunnerArgs (true omits [runner_args] and [runner_env]), and the native runner options BuildDir and BuildConfig.
 	CommandOptions = runner.Options
 )
 
@@ -80,9 +80,24 @@ func ShellLine(c Command) string {
 		q[i] = shellQuote(a)
 	}
 	line := strings.Join(q, " ")
-	for i := len(c.Env) - 1; i >= 0; i-- {
-		k, v, _ := strings.Cut(c.Env[i], "=")
-		line = k + "=" + shellQuote(v) + " " + line
+	var envPrefix []string
+	var nonIdentEnv []string
+	for _, entry := range c.Env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if isShellVarName(k) {
+			envPrefix = append(envPrefix, k+"="+shellQuote(v))
+		} else {
+			nonIdentEnv = append(nonIdentEnv, shellQuote(entry))
+		}
+	}
+	if len(nonIdentEnv) > 0 {
+		line = "env " + strings.Join(nonIdentEnv, " ") + " " + line
+	}
+	if len(envPrefix) > 0 {
+		line = strings.Join(envPrefix, " ") + " " + line
 	}
 	if c.Project != "." && c.Project != "" {
 		line = "(cd " + shellQuote(c.Project) + " && " + line + ")"
@@ -97,4 +112,17 @@ func shellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func isShellVarName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i > 0 && c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
 }
