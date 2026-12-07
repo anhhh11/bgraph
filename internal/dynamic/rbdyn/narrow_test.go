@@ -140,13 +140,86 @@ func TestNarrowMethods(t *testing.T) {
 	if s.IndexStats["narrowed"] != 2 || !strings.Contains(s.Narrowed[0].Reason, "lib/cart.rb:2") {
 		t.Errorf("stats %v reason %q", s.IndexStats, s.Narrowed[0].Reason)
 	}
-	// Comment only: everything removed, scope none.
-	head = with(map[string]string{"lib/cart.rb": "# a comment\n" + cartRb})
+	// Same-line comment only (no line shift): everything removed, scope none.
+	head = with(map[string]string{"lib/cart.rb": strings.Replace(cartRb, "class Cart", "class Cart # a comment", 1)})
 	s, _ = run(t, head, recs, "env", sel("lib/cart.rb"), change("lib/cart.rb", model.RoleSource))
 	expect(t, s, nil, units)
 	if s.Scope != model.TierNone {
 		t.Errorf("scope %s", s.Scope)
 	}
+}
+
+func TestNarrowLineShift(t *testing.T) {
+	base := with(nil)
+	recs := records(base, "env")
+	ch := change("lib/cart.rb", model.RoleSource)
+
+	t.Run("line added in first method keeps executed method below", func(t *testing.T) {
+		// Adding a line inside Cart#total (lines 2-4) shifts Cart#count (lines 6-8).
+		// count_test executed 6-8 -> kept; price_test ran no method of cart.rb -> removed.
+		head := with(map[string]string{"lib/cart.rb": strings.Replace(cartRb, "    1\n", "    x = 1\n    x\n", 1)})
+		s, why := run(t, head, recs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, []string{"test/cart_test.rb", "test/count_test.rb"}, []string{"test/price_test.rb"})
+		if !strings.Contains(s.Tests[1].Dynamic, "shifts its line numbers") {
+			t.Errorf("count_test note %q, want line-shift reason", s.Tests[1].Dynamic)
+		}
+	})
+
+	t.Run("line added in second method removes executed method above", func(t *testing.T) {
+		// Adding a line inside Cart#count (lines 6-8) only shifts lines >= 7; Cart#total (2-4) is above it.
+		head := with(map[string]string{"lib/cart.rb": strings.Replace(cartRb, "    2\n", "    y = 2\n    y\n", 1)})
+		s, why := run(t, head, recs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, []string{"test/count_test.rb"}, []string{"test/cart_test.rb", "test/price_test.rb"})
+	})
+
+	t.Run("lines moved with same line count keeps shifted method", func(t *testing.T) {
+		// Comment inserted above total() and blank line removed below total(): same line count, total() moved down.
+		shifted := strings.Replace(strings.Replace(cartRb, "class Cart\n", "class Cart\n  # note\n", 1), "  end\n\n  def count", "  end\n  def count", 1)
+		head := with(map[string]string{"lib/cart.rb": shifted})
+		s, why := run(t, head, recs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, []string{"test/cart_test.rb", "test/count_test.rb"}, []string{"test/price_test.rb"})
+	})
+
+	t.Run("comment prepended at top keeps executed methods and removes unexecuted", func(t *testing.T) {
+		head := with(map[string]string{"lib/cart.rb": "# header comment\n" + cartRb})
+		s, why := run(t, head, recs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, []string{"test/cart_test.rb", "test/count_test.rb"}, []string{"test/price_test.rb"})
+	})
+
+	t.Run("trailing comment below all methods removes everything", func(t *testing.T) {
+		head := with(map[string]string{"lib/cart.rb": cartRb + "# trailing\n"})
+		s, why := run(t, head, recs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, nil, units)
+		if s.Scope != model.TierNone {
+			t.Errorf("scope %s, want none", s.Scope)
+		}
+	})
+
+	t.Run("shifting comment without method table keeps unit", func(t *testing.T) {
+		rs := records(base, "env")
+		delete(rs[2].Methods, "lib/cart.rb")
+		head := with(map[string]string{"lib/cart.rb": "# header comment\n" + cartRb})
+		s, why := run(t, head, rs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, units, nil)
+	})
 }
 
 func TestNarrowKeeps(t *testing.T) {
@@ -328,4 +401,61 @@ func TestMethodsFormat(t *testing.T) {
 			t.Errorf("%q parsed", bad)
 		}
 	}
+}
+
+// Review fixes of the line-shift rule: a shift below every method needs no method table, and moved load-time code keeps every
+// unit that loaded the file.
+func TestNarrowLineShiftLoadCodeAndNoTable(t *testing.T) {
+	base := with(nil)
+	ch := change("lib/cart.rb", model.RoleSource)
+
+	t.Run("trailing comment without method table narrows", func(t *testing.T) {
+		rs := records(base, "env")
+		for i := range rs {
+			delete(rs[i].Methods, "lib/cart.rb")
+		}
+		head := with(map[string]string{"lib/cart.rb": cartRb + "# trailing\n"})
+		s, why := run(t, head, rs, "env", sel("lib/cart.rb"), ch)
+		if why != "" {
+			t.Fatal(why)
+		}
+		expect(t, s, nil, units)
+	})
+
+	t.Run("moved class-level code keeps every loader", func(t *testing.T) {
+		src := "class Cart\n  def total\n    1\n  end\n\n  SRC_LINE = __LINE__\n\n  def count\n    2\n  end\nend\n"
+		b := with(map[string]string{"lib/cart.rb": src})
+		h := with(map[string]string{"lib/cart.rb": strings.Replace(src, "    1\n", "    x = 1\n    x\n", 1)})
+		rs := records(b, "env")
+		rs[0].Methods["lib/cart.rb"] = "2-4:0,8-10:0" // no test ran a method at or below the shift
+		rs[1].Methods["lib/cart.rb"] = "2-4:0,8-10:0"
+		rs[2].Methods["lib/cart.rb"] = "2-4:0,8-10:0"
+		s0 := sel("lib/cart.rb")
+		changed, why := Guard(s0, []dynamic.Change{ch}, b, h)
+		if why != "" {
+			t.Fatal(why)
+		}
+		if len(changed) != 1 || changed[0].LoadLine != 6 {
+			t.Fatalf("changed %+v, want LoadLine 6", changed)
+		}
+		s := Narrow(s0, Params{Env: "env", Records: rs, Base: b, UnitEco: unitEco(), Changed: changed})
+		expect(t, s, units, nil)
+		if !strings.Contains(s.Tests[0].Dynamic, "code that runs when the file loads (lib/cart.rb:6)") {
+			t.Errorf("note %q", s.Tests[0].Dynamic)
+		}
+	})
+
+	t.Run("only end lines below the shift: methods decide", func(t *testing.T) {
+		src := "class Cart\n  attr_reader :x\n\n  def total\n    1\n  end\n\n  private\n\n  def count\n    2\n  end\nend\n"
+		below, load, ok := ShiftedCode([]byte(src), 5)
+		if !ok || !below || load != 0 {
+			t.Fatalf("ShiftedCode(5) = %v %d %v, want true 0 true", below, load, ok)
+		}
+		if _, load, _ := ShiftedCode([]byte(src), 1); load != 2 {
+			t.Fatalf("ShiftedCode(1) load = %d, want 2 (attr_reader)", load)
+		}
+		if below, load, _ := ShiftedCode([]byte(src), 13); below || load != 0 {
+			t.Fatalf("ShiftedCode(13) = %v %d, want false 0", below, load)
+		}
+	})
 }

@@ -176,12 +176,7 @@ func (ix *Index) recordGo(ctx context.Context, opt RecordOptions, rf *rules.File
 	// Resume: the test functions whose stored record is still current are not run again (their record stays in the store).
 	var current map[string]bool
 	if opt.Resume {
-		store := opt.Out
-		if store == "" {
-			store = dynamic.StorePath(ix.stateDir, godyn.Eco)
-		}
-		old, _ := dynamic.Load(store)
-		current = godyn.Current(old, env, wt)
+		current = godyn.Current(ix.resumeRecords(opt, godyn.Eco), env, wt)
 	}
 	ropt := godyn.RunOptions{Go: exe, Probe: probe, Root: ix.repo.Root, TmpDir: ix.tmpDir(), Timeout: opt.Timeout, Jobs: opt.Jobs,
 		Env: opt.runEnv(), BuildArgs: opt.buildArgs(), TestArgs: opt.runnerTest, Keep: func(unit, sub string) bool {

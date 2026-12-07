@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/qxbao/bgraph"
@@ -36,7 +37,7 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 	jobs := fs.Int("jobs", 0, "units run in parallel (default: half the CPUs for Python, a quarter for Node; jvm and dotnet: parallel test JVMs or test hosts, default min(4, CPUs/2))")
 	timeout := fs.Duration("timeout", 10*time.Minute, "per-unit timeout (a unit that times out gets an incomplete record)")
 	allowDirty := fs.Bool("allow-dirty", false, "record a working tree that differs from HEAD")
-	resume := fs.Bool("resume", false, "go: do not run again the test functions whose stored record is still current (same environment, passed, dependencies unchanged); an interrupted recording stores what finished, so --resume continues it")
+	resume := fs.Bool("resume", false, "python, node, ruby, php, go: do not run again the units whose stored record is still current (same environment, passed, dependencies unchanged); an interrupted recording stores what finished, so --resume continues it")
 	out := fs.String("out", "", "write the records to this JSONL file instead of the state directory (import elsewhere with `bgraph dynamic import`)")
 	quiet := fs.Bool("quiet", false, "no per-unit progress")
 	asJSON := fs.Bool("json", false, "print the summary in JSON")
@@ -50,8 +51,10 @@ func runRecord(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "record: extra arguments: %v\n", fs.Args())
 		return 2
 	}
-	// Ctrl+C cancels the recording: the records of the units that finished are stored (Index.Record) before exiting.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// Ctrl+C, SIGTERM, SIGHUP (terminal closed) and SIGQUIT cancel the recording: the unit process trees are killed and the
+	// records of the units that finished are stored (Index.Record) before exiting. Uncaught, they would end bgraph and leave the
+	// unit processes (in process groups of their own on Unix) running.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
 	ix, err := bgraph.Open(ctx, *root, bgraph.Options{StateDir: *stateDir, Python: *python, Node: *nodeExe, Ruby: *rubyExe, PHP: *phpExe, Go: *goExe, TrustNativeEnv: *trust})
 	if err != nil {
