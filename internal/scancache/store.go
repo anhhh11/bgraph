@@ -1,6 +1,7 @@
 package scancache
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/url"
@@ -14,6 +15,19 @@ import (
 
 	_ "modernc.org/sqlite" // pure-Go driver, no cgo
 )
+
+// batchLookupSize is the chunk size for batched SQLite WHERE key IN (?,...) lookups in Prefetch.
+const batchLookupSize = 500
+
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n == 1 {
+		return "?"
+	}
+	return strings.Repeat("?,", n-1) + "?"
+}
 
 // schemaVersion: change when the table layout or blob encoding changes.
 // 2: scan.used (the day a row was last written or read) for pruning.
@@ -130,6 +144,10 @@ func (c *Cache) attach(file string) error {
 	if err != nil {
 		return err
 	}
+	c.getBatch, err = db.Prepare(`SELECT key, result FROM scan WHERE key IN (` + placeholders(batchLookupSize) + `)`)
+	if err != nil {
+		return err
+	}
 	// Symbolic-link targets by blob OID: content-addressed, kept across scanner versions.
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS links(oid TEXT PRIMARY KEY, target TEXT) WITHOUT ROWID`); err != nil {
 		return err
@@ -143,6 +161,10 @@ func (c *Cache) closeDB() {
 		c.get.Close()
 		c.get = nil
 	}
+	if c.getBatch != nil {
+		c.getBatch.Close()
+		c.getBatch = nil
+	}
 	if c.getLink != nil {
 		c.getLink.Close()
 		c.getLink = nil
@@ -150,6 +172,98 @@ func (c *Cache) closeDB() {
 	if c.db != nil {
 		c.db.Close()
 		c.db = nil
+	}
+}
+
+// lookupBatch loads any present keys from the durable store into c.m in chunks of batchLookupSize.
+// Corrupt rows are skipped with a warning (left as misses so scanning overwrites them); DB errors degrade to memory-only.
+func (c *Cache) lookupBatch(ctx context.Context, keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	c.mu.Lock()
+	db := c.db
+	batchStmt := c.getBatch
+	c.mu.Unlock()
+	if db == nil {
+		return
+	}
+	type loadedRow struct {
+		key string
+		res model.ScanResult
+	}
+	args := make([]any, batchLookupSize)
+	loaded := make([]loadedRow, 0, min(len(keys), batchLookupSize))
+	var corrupt []error
+
+	for i := 0; i < len(keys); i += batchLookupSize {
+		if ctx.Err() != nil {
+			return
+		}
+		chunk := keys[i:min(i+batchLookupSize, len(keys))]
+		for j, k := range chunk {
+			args[j] = k
+		}
+		var (
+			rows *sql.Rows
+			err  error
+		)
+		if len(chunk) == batchLookupSize && batchStmt != nil {
+			rows, err = batchStmt.QueryContext(ctx, args...)
+		} else {
+			q := `SELECT key, result FROM scan WHERE key IN (` + placeholders(len(chunk)) + `)`
+			rows, err = db.QueryContext(ctx, q, args[:len(chunk)]...)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			c.mu.Lock()
+			c.disableDB(err)
+			c.mu.Unlock()
+			return
+		}
+		loaded = loaded[:0]
+		corrupt = corrupt[:0]
+		var scanErr error
+		for rows.Next() {
+			var k string
+			var blob []byte
+			if err := rows.Scan(&k, &blob); err != nil {
+				scanErr = err
+				break
+			}
+			r, derr := decode(blob)
+			if derr != nil {
+				corrupt = append(corrupt, derr)
+				continue
+			}
+			loaded = append(loaded, loadedRow{key: k, res: r})
+		}
+		rerr := rows.Err()
+		_ = rows.Close()
+		if scanErr != nil {
+			rerr = scanErr
+		}
+		if rerr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			c.mu.Lock()
+			c.disableDB(rerr)
+			c.mu.Unlock()
+			return
+		}
+		if len(loaded) > 0 || len(corrupt) > 0 {
+			c.mu.Lock()
+			for _, derr := range corrupt {
+				c.warn("scancache: skipping corrupt cache row: %v", derr)
+			}
+			for _, row := range loaded {
+				c.m[row.key] = row.res
+			}
+			c.mu.Unlock()
+		}
 	}
 }
 

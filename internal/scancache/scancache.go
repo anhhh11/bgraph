@@ -44,10 +44,12 @@ type Cache struct {
 	touched  map[string]struct{} // keys read from the store whose row was last used before today (Flush marks them used)
 	db       *sql.DB             // nil: memory-only
 	get      *sql.Stmt
+	getBatch *sql.Stmt
 	getLink  *sql.Stmt
 	links    map[string]string   // blob OID of a symbolic link → its target (see LinkTarget)
 	newLinks map[string]struct{} // links not yet written to the store
 	warnings []string
+	getCalls int // single-key store queries run by lookup (tests)
 	Hits     int
 	Misses   int
 }
@@ -271,14 +273,20 @@ func cacheKey(l, p, key string) string {
 	return ScannerVersion + ":" + l + ":" + ext + ":" + key
 }
 
-// lookup searches memory, then the durable store. Does not touch Hits/Misses.
-func (c *Cache) lookup(ck string) (model.ScanResult, bool) {
+// lookup searches memory, then (if store) the durable store. Does not touch Hits/Misses.
+func (c *Cache) lookup(ck string, store bool) (model.ScanResult, bool) {
 	c.mu.Lock()
 	if r, ok := c.m[ck]; ok {
 		c.mu.Unlock()
 		return r, true
 	}
 	stmt := c.get
+	if !store {
+		stmt = nil
+	}
+	if stmt != nil {
+		c.getCalls++
+	}
 	c.mu.Unlock()
 	if stmt == nil {
 		return model.ScanResult{}, false
@@ -309,7 +317,10 @@ func (c *Cache) lookup(ck string) (model.ScanResult, bool) {
 }
 
 // Scan scans file p of tree t.
-func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) {
+func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) { return c.scan(t, p, true) }
+
+// scan is Scan; store=false skips the durable store lookup, for keys a batch lookup already found missing there.
+func (c *Cache) scan(t tree.Tree, p string, store bool) (model.ScanResult, error) {
 	l := lang(p)
 	if l == "" {
 		return model.ScanResult{}, fmt.Errorf("no scanner for %s", p)
@@ -318,7 +329,7 @@ func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) {
 	ck := ""
 	if key != "" {
 		ck = cacheKey(l, p, key)
-		if r, ok := c.lookup(ck); ok {
+		if r, ok := c.lookup(ck, store); ok {
 			c.mu.Lock()
 			c.Hits++
 			c.mu.Unlock()
@@ -369,11 +380,92 @@ func (c *Cache) Scan(t tree.Tree, p string) (model.ScanResult, error) {
 }
 
 // Prefetch scans in parallel (workers goroutines, default 16) every file in paths whose key is not yet in the cache (memory or
-// store), so later Scan calls all hit. Files with no scanner are skipped; file read errors are non-fatal (Scan will return them later).
-// Returns an error only when ctx is cancelled.
+// store), so later Scan calls all hit. Store lookups are batched in chunks before spawning scan workers. Files with no scanner are
+// skipped; file read errors are non-fatal (Scan will return them later). Returns an error only when ctx is cancelled.
 func (c *Cache) Prefetch(ctx context.Context, t tree.Tree, paths []string, workers int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if workers <= 0 {
 		workers = 16
+	}
+	type item struct {
+		p  string
+		ck string
+	}
+	items := make([]item, 0, len(paths))
+	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		l := lang(p)
+		if l == "" {
+			continue
+		}
+		ck := ""
+		if key := t.Key(p); key != "" {
+			ck = cacheKey(l, p, key)
+		}
+		items = append(items, item{p: p, ck: ck})
+	}
+	if len(items) == 0 {
+		return ctx.Err()
+	}
+
+	c.mu.Lock()
+	hasDB := c.db != nil
+	var needDB []string
+	var seenNeed map[string]struct{}
+	if hasDB {
+		seenNeed = make(map[string]struct{}, len(items))
+		for _, it := range items {
+			if it.ck == "" {
+				continue
+			}
+			if _, ok := c.m[it.ck]; ok {
+				continue
+			}
+			if _, dup := seenNeed[it.ck]; !dup {
+				seenNeed[it.ck] = struct{}{}
+				needDB = append(needDB, it.ck)
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	if hasDB && len(needDB) > 0 {
+		c.lookupBatch(ctx, needDB)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	c.mu.Lock()
+	hits := 0
+	var misses []string
+	seenMiss := map[string]struct{}{}
+	for _, it := range items {
+		if it.ck != "" {
+			if _, ok := c.m[it.ck]; ok {
+				hits++
+				continue
+			}
+			if _, dup := seenMiss[it.ck]; dup {
+				hits++ // same content as a miss scanned below: served from the cache once that scan is done
+				continue
+			}
+			seenMiss[it.ck] = struct{}{}
+		}
+		misses = append(misses, it.p)
+	}
+	c.Hits += hits
+	c.mu.Unlock()
+
+	if len(misses) == 0 {
+		return ctx.Err()
+	}
+	if workers > len(misses) {
+		workers = len(misses)
 	}
 	ch := make(chan string)
 	var wg sync.WaitGroup
@@ -385,14 +477,12 @@ func (c *Cache) Prefetch(ctx context.Context, t tree.Tree, paths []string, worke
 				if ctx.Err() != nil {
 					continue
 				}
-				_, _ = c.Scan(t, p) // Scan skips the read itself on a cache hit; read errors are left for a later Scan to report
+				// Every miss was looked up in the store by lookupBatch above (or there is no store): skip the per-key query.
+				_, _ = c.scan(t, p, false) // read errors are left for a later Scan to report
 			}
 		}()
 	}
-	for _, p := range paths {
-		if lang(p) == "" {
-			continue
-		}
+	for _, p := range misses {
 		select {
 		case ch <- p:
 		case <-ctx.Done():

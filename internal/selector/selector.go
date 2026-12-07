@@ -154,23 +154,26 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 			Detail: fmt.Sprintf("%d changed files > threshold %d", len(changed), maxChanged)})
 	}
 
-	// Analyze both trees with every ecosystem.
-	var all []*eco.Analysis
-	headA := map[string]*eco.Analysis{}
+	// Analyze both trees with every ecosystem in parallel. The result is the one the sequential order (each ecosystem
+	// in turn, base then head) gives: analyzeAll reports the first failing job in that order.
+	baseRes, headRes, failKey, failErr := analyzeAll(ctx, in)
+	if err := ctx.Err(); err != nil && len(in.Ecos) > 0 {
+		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: err.Error()})
+	}
+	if failErr != nil {
+		e := in.Ecos[failKey/2]
+		detail := e.Name() + " (base): " + failErr.Error()
+		if failKey%2 == 1 {
+			detail = e.Name() + ": " + failErr.Error()
+		}
+		return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: detail})
+	}
+	all := make([]*eco.Analysis, 0, len(in.Ecos)*2)
+	headA := make(map[string]*eco.Analysis, len(in.Ecos))
 	var projects []eco.Project
 	var units []model.TestUnit
-	for _, e := range in.Ecos {
-		if err := ctx.Err(); err != nil {
-			return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: err.Error()})
-		}
-		ba, err := e.Analyze(ctx, in.BaseTree, in.Scanner)
-		if err != nil {
-			return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: e.Name() + " (base): " + err.Error()})
-		}
-		ha, err := e.Analyze(ctx, in.HeadTree, in.Scanner)
-		if err != nil {
-			return s.finishFull(model.Widening{Tier: model.TierFull, Reason: model.ReasonInternalError, Detail: e.Name() + ": " + err.Error()})
-		}
+	for i, e := range in.Ecos {
+		ba, ha := baseRes[i], headRes[i]
 		all = append(all, ba, ha)
 		headA[e.Name()] = ha
 		projects = append(projects, ha.Projects...)
@@ -382,13 +385,14 @@ func run(ctx context.Context, in Input, res *Result) model.Selection {
 	}
 
 	// Unresolved import: a changed file within its scope → the file containing the import counts as affected.
+	var triggerMatcher eco.TriggerMatcher
 	for _, u := range g.Unresolved {
 		if u.ScopeTier == model.TierNone {
 			continue // report only: the ecosystem already encoded the dependency as an edge (glob)
 		}
 		hit := ""
 		for _, c := range work {
-			if eco.Triggers(u, c.Path) {
+			if triggerMatcher.Triggers(u, c.Path) {
 				if u.SkipTests && g.Role(c.Path) == model.RoleTest && !g.Referenced(c.Path) {
 					continue
 				}
