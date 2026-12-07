@@ -108,6 +108,10 @@ func (ix *Index) recordUnits(an *analyzed) ([]pydyn.Unit, []string) {
 			skipped = append(skipped, u.ID+": whole-project unit (test files unknown)")
 			continue
 		}
+		if u.Runner == python.RunnerUnittest {
+			skipped = append(skipped, u.ID+": stdlib unittest runner (not recorded by pytest collector)")
+			continue
+		}
 		if !an.Tree.Has(u.ID) {
 			skipped = append(skipped, u.ID+": directory unit (pytest collection hook; its items are not files of the record)")
 			continue
@@ -159,6 +163,9 @@ func (ix *Index) nodeRecordUnits(an *analyzed) ([]nodedyn.Unit, []string) {
 			continue
 		case u.Runner == "playwright":
 			skipped = append(skipped, u.ID+": browser runner (playwright)")
+			continue
+		case u.Runner == "bun":
+			skipped = append(skipped, u.ID+": bun runtime runner (bun)")
 			continue
 		}
 		nu := nodedyn.Unit{ID: u.ID, Project: u.Project, Runner: u.Runner, Files: u.Files}

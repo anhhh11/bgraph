@@ -42,11 +42,14 @@ func isTestFile(p, runner string) bool {
 	if strings.Contains("/"+p, "/__tests__/") {
 		return true
 	}
-	// Jest/Vitest/Playwright: *.test.*, *.spec.*, and the name being exactly test/spec.
+	// Jest/Vitest/Playwright/Bun: *.test.*, *.spec.*, and the name being exactly test/spec.
 	for _, suf := range []string{".test", ".spec", "-test", "_test", ".e2e", ".e2e-spec"} {
 		if strings.HasSuffix(stem, suf) {
 			return true
 		}
+	}
+	if runner == "bun" && strings.HasSuffix(stem, "_spec") {
+		return true
 	}
 	if stem == "test" || stem == "spec" || strings.HasPrefix(stem, "test-") {
 		return true // node:test: test.js, test-*.js

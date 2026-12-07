@@ -271,7 +271,7 @@ func (ix *Index) Select(ctx context.Context, ch Change) (Selection, error) {
 	ix.memo.prune()
 	ix.cache.Flush()
 	sel := ix.applyDynamic(ctx, ch, in, res)
-	ix.attachRunnerSetup(rf, &sel)
+	ix.attachRunnerSetup(rf, in.HeadTree, &sel)
 	return sel, nil
 }
 

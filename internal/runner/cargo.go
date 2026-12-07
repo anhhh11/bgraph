@@ -2,6 +2,9 @@ package runner
 
 import (
 	"fmt"
+	"os"
+	"path"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -13,13 +16,17 @@ import (
 // cargoNote is attached to every plan that contains cargo commands.
 const cargoNote = "cargo: running a subset with -p changes feature unification compared to a full workspace run"
 
-// cargoCommands turns selected Cargo-target units into `cargo test` commands, one per package (plus a separate `--doc` command,
-// because cargo cannot combine --doc with other target selectors). Units are addressed by package name (-p) when the unit carries
+// cargoCommands turns selected Cargo-target units into `cargo test` (or `cargo nextest run` when configured) commands,
+// one per package (plus a separate `cargo test --doc` command, because cargo cannot combine --doc with other target
+// selectors and cargo-nextest does not execute doctests). Units are addressed by package name (-p) when the unit carries
 // it, otherwise by --manifest-path. A unit narrowed by the Rust layer (ClassFilter) gets a command of its own with
-// `-- --exact <name>...` (`--no-run` when no function is kept: the target still compiles); when that command line exceeds
-// maxArgs(opt) the target runs whole with the others.
+// `-- --exact <name>...` (or `-E 'test(=fn1) | test(=fn2)'` under nextest; `--no-run` when no function is kept: the
+// target still compiles); when that command line exceeds maxArgs(opt) the target runs whole with the others.
 func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string) {
-	type pkgKey struct{ dir, name, setup string }
+	type pkgKey struct {
+		dir, name, setup string
+		nextest          bool
+	}
 	type filteredCmd struct {
 		unit string
 		cmd  Command
@@ -40,7 +47,9 @@ func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string
 			// An ID we cannot interpret: run the whole package rather than drop it.
 			dir, kind = cleanProject(t.Project), ""
 		}
-		k := pkgKey{cleanProject(dir), t.Package, setupKey(t)}
+		cdir := cleanProject(dir)
+		useNextest := resolveRustNextest(t, cdir, opt)
+		k := pkgKey{cdir, t.Package, setupKey(t), useNextest}
 		g := groups[k]
 		if g == nil {
 			g = &group{rArgs: t.RunnerArgs, rEnv: t.RunnerEnv}
@@ -52,12 +61,18 @@ func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string
 			tf := cargoTargetFlag(kind, name)
 			preDash, postDash := splitAtToken(g.rArgs, "--")
 			env := mergeEnv(g.rEnv)
+			runName := "cargo"
+			baseCmd := []string{"cargo", "test"}
+			if k.nextest {
+				runName = "nextest"
+				baseCmd = []string{"cargo", "nextest", "run"}
+			}
 			if len(t.Classes) == 0 {
-				argv := append(append([]string{"cargo", "test"}, sel...), tf...)
+				argv := append(append(slices.Clone(baseCmd), sel...), tf...)
 				argv = append(argv, preDash...)
 				argv = append(argv, "--no-run")
 				g.filtered = append(g.filtered, filteredCmd{unit: t.Unit, cmd: Command{
-					Runner:  "cargo",
+					Runner:  runName,
 					Project: k.dir,
 					Argv:    argv,
 					Env:     slices.Clone(env),
@@ -65,24 +80,47 @@ func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string
 				}})
 				continue
 			}
-			argv := append(append([]string{"cargo", "test"}, sel...), tf...)
-			argv = append(argv, preDash...)
-			argv = append(argv, "--", "--exact")
-			argv = append(argv, t.Classes...)
-			if len(postDash) > 1 {
-				argv = append(argv, postDash[1:]...)
+			if k.nextest {
+				if expr, okExpr := nextestFilterExpr(t.Classes); okExpr {
+					argv := append(append(slices.Clone(baseCmd), sel...), tf...)
+					argv = append(argv, preDash...)
+					argv = append(argv, "-E", expr)
+					if len(postDash) > 1 {
+						argv = append(argv, "--")
+						argv = append(argv, postDash[1:]...)
+					}
+					if len(strings.Join(argv, " ")) <= maxArgs(opt) {
+						g.filtered = append(g.filtered, filteredCmd{unit: t.Unit, cmd: Command{
+							Runner:  "nextest",
+							Project: k.dir,
+							Argv:    argv,
+							Env:     slices.Clone(env),
+							Note:    fmt.Sprintf("Rust layer: %d test functions", len(t.Classes)),
+						}})
+						continue
+					}
+				}
+				notes = append(notes, fmt.Sprintf("nextest: the %d test functions kept by the Rust layer for %s do not fit on one command line: the whole target runs", len(t.Classes), t.Unit))
+			} else {
+				argv := append(append(slices.Clone(baseCmd), sel...), tf...)
+				argv = append(argv, preDash...)
+				argv = append(argv, "--", "--exact")
+				argv = append(argv, t.Classes...)
+				if len(postDash) > 1 {
+					argv = append(argv, postDash[1:]...)
+				}
+				if len(strings.Join(argv, " ")) <= maxArgs(opt) {
+					g.filtered = append(g.filtered, filteredCmd{unit: t.Unit, cmd: Command{
+						Runner:  "cargo",
+						Project: k.dir,
+						Argv:    argv,
+						Env:     slices.Clone(env),
+						Note:    fmt.Sprintf("Rust layer: %d test functions", len(t.Classes)),
+					}})
+					continue
+				}
+				notes = append(notes, fmt.Sprintf("cargo: the %d test functions kept by the Rust layer for %s do not fit on one command line: the whole target runs", len(t.Classes), t.Unit))
 			}
-			if len(strings.Join(argv, " ")) <= maxArgs(opt) {
-				g.filtered = append(g.filtered, filteredCmd{unit: t.Unit, cmd: Command{
-					Runner:  "cargo",
-					Project: k.dir,
-					Argv:    argv,
-					Env:     slices.Clone(env),
-					Note:    fmt.Sprintf("Rust layer: %d test functions", len(t.Classes)),
-				}})
-				continue
-			}
-			notes = append(notes, fmt.Sprintf("cargo: the %d test functions kept by the Rust layer for %s do not fit on one command line: the whole target runs", len(t.Classes), t.Unit))
 		}
 		switch kind {
 		case rust.KindLib:
@@ -109,6 +147,9 @@ func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string
 		if keys[i].name != keys[j].name {
 			return keys[i].name < keys[j].name
 		}
+		if keys[i].nextest != keys[j].nextest {
+			return !keys[i].nextest && keys[j].nextest
+		}
 		return keys[i].setup < keys[j].setup
 	})
 	var cmds []Command
@@ -117,17 +158,27 @@ func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string
 		env := mergeEnv(g.rEnv)
 		sel := cargoPkgSel(k.dir, k.name)
 		if len(g.flags) > 0 {
-			argv := append([]string{"cargo", "test"}, sel...)
+			runName := "cargo"
+			baseCmd := []string{"cargo", "test"}
+			if k.nextest {
+				runName = "nextest"
+				baseCmd = []string{"cargo", "nextest", "run"}
+			}
+			argv := append(baseCmd, sel...)
 			argv = append(argv, dedupeFlags(g.flags)...)
 			argv = append(argv, g.rArgs...)
-			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: argv, Env: slices.Clone(env)})
+			cmds = append(cmds, Command{Runner: runName, Project: k.dir, Argv: argv, Env: slices.Clone(env)})
 		}
 		if g.doc {
+			// Fail-closed: cargo-nextest does not run doctests, so KindDoc ALWAYS runs via `cargo test --doc`.
 			argv := append([]string{"cargo", "test"}, sel...)
 			argv = append(argv, "--doc")
 			argv = append(argv, g.rArgs...)
-			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: argv, Env: env,
-				Note: "cargo cannot combine --doc with other target selectors"})
+			docNote := "cargo cannot combine --doc with other target selectors"
+			if k.nextest {
+				docNote = "cargo nextest does not run doctests: running cargo test --doc"
+			}
+			cmds = append(cmds, Command{Runner: "cargo", Project: k.dir, Argv: argv, Env: env, Note: docNote})
 		}
 		sort.Slice(g.filtered, func(i, j int) bool { return g.filtered[i].unit < g.filtered[j].unit })
 		for _, fc := range g.filtered {
@@ -135,6 +186,57 @@ func cargoCommands(tests []model.SelectedTest, opt Options) ([]Command, []string
 		}
 	}
 	return cmds, append(notes, cargoNote)
+}
+
+func resolveRustNextest(t model.SelectedTest, dir string, opt Options) bool {
+	switch opt.RustRunner {
+	case "nextest":
+		return true
+	case "cargo":
+		return false
+	case "auto":
+		if t.Launcher == "nextest" {
+			return true
+		}
+		return hasNextestConfigOnDisk(opt.Root, dir)
+	default:
+		return t.Launcher == "nextest"
+	}
+}
+
+func hasNextestConfigOnDisk(root, dir string) bool {
+	if root == "" {
+		return false
+	}
+	for d := cleanProject(dir); ; d = path.Dir(d) {
+		rel := ".config/nextest.toml"
+		if d != "." && d != "" {
+			rel = d + "/.config/nextest.toml"
+		}
+		if st, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err == nil && !st.IsDir() {
+			return true
+		}
+		if d == "." || d == "/" || d == "" {
+			break
+		}
+	}
+	return false
+}
+
+// nextestFilterExpr builds a Nextest filterset expression `test(=fn1) | test(=fn2)`.
+// Returns false if any test name contains characters that cannot be embedded safely inside `test(=...)`.
+func nextestFilterExpr(fns []string) (string, bool) {
+	if len(fns) == 0 {
+		return "", false
+	}
+	parts := make([]string, len(fns))
+	for i, fn := range fns {
+		if fn == "" || strings.ContainsAny(fn, "()\r\n\x00") {
+			return "", false
+		}
+		parts[i] = "test(=" + fn + ")"
+	}
+	return strings.Join(parts, " | "), true
 }
 
 func cargoPkgSel(dir, name string) []string {

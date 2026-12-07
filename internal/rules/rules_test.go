@@ -224,3 +224,35 @@ func TestLockfileLevel(t *testing.T) {
 		t.Fatal("L3 must be rejected")
 	}
 }
+
+func TestRustRunnerAndPythonLauncherOptions(t *testing.T) {
+	src := `
+[options]
+rust_runner = "nextest"
+python_launcher = "uv"
+
+[runner_launcher]
+unittest = "poetry"
+"pytest@services/api" = "uv"
+`
+	f, err := Parse("bgraph.toml", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.RustRunner() != RustRunnerNextest || f.PythonLauncher() != PythonLauncherUV {
+		t.Fatalf("options: rust=%q python=%q", f.RustRunner(), f.PythonLauncher())
+	}
+	if f.RunnerLauncher["unittest"] != PythonLauncherPoetry || f.RunnerLauncher["pytest@services/api"] != PythonLauncherUV {
+		t.Fatalf("runner_launcher = %+v", f.RunnerLauncher)
+	}
+	for _, bad := range []string{
+		"[options]\nrust_runner = \"cargo-test\"\n",
+		"[options]\npython_launcher = \"pipx\"\n",
+		"[runner_launcher]\npytest = \"conda\"\n",
+		"[runner_launcher]\n\"pytest@../outside\" = \"uv\"\n",
+	} {
+		if _, err := Parse("bgraph.toml", []byte(bad)); err == nil {
+			t.Errorf("expected error for:\n%s", bad)
+		}
+	}
+}
