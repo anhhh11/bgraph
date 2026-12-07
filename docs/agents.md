@@ -103,6 +103,29 @@ every fail-closed section (`scope`, `risk`, `widening`, `warnings`, `unresolved`
 `*_total` counts) stays 100% intact. `--ops-log FILE` appends per-call JSONL latency and token telemetry. When an agent
 needs the exact dependency chain for a specific test or file, it can follow up with `explain_selection`.
 
+### MCP overhead vs. efficiency
+
+MCP servers carry a fixed system-prompt cost (tool schemas + server instructions) plus a per-call response cost. bgraph
+keeps both small so the server pays for itself on the first edit-and-test loop:
+
+| Dimension | Measured cost (`bgraph mcp --text-only`) | Benefit / tradeoff |
+|---|---|---|
+| **Session schema (`tools/list`, 7 tools)** | `13,050 B` (`~3,262` tok) | Fixed once per session (prompt-cached after turn 1); capped at `<= 8` tools with zero `outputSchema` bloat under `--text-only` |
+| **Server `instructions`** | `1,124 B` (`~281` tok) | Fixed once per session (prompt-cached) |
+| **Instruction-file block (`CLAUDE.md` / `AGENTS.md`)** | `766 B` (`~192` tok) | Optional; CLI-only mode (`bgraph agent install` without `--mcp`) pays **only** these `~192` tok (`0` MCP schema tokens) |
+| **Per-call `test_commands`** | `138–424 B` (`~35–106` tok) | Main post-edit call (`-99.5%` wire tokens vs verbose output); avoids `2,000–20,000+` tokens of full-suite test-runner stdout per edit |
+| **Per-call `impact_preview` / `dependents_of`** | `911–1,339 B` (`~228–335` tok) | With `compact + text_only + budget_tokens=400`; lets the agent see risk & hubs *before* touching shared files |
+| **Per-call `affected_tests` (40-pkg diff)** | `6,805 B` (`~1,702` tok) | `-84.5%` wire tokens vs full JSON (`compact + text_only + budget_tokens=400`) while keeping every fail-closed count and widening |
+| **Warm per-call latency** | `8–25 ms` (1.5k–4k files) · `45–95 ms` (2.2k polyglot) · `98–289 ms` (12.4k files) | Replaces `87%–97%` of a full test suite (turning `30 s – 10 min` runs into seconds) with `0` missed required tests |
+
+**When to choose MCP vs. CLI-only:**
+
+- **Use `bgraph mcp --text-only`** for interactive coding sessions where the agent edits and tests repeatedly: the one-time
+  `~3.5k`-token cached prompt cost breaks even within 1–2 avoided full-suite runs and returns warm selections in
+  milliseconds.
+- **Use CLI-only (`bgraph agent install`, no `--mcp`)** for short-lived subagents or ultra-tight prompt budgets: total
+  prompt overhead is just `~192` tokens, with the exact same selection semantics via `bgraph command` and `bgraph impact`.
+
 ## Go API
 
 Everything above is a library, for tools that drive agents themselves (an orchestrator, an IDE, a review bot). Two
