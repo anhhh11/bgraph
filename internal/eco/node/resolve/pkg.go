@@ -16,7 +16,9 @@ type PackageJSON struct {
 	Main, Module, Types, Typings string
 	// Source is the build entry by microbundle/parcel convention ("source": "src/index.js"): outputs in main/module
 	// are compiled from it.
-	Source               string
+	Source string
+	// Tsconfig is the "tsconfig" field: the config file a bare `extends: "pkg"` loads.
+	Tsconfig             string
 	BrowserString        string     // browser when it is a string
 	Browser              *JSONValue // raw browser (string or object)
 	Exports, Imports     *JSONValue // raw, key-ordered; nil if absent or null
@@ -68,6 +70,26 @@ func (r *Resolver) ConfigErrors() []ConfigError {
 	return out
 }
 
+// Extend is a tsconfig/jsconfig (From) extending another config file of the tree (To).
+type Extend struct{ From, To string }
+
+// Extends returns the extends relations met while loading configs (To exists in the tree), sorted.
+func (r *Resolver) Extends() []Extend {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]Extend, 0, len(r.exts))
+	for x := range r.exts {
+		out = append(out, x)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].From != out[j].From {
+			return out[i].From < out[j].From
+		}
+		return out[i].To < out[j].To
+	})
+	return out
+}
+
 // PackageJSON reads the package.json of directory dir (cached). (nil, nil) if there is no file.
 func (r *Resolver) PackageJSON(dir string) (*PackageJSON, error) {
 	r.mu.Lock()
@@ -114,6 +136,7 @@ func (r *Resolver) parsePkg(p, dir string) (*PackageJSON, error) {
 	pj.Name, pj.Type = str("name"), str("type")
 	pj.Main, pj.Module, pj.Types, pj.Typings = str("main"), str("module"), str("types"), str("typings")
 	pj.Source = str("source")
+	pj.Tsconfig = str("tsconfig")
 	if b := v.Get("browser"); b != nil {
 		pj.Browser = b
 		pj.BrowserString, _ = b.AsString()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/qxbao/bgraph/internal/dynamic"
@@ -193,16 +194,37 @@ func (ix *Index) recordPHP(ctx context.Context, opt RecordOptions, rf *rules.Fil
 		env string
 		lo  phpdyn.ListOutcome
 	}
+	old := ix.resumeRecords(opt, phpdyn.Eco)
+	currentByEnv := map[string]map[string]dynamic.Record{}
+	currentOf := func(env string) map[string]dynamic.Record {
+		if !opt.Resume {
+			return nil
+		}
+		if c, ok := currentByEnv[env]; ok {
+			return c
+		}
+		c := resumable(opt, wt, dynamic.Current(old, phpdyn.Eco, env, phpdyn.CollectorID, wt))
+		currentByEnv[env] = c
+		return c
+	}
 	var lists []listed
-	var files []phpdyn.FileUnit
-	m := map[string]string{} // sub-unit → env
+	var files, reused []phpdyn.FileUnit
+	reusedRec := map[string]dynamic.Record{} // reused test file → its kept record
+	m := map[string]string{}                 // sub-unit → env
 	for _, u := range units {
+		if ctx.Err() != nil {
+			return nil, skipped, ctx.Err()
+		}
 		env, why := envOf(u.BinDir)
 		if env == "" {
 			skipped = append(skipped, u.ID+": no environment fingerprint: "+why)
 			continue
 		}
+		env = mixEnv(env, opt.runnerKey)
 		lo := phpdyn.List(ctx, ropt, u)
+		if ctx.Err() != nil {
+			return nil, skipped, ctx.Err()
+		}
 		if lo.Err != "" {
 			if keep(u.ID) {
 				lists = append(lists, listed{u, env, lo})
@@ -210,6 +232,7 @@ func (ix *Index) recordPHP(ctx context.Context, opt RecordOptions, rf *rules.Fil
 			}
 			continue
 		}
+		cur := currentOf(env)
 		n := 0
 		for _, abs := range lo.Files {
 			rel := phpdyn.RepoRel(ix.repo.Root, abs)
@@ -220,41 +243,108 @@ func (ix *Index) recordPHP(ctx context.Context, opt RecordOptions, rf *rules.Fil
 			if !keep(u.ID) && !keep(fu.ID()) {
 				continue
 			}
-			files = append(files, fu)
-			m[fu.ID()] = env
 			n++
+			sum.Env = env
+			m[fu.ID()] = env
+			// Do not reuse a record that wrote shared state outside the repository: re-running lets SharedStateTaint inspect it.
+			// Nor one whose shared-state check an interrupted recording could not do: running it again checks it.
+			if r, ok := cur[fu.ID()]; ok && !strings.Contains(r.Incomplete, phpdyn.SharedStateReason) && !strings.Contains(r.Incomplete, phpdyn.InterruptedReason) {
+				reusedRec[fu.ID()] = r
+				sum.Reused++
+				reused = append(reused, fu)
+				continue
+			}
+			files = append(files, fu)
 		}
 		if n > 0 || keep(u.ID) {
 			lists = append(lists, listed{u, env, lo})
 		}
 	}
-	sum.Units += len(files)
-	byID := map[string]phpdyn.FileUnit{}
-	for _, f := range files {
-		byID[f.ID()] = f
-	}
-	if opt.Progress != nil {
-		ropt.Progress = func(done, total int, o phpdyn.Outcome) {
-			f := byID[o.Unit]
-			opt.Progress(done, total, phpdyn.RecordOf(o, f, wt, ix.repo.Root, m[o.Unit], head, now, vendors), o.Elapsed, o.Tail)
-		}
-	}
-	outs, err := phpdyn.Collect(ctx, ropt, files)
-	if err != nil {
-		return nil, skipped, err
-	}
 	var recs []dynamic.Record
 	failed := map[string][]string{} // unit → test files that could not be recorded alone
-	for i, o := range outs {
-		f := files[i]
-		r := phpdyn.RecordOf(o, f, wt, ix.repo.Root, m[f.ID()], head, now, vendors)
-		recs = append(recs, r)
-		sum.Env = r.Env
-		if o.Err != "" && !o.TimedOut && o.Exit < 0 {
-			failed[f.Unit.ID] = append(failed[f.Unit.ID], f.File)
+	if len(files) > 0 {
+		byID := map[string]phpdyn.FileUnit{}
+		for _, f := range files {
+			byID[f.ID()] = f
+		}
+		for _, f := range reused {
+			byID[f.ID()] = f
+		}
+		if opt.Progress != nil {
+			ropt.Progress = func(done, total int, o phpdyn.Outcome) {
+				f := byID[o.Unit]
+				opt.Progress(done, total, phpdyn.RecordOf(o, f, wt, ix.repo.Root, m[o.Unit], head, now, vendors), o.Elapsed, o.Tail)
+			}
+		}
+		outs, err := phpdyn.Collect(ctx, ropt, files)
+		partial := err != nil && ctx.Err() != nil && len(outs) > 0
+		if err != nil && !partial {
+			return nil, skipped, err
+		}
+		appendOuts := func(xs []phpdyn.Outcome) {
+			sum.Units += len(xs)
+			for _, o := range xs {
+				f := byID[o.Unit]
+				r := phpdyn.RecordOf(o, f, wt, ix.repo.Root, m[f.ID()], head, now, vendors)
+				recs = append(recs, r)
+				sum.Env = r.Env
+				if o.Err != "" && !o.TimedOut && o.Exit < 0 {
+					failed[f.Unit.ID] = append(failed[f.Unit.ID], f.File)
+				}
+			}
+		}
+		appendOuts(outs)
+		anyWritten := false
+		for _, o := range outs {
+			if len(o.Written) > 0 {
+				anyWritten = true
+				break
+			}
+		}
+		// uncheckReused re-stores the kept records of the reused test files that did not run again as unchecked: a test
+		// file of this recording wrote shared state they may read, and the interruption left no run to tell.
+		uncheckReused := func(ran map[string]bool) {
+			for _, f := range reused {
+				if !ran[f.ID()] {
+					recs = append(recs, phpdyn.Unchecked(reusedRec[f.ID()], "kept by --resume while another test file wrote shared state", now))
+				}
+			}
+		}
+		if partial {
+			// Cancelled midway: persist finished test-file records and defer file-list records until a full run finishes.
+			// Test files that did not run may write what a finished one read, which SharedStateTaint cannot see.
+			recs = phpdyn.InterruptedTaint(outs, phpdyn.SharedStateTaint(outs, recs))
+			if anyWritten {
+				uncheckReused(nil)
+			}
+			return recs, skipped, err
+		}
+		// If any newly recorded test file wrote shared state outside the repository, re-run reused files so SharedStateTaint
+		// can inspect whether they read it (regardless of which file finished before an earlier interruption).
+		if anyWritten && len(reused) > 0 {
+			extra, eerr := phpdyn.Collect(ctx, ropt, reused)
+			epartial := eerr != nil && ctx.Err() != nil
+			if eerr != nil && !epartial {
+				return nil, skipped, eerr
+			}
+			outs = append(outs, extra...)
+			appendOuts(extra)
+			sum.Reused -= len(extra)
+			recs = phpdyn.SharedStateTaint(outs, recs)
+			if epartial {
+				// Every writer ran (the first collection finished), so the reused files that ran again are checked; the
+				// others keep a record that was never checked against this recording's writes.
+				ran := map[string]bool{}
+				for _, o := range extra {
+					ran[o.Unit] = true
+				}
+				uncheckReused(ran)
+				return recs, skipped, eerr
+			}
+		} else {
+			recs = phpdyn.SharedStateTaint(outs, recs)
 		}
 	}
-	recs = phpdyn.SharedStateTaint(outs, recs)
 	for _, l := range lists {
 		r := phpdyn.ListRecordOf(l.lo, l.u, wt, ix.repo.Root, l.env, head, now, vendors, failed[l.u.ID])
 		if !r.Complete && l.lo.Err == "" {

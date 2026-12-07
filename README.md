@@ -269,8 +269,10 @@ steps:
 | `base` | see below | base ref or commit |
 | `mode` | `command` | `command` (runner commands), `affected` (selection JSON), `audit` (shadow mode; pass `--results FILE` in `args`) or `record` (dynamic-layer records) |
 | `root` | `.` | directory inside the repository |
-| `args` | | extra flags for the bgraph command, split on whitespace |
+| `args` | | extra flags for the bgraph command: whitespace and newlines separate them, `'...'` or `"..."` group text with spaces (no escapes inside), backslashes are literal (Windows paths pass unchanged), a line starting with `#` is a comment |
+| `cache` | `false` | `true` keeps bgraph's scan cache and commit-analysis snapshots across runs with `actions/cache` (needs a release with `--state-dir`; with an older one the action warns and caches nothing) |
 | `records` | | records file: mode `record` writes it, the other modes import it first when it exists |
+| `repository` | `qxbao/bgraph` | repository whose release is installed (checksum-verified against that release); change it only to install a fork's build |
 
 The default base is `origin/<base branch>` on `pull_request`, the merge group's base on `merge_group`, and the commit
 before the push on `push` (`HEAD~1` when that commit is unknown, e.g. for a new branch).

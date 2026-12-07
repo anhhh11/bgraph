@@ -222,18 +222,8 @@ func latest(recs []dynamic.Record, env string) map[string]dynamic.Record {
 func Current(recs []dynamic.Record, env string, t tree.Tree) map[string]bool {
 	out := map[string]bool{}
 	var goByDir map[string][]string
-	for unit, r := range latest(recs, env) {
-		if !strings.Contains(unit, "#") || r.Collector != CollectorID || !r.Pass || len(r.Deps) == 0 {
-			continue
-		}
-		stale := false
-		for f, k := range r.Deps {
-			if !t.Has(f) || t.Key(f) != k {
-				stale = true
-				break
-			}
-		}
-		if stale {
+	for unit, r := range dynamic.Current(recs, Eco, env, CollectorID, t) {
+		if !strings.Contains(unit, "#") {
 			continue
 		}
 		if goByDir == nil {
