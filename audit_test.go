@@ -867,3 +867,168 @@ end
 		t.Errorf("missed[0] = %+v", rep.Missed[0])
 	}
 }
+
+func TestAuditPolyglotNodeAndOpaqueZigUnmappedStayFailClosed(t *testing.T) {
+	// 1. Subdirectory opaque Zig (`zig:pkgs/z1::all`) + Node at repo root:
+	// an unmappable describe-only Node failure (and bare `name="root"` case name) must NEVER be swallowed by `zig:pkgs/z1::all` or `src/root.zig`.
+	subRoot := initAuditTestRepo(t, map[string]string{
+		"package.json":  `{"name":"poly","devDependencies":{"vitest":"^2.0.0"}}`,
+		"src/a.ts":      "export const a = 1;\n",
+		"src/a.test.ts": "import { a } from './a';\n",
+		"src/b.test.ts": "export const b = 1;\n",
+		"pkgs/z1/build.zig": `const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const path = if (true) "src/root.zig" else "src/alt.zig";
+    const tests = b.addTest(.{ .root_source_file = b.path(path) });
+    const step = b.step("test", "run");
+    step.dependOn(&b.addRunArtifact(tests).step);
+}
+`,
+		"pkgs/z1/src/root.zig": `const std = @import("std");
+test "zig check" {
+    try std.testing.expect(true);
+}
+`,
+	})
+	editRepoFile(t, subRoot, "src/a.ts", "export const a = 2;\n")
+
+	ctx := context.Background()
+	ix, err := Open(ctx, subRoot, Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+
+	junitUnmapped := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="Billing Suite">
+  <testcase classname="Billing Suite" name="root"><failure message="unmappable describe-only failure"/></testcase>
+</testsuite>`
+	ar := mustParseAudit(t, junitUnmapped, "junit")
+	ar.Source = filepath.Join(subRoot, "junit.xml")
+	rep, err := ix.Audit(ctx, Change{Base: "HEAD", Worktree: true}, []AuditResult{ar})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Full || rep.Failed != 1 || len(rep.Unmapped) != 1 || len(rep.Warnings) == 0 {
+		t.Fatalf("polyglot unmapped Node failure was swallowed by opaque Zig: %+v", rep)
+	}
+
+	// 2. Root-level opaque Zig (`zig:.::all`) + Node at repo root with root `junit.xml`:
+	// `resDir == "."` shares `.` with Node, so an unmapped failure must still land in `rep.Unmapped`.
+	sameDirRoot := initAuditTestRepo(t, map[string]string{
+		"package.json":  `{"name":"poly-root","devDependencies":{"vitest":"^2.0.0"}}`,
+		"src/a.ts":      "export const a = 1;\n",
+		"src/a.test.ts": "import { a } from './a';\n",
+		"build.zig": `const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const path = if (true) "src/root.zig" else "src/alt.zig";
+    const tests = b.addTest(.{ .root_source_file = b.path(path) });
+    const step = b.step("test", "run");
+    step.dependOn(&b.addRunArtifact(tests).step);
+}
+`,
+		"src/root.zig": `const std = @import("std");
+test "root zig" {
+    try std.testing.expect(true);
+}
+`,
+	})
+	editRepoFile(t, sameDirRoot, "src/a.ts", "export const a = 2;\n")
+	ix2, err := Open(ctx, sameDirRoot, Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix2.Close()
+
+	ar2 := mustParseAudit(t, junitUnmapped, "junit")
+	ar2.Source = filepath.Join(sameDirRoot, "junit.xml")
+	rep2, err := ix2.Audit(ctx, Change{Base: "HEAD", Worktree: true}, []AuditResult{ar2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Full || rep2.Failed != 1 || len(rep2.Unmapped) != 1 || len(rep2.Warnings) == 0 {
+		t.Fatalf("root-level polyglot unmapped failure was swallowed by zig:.::all: %+v", rep2)
+	}
+}
+
+func TestAuditZigCrossDirTestRootAndElixirCustomPatternWhole(t *testing.T) {
+	// 1. Zig `addTest` pointing outside `pkgs/app` (`../shared/shared_test.zig`) importing a test-less sibling file.
+	zigRoot := initAuditTestRepo(t, map[string]string{
+		"pkgs/app/build.zig": `const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const tests = b.addTest(.{ .root_source_file = b.path("../shared/shared_test.zig") });
+    const step = b.step("test", "run");
+    step.dependOn(&b.addRunArtifact(tests).step);
+}
+`,
+		"pkgs/shared/helper.zig": `const std = @import("std");
+pub fn val() usize { return 7; }
+test "helper check" {
+    try std.testing.expectEqual(@as(usize, 7), val());
+}
+`,
+		"pkgs/shared/shared_test.zig": `const std = @import("std");
+const h = @import("helper.zig");
+test "shared root check" {
+    try std.testing.expectEqual(@as(usize, 7), h.val());
+}
+`,
+	})
+	editRepoFile(t, zigRoot, "README.md", "# doc only\n")
+
+	ctx := context.Background()
+	ixZig, err := Open(ctx, zigRoot, Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ixZig.Close()
+
+	junitZig := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="zig">
+  <testcase classname="helper.test" name="test.helper check"><failure message="boom"/></testcase>
+</testsuite>`
+	repZig, err := ixZig.Audit(ctx, Change{Base: "HEAD", Worktree: true}, []AuditResult{mustParseAudit(t, junitZig, "junit")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repZig.Clean || len(repZig.Missed) != 1 || repZig.Missed[0].Unit != "zig:pkgs/app::test:pkgs/shared/shared_test.zig" {
+		t.Fatalf("cross-dir Zig addTest attribution failed: %+v", repZig)
+	}
+
+	// 2. Elixir opaque project with dynamic `test_pattern` and non-`_test.exs` `*_spec.exs` files (RoleSource).
+	exRoot := initAuditTestRepo(t, map[string]string{
+		"mix.exs": `defmodule CustomPat.MixProject do
+  use Mix.Project
+  def project, do: [app: :custom_pat, test_pattern: System.get_env("TP"), deps: []]
+end
+`,
+		"lib/custom_pat.ex": `defmodule CustomPat do
+  def ok?, do: true
+end
+`,
+		"test/custom_pat_spec.exs": `defmodule CustomPat.MainSpec do
+  use ExUnit.Case
+  test "spec runs", do: assert CustomPat.ok?()
+end
+`,
+	})
+	editRepoFile(t, exRoot, "README.md", "# doc only\n")
+
+	ixEx, err := Open(ctx, exRoot, Options{MemoryOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ixEx.Close()
+
+	junitEx := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="ExUnit">
+  <testcase classname="Elixir.CustomPat.MainSpec" name="test spec runs"><failure message="spec failed"/></testcase>
+</testsuite>`
+	repEx, err := ixEx.Audit(ctx, Change{Base: "HEAD", Worktree: true}, []AuditResult{mustParseAudit(t, junitEx, "junit")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repEx.Clean || len(repEx.Missed) != 1 || repEx.Missed[0].Unit != "<elixir-all-tests:.>" || repEx.Missed[0].File != "test/custom_pat_spec.exs" {
+		t.Fatalf("custom test_pattern Elixir opaque attribution failed: %+v", repEx)
+	}
+}

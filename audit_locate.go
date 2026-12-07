@@ -111,6 +111,10 @@ type virtualAuditIndex struct {
 	elixirFiles    []string
 	elixirProjects []string
 	elixirMods     map[string][]string // "MyApp.FooTest" -> ExUnit test .exs files (built lazily)
+
+	hasNonZigUnits bool
+	nonZigProjects []string
+	nonZigFiles    []string
 }
 
 func newVirtualAuditIndex(root string, altRoots []string, an *analyzed) *virtualAuditIndex {
@@ -132,7 +136,21 @@ func newVirtualAuditIndex(root string, altRoots []string, an *analyzed) *virtual
 
 	var phpAn, dotnetAn, swiftAn, cppAn, zigAn, elixirAn *eco.Analysis
 	for _, a := range an.Analyses {
+		for _, p := range a.Projects {
+			if p.Eco != zig.Name {
+				ix.nonZigProjects = addUniqueStr(ix.nonZigProjects, normDir(p.Dir))
+			}
+		}
 		for _, u := range a.Tests {
+			if u.Eco != zig.Name {
+				ix.hasNonZigUnits = true
+				ix.nonZigProjects = addUniqueStr(ix.nonZigProjects, normDir(u.Project))
+				for _, f := range u.Files {
+					if !strings.HasPrefix(f, "<") {
+						ix.nonZigFiles = addUniqueStr(ix.nonZigFiles, f)
+					}
+				}
+			}
 			switch u.Eco {
 			case php.Name:
 				phpAn = a
@@ -314,9 +332,16 @@ func newVirtualAuditIndex(root string, altRoots []string, an *analyzed) *virtual
 		ix.zigByRoot = map[string][]model.TestUnit{}
 		ix.zigByFile = map[string][]model.TestUnit{}
 		var zigEdges map[string][]string
+		var zigUnitRoots map[string][]string
 		if zigAn != nil {
 			zigEdges = map[string][]string{}
+			zigUnitRoots = map[string][]string{}
 			for _, e := range zigAn.Edges {
+				if strings.HasPrefix(e.From, "<zig:") && !strings.HasPrefix(e.To, "<") &&
+					strings.HasSuffix(e.To, ".zig") && path.Base(e.To) != "build.zig" {
+					zigUnitRoots[e.From] = addUniqueStr(zigUnitRoots[e.From], e.To)
+					continue
+				}
 				if !strings.HasPrefix(e.From, "<") && !strings.HasPrefix(e.To, "<") &&
 					strings.HasSuffix(e.From, ".zig") && strings.HasSuffix(e.To, ".zig") && path.Base(e.To) != "build.zig" {
 					zigEdges[e.From] = append(zigEdges[e.From], e.To)
@@ -324,36 +349,51 @@ func newVirtualAuditIndex(root string, altRoots []string, an *analyzed) *virtual
 			}
 		}
 		for _, u := range ix.zigUnits {
-			dir, relTarget, ok := zig.ParseUnitID(u.ID)
-			if !ok || relTarget == "" {
-				continue
+			var roots []string
+			for _, node := range u.Files {
+				for _, rf := range zigUnitRoots[node] {
+					if an.Tree.Has(rf) {
+						roots = addUniqueStr(roots, rf)
+					}
+				}
 			}
-			rootFile := path.Clean(relTarget)
-			if d := normDir(dir); d != "." {
-				rootFile = path.Join(d, rootFile)
+			if len(roots) == 0 {
+				dir, relTarget, ok := zig.ParseUnitID(u.ID)
+				if ok && relTarget != "" {
+					cleanRel := path.Clean(relTarget)
+					cand := cleanRel
+					if d := normDir(dir); d != "." {
+						cand = path.Join(d, cleanRel)
+					}
+					if an.Tree.Has(cand) {
+						roots = append(roots, cand)
+					} else if an.Tree.Has(cleanRel) {
+						roots = append(roots, cleanRel)
+					}
+				}
 			}
-			if !an.Tree.Has(rootFile) {
-				continue
-			}
-			ix.zigByRoot[rootFile] = addUniqueUnit(ix.zigByRoot[rootFile], u)
-			ix.zigRoots = addUniqueStr(ix.zigRoots, rootFile)
-			seen := map[string]bool{rootFile: true}
-			queue := []string{rootFile}
-			for len(queue) > 0 {
-				cur := queue[0]
-				queue = queue[1:]
-				ix.zigByFile[cur] = addUniqueUnit(ix.zigByFile[cur], u)
-				for _, dep := range zigEdges[cur] {
-					if !seen[dep] && an.Tree.Has(dep) {
-						seen[dep] = true
-						queue = append(queue, dep)
+			for _, rootFile := range roots {
+				ix.zigByRoot[rootFile] = addUniqueUnit(ix.zigByRoot[rootFile], u)
+				ix.zigRoots = addUniqueStr(ix.zigRoots, rootFile)
+				seen := map[string]bool{rootFile: true}
+				queue := []string{rootFile}
+				for len(queue) > 0 {
+					cur := queue[0]
+					queue = queue[1:]
+					ix.zigByFile[cur] = addUniqueUnit(ix.zigByFile[cur], u)
+					for _, dep := range zigEdges[cur] {
+						if !seen[dep] && an.Tree.Has(dep) {
+							seen[dep] = true
+							queue = append(queue, dep)
+						}
 					}
 				}
 			}
 		}
 		slices.Sort(ix.zigRoots)
 		for _, f := range an.Tree.Files() {
-			if strings.HasSuffix(f, ".zig") && path.Base(f) != "build.zig" && len(nearestUnits(ix.zigUnits, f)) > 0 {
+			if strings.HasSuffix(f, ".zig") && path.Base(f) != "build.zig" &&
+				(len(ix.zigByFile[f]) > 0 || len(nearestUnits(ix.zigUnits, f)) > 0) {
 				ix.zigFiles = append(ix.zigFiles, f)
 			}
 		}
@@ -369,10 +409,15 @@ func newVirtualAuditIndex(root string, altRoots []string, an *analyzed) *virtual
 			}
 		}
 		for _, f := range an.Tree.Files() {
-			if !strings.HasSuffix(f, ".exs") || len(nearestUnits(ix.elixirUnits, f)) == 0 {
+			if !strings.HasSuffix(f, ".exs") || path.Base(f) == "mix.exs" {
 				continue
 			}
-			if (elixirAn != nil && elixirAn.Roles[f] == model.RoleTest) || strings.HasSuffix(f, "_test.exs") || ix.elixirByFile[f] != nil {
+			near := nearestUnits(ix.elixirUnits, f)
+			if len(near) == 0 {
+				continue
+			}
+			hasWhole := slices.ContainsFunc(near, func(u model.TestUnit) bool { return u.Whole })
+			if hasWhole || (elixirAn != nil && elixirAn.Roles[f] == model.RoleTest) || strings.HasSuffix(f, "_test.exs") || ix.elixirByFile[f] != nil {
 				ix.elixirFiles = append(ix.elixirFiles, f)
 			}
 		}
@@ -1582,7 +1627,7 @@ func (ix *virtualAuditIndex) resolveZig(f audit.Failure, resDir string) ([]unitM
 		}
 	}
 
-	// 5. Opaque `zig:<dir>::all` whole-project unit fallback (scoped by results directory, or sole ecosystem in repo).
+	// 5. Opaque `zig:<dir>::all` whole-project unit fallback (scoped to an exclusively-Zig results directory, or sole ecosystem in repo).
 	var whole []model.TestUnit
 	for _, u := range ix.zigUnits {
 		if u.Whole {
@@ -1591,7 +1636,7 @@ func (ix *virtualAuditIndex) resolveZig(f audit.Failure, resDir string) ([]unitM
 	}
 	if len(whole) > 0 {
 		if resDir != "" {
-			if scoped := ix.scopeCPPByResultsDir(whole, resDir); len(scoped) > 0 {
+			if scoped := ix.scopeZigWholeByResultsDir(whole, resDir); len(scoped) > 0 {
 				ms := make([]unitMatch, len(scoped))
 				for i, u := range scoped {
 					ms[i] = unitMatch{unit: u}
@@ -1604,6 +1649,28 @@ func (ix *virtualAuditIndex) resolveZig(f audit.Failure, resDir string) ([]unitM
 		}
 	}
 	return nil, false
+}
+
+func (ix *virtualAuditIndex) scopeZigWholeByResultsDir(whole []model.TestUnit, resDir string) []model.TestUnit {
+	scoped := ix.scopeCPPByResultsDir(whole, resDir)
+	if len(scoped) == 0 || ix.onlyZigActive() {
+		return scoped
+	}
+	d := normDir(scoped[0].Project)
+	if d == "." {
+		return nil
+	}
+	for _, np := range ix.nonZigProjects {
+		if eco.Within(np, d) {
+			return nil
+		}
+	}
+	for _, nf := range ix.nonZigFiles {
+		if eco.Within(nf, d) {
+			return nil
+		}
+	}
+	return scoped
 }
 
 func (ix *virtualAuditIndex) zigMatchesForFiles(files []string) []unitMatch {
@@ -1655,9 +1722,7 @@ func (ix *virtualAuditIndex) ensureZigTests() {
 }
 
 func (ix *virtualAuditIndex) onlyZigActive() bool {
-	return len(ix.phpUnits) == 0 && len(ix.jvmUnits) == 0 && len(ix.dotnetUnits) == 0 &&
-		len(ix.rustUnits) == 0 && len(ix.swiftUnits) == 0 && len(ix.cppUnits) == 0 &&
-		len(ix.goUnits) == 0 && len(ix.elixirUnits) == 0
+	return len(ix.zigUnits) > 0 && !ix.hasNonZigUnits && len(ix.nonZigProjects) == 0
 }
 
 func zigFileCandidates(f audit.Failure) []string {
@@ -1717,12 +1782,23 @@ func zigDeclQueries(f audit.Failure) []zigDeclQuery {
 
 func zigStemHints(f audit.Failure) []string {
 	var out []string
-	for _, raw := range []string{f.Classname, f.Suite, f.Case} {
+	for _, raw := range []string{f.Classname, f.Suite} {
 		if st := zigStemFromClass(raw); st != "" {
 			out = addUniqueStr(out, st)
 		}
 	}
+	if hasZigStemMarker(f.Case) {
+		if st := zigStemFromClass(f.Case); st != "" {
+			out = addUniqueStr(out, st)
+		}
+	}
 	return out
+}
+
+func hasZigStemMarker(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return strings.Contains(s, ".test.") || strings.Contains(s, ".test_") ||
+		strings.HasSuffix(s, ".test") || strings.HasSuffix(s, ".zig")
 }
 
 func zigStemFromClass(raw string) string {

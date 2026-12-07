@@ -281,7 +281,7 @@ func resolveMCPTargets(root string, explicit []MCPTarget, instrTargets []Target)
 		return false, nil
 	}
 	var out []MCPTarget
-	hasClaude, err := pathExists(".mcp.json", ".claude", "CLAUDE.md")
+	hasClaude, err := hasUserClaude(root)
 	if err != nil {
 		return nil, err
 	}
@@ -316,6 +316,80 @@ func resolveMCPTargets(root string, explicit []MCPTarget, instrTargets []Target)
 	return out, nil
 }
 
+// hasUserClaude reports whether the repository has `.mcp.json`, user content in `CLAUDE.md`, or `.claude` entries not
+// solely created by `bgraph agent install` (keeping repeated `Install` calls idempotent in `.cursor`/`.vscode`/`.codex`-only repos).
+func hasUserClaude(root string) (bool, error) {
+	if _, err := os.Stat(filepath.Join(root, ".mcp.json")); err == nil {
+		return true, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "CLAUDE.md")); err == nil {
+		rest, hadBlock := RemoveBlock(string(b))
+		if !hadBlock || strings.TrimSpace(rest) != "" {
+			return true, nil
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	dir := filepath.Join(root, ".claude")
+	ents, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if len(ents) == 0 {
+		return true, nil
+	}
+	for _, e := range ents {
+		switch e.Name() {
+		case "settings.local.json":
+			if e.IsDir() {
+				return true, nil
+			}
+			b, err := os.ReadFile(filepath.Join(dir, "settings.local.json"))
+			if err != nil {
+				return false, err
+			}
+			obj := map[string]any{}
+			if json.Unmarshal(b, &obj) != nil || !removeHook(obj) || len(obj) > 0 {
+				return true, nil
+			}
+		case "skills":
+			if !e.IsDir() {
+				return true, nil
+			}
+			sents, err := os.ReadDir(filepath.Join(dir, "skills"))
+			if err != nil {
+				return false, err
+			}
+			if len(sents) != 1 || sents[0].Name() != SkillName || !sents[0].IsDir() {
+				return true, nil
+			}
+			skillDir := filepath.Join(dir, "skills", SkillName)
+			bents, err := os.ReadDir(skillDir)
+			if err != nil {
+				return false, err
+			}
+			if len(bents) != 1 || bents[0].Name() != "SKILL.md" || bents[0].IsDir() {
+				return true, nil
+			}
+			sb, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
+			if err != nil {
+				return false, err
+			}
+			if !strings.Contains(string(sb), skillMarker) {
+				return true, nil
+			}
+		default:
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // hasUserCodex reports whether the repository has Codex configuration or a .codex directory not solely created by
 // `bgraph agent install --hook` (keeping repeated `Install` calls idempotent when Hook and MCP are both enabled).
 func hasUserCodex(root string) (bool, error) {
@@ -343,8 +417,7 @@ func hasUserCodex(root string) (bool, error) {
 	if json.Unmarshal(b, &obj) != nil {
 		return true, nil
 	}
-	removeHook(obj)
-	return len(obj) > 0, nil
+	return !removeHook(obj) || len(obj) > 0, nil
 }
 
 func installMCPTarget(root string, mt MCPTarget) (Change, error) {
@@ -619,12 +692,17 @@ func addCodexMCP(root string) (Change, error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return Change{}, err
 	}
+	var doc map[string]any
 	if exists && len(bytes.TrimSpace(b)) > 0 {
-		doc := map[string]any{}
+		doc = map[string]any{}
 		if err := toml.Unmarshal(b, &doc); err != nil {
 			return Change{}, fmt.Errorf("%s: %w", codexConfig, err)
 		}
-		if servers, _ := doc["mcp_servers"].(map[string]any); servers != nil {
+		if rawServers, ok := doc["mcp_servers"]; ok {
+			servers, isMap := rawServers.(map[string]any)
+			if !isMap {
+				return Change{}, fmt.Errorf("%s: mcp_servers is not a table", codexConfig)
+			}
 			if _, ok := servers["bgraph"]; ok {
 				return Change{Path: codexConfig, Action: "unchanged"}, nil
 			}
@@ -640,6 +718,23 @@ func addCodexMCP(root string) (Change, error) {
 		next = block + nl
 	} else {
 		next = strings.TrimRight(string(b), "\r\n") + nl + nl + block + nl
+	}
+	var check map[string]any
+	if toml.Unmarshal([]byte(next), &check) != nil {
+		if doc == nil {
+			doc = map[string]any{}
+		}
+		servers, _ := doc["mcp_servers"].(map[string]any)
+		if servers == nil {
+			servers = map[string]any{}
+		}
+		servers["bgraph"] = map[string]any{"command": "bgraph", "args": []string{"mcp"}}
+		doc["mcp_servers"] = servers
+		mb, merr := toml.Marshal(doc)
+		if merr != nil {
+			return Change{}, fmt.Errorf("%s: %w", codexConfig, merr)
+		}
+		next = strings.ReplaceAll(string(mb), "\n", nl)
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return Change{}, err

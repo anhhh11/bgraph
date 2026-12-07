@@ -722,3 +722,60 @@ func TestAgentInstallDoesNotWidenWorkingTreeSelection(t *testing.T) {
 		t.Fatalf("graph-referenced .mcp.json failed open: scope=%s tests=%+v", sel.Scope, sel.Tests)
 	}
 }
+
+func TestAgentInstallIdempotentCursorVSCodeAndInlineCodexTOML(t *testing.T) {
+	// 1. In a .cursor-only or .vscode-only repo without pre-existing CLAUDE.md/AGENTS.md,
+	// repeated Install({Skill: true, Hook: true, MCP: true}) must stay 100% idempotent and NEVER create .mcp.json.
+	for _, hostDir := range []string{".cursor", ".vscode"} {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, hostDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		opt := InstallOptions{Skill: true, Hook: true, MCP: true}
+		if _, err := Install(root, opt); err != nil {
+			t.Fatalf("%s first install: %v", hostDir, err)
+		}
+		if _, exists := read(t, root, ".mcp.json"); exists {
+			t.Fatalf("%s first install unexpectedly created .mcp.json", hostDir)
+		}
+		cs2, err := Install(root, opt)
+		if err != nil {
+			t.Fatalf("%s second install: %v", hostDir, err)
+		}
+		for _, c := range cs2 {
+			if c.Action != "unchanged" {
+				t.Errorf("%s second install modified %s (%s)", hostDir, c.Path, c.Action)
+			}
+		}
+		if _, exists := read(t, root, ".mcp.json"); exists {
+			t.Fatalf("%s second install unexpectedly created .mcp.json", hostDir)
+		}
+	}
+
+	// 2. Inline `mcp_servers = { other = { command = "x" } }` in .codex/config.toml must produce valid TOML on Install & Uninstall.
+	codexRoot := t.TempDir()
+	write(t, codexRoot, ".codex/config.toml", "model = \"gpt-5\"\nmcp_servers = { other = { command = \"x\" } }\n")
+	if _, err := Install(codexRoot, InstallOptions{MCP: true}); err != nil {
+		t.Fatalf("codex inline table install: %v", err)
+	}
+	if _, exists := read(t, codexRoot, ".mcp.json"); exists {
+		t.Fatalf("codex-only repo unexpectedly created .mcp.json")
+	}
+	// Second install must succeed (valid TOML) and report unchanged on .codex/config.toml.
+	cs2, err := Install(codexRoot, InstallOptions{MCP: true})
+	if err != nil {
+		t.Fatalf("codex inline table second install (invalid TOML?): %v", err)
+	}
+	for _, c := range cs2 {
+		if c.Action != "unchanged" {
+			t.Errorf("codex second install changed %s: %s", c.Path, c.Action)
+		}
+	}
+	if _, err := Uninstall(codexRoot); err != nil {
+		t.Fatalf("codex inline table uninstall: %v", err)
+	}
+	after, ok := read(t, codexRoot, ".codex/config.toml")
+	if !ok || strings.Contains(after, "bgraph") || !strings.Contains(after, "other") || !strings.Contains(after, "gpt-5") {
+		t.Fatalf("unexpected .codex/config.toml after uninstall:\n%s", after)
+	}
+}
