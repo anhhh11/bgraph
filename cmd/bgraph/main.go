@@ -51,7 +51,7 @@ Usage:
   bgraph command    [--root DIR] [--state-dir DIR] [--base REF] [--head REF] [--failed ID,...] [--full-threshold RATIO] [--list-dir DIR] [--build-dir DIR] [--build-config NAME] [--no-runner-args] [--json] [--dynamic[=false]] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
   bgraph dependents [--root DIR] [--state-dir DIR] [--rev REF] [--json] <file> [<file> ...]
   bgraph index      [--root DIR] [--state-dir DIR] [--rev REF] [--json]
-  bgraph mcp        [--root DIR] [--state-dir DIR]  (MCP server on stdio)
+  bgraph mcp        [--root DIR] [--state-dir DIR] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]  (MCP server on stdio)
   bgraph agent install   [--root DIR] [--target auto|claude|agents|claude,agents] [--skill] [--hook] [--mcp] [--json]
   bgraph agent uninstall [--root DIR] [--json]
   bgraph agent hook      (PostToolUse hook of Claude Code and Codex, reads stdin)
@@ -215,7 +215,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			st.Files, st.Edges, st.Units, st.UnresolvedImports(), st.Elapsed.Round(1e6))
 		return 0
 	case "unresolved":
-		list, err := ix.UnresolvedAt(ctx, rev)
+		_, list, err := ix.UnresolvedAt(ctx, rev)
 		if err != nil {
 			return fail(err)
 		}
@@ -448,27 +448,7 @@ func (d *dynamicFlag) Set(v string) error {
 }
 
 func suggestRule(u model.Unresolved) string {
-	// A runner-config key computed in code: describe it with [[config]] (see docs/bgraph.example.toml).
-	if strings.HasPrefix(u.Detail, model.ReasonConfigIsCode+":") {
-		if file, key, ok := strings.Cut(u.Spec, ": "); ok {
-			key, _, _ = strings.Cut(key, " ")
-			return fmt.Sprintf("[[config]]\nfile = %q\nreplaces = [%q]\n"+
-				"# alias = { ... } / alias_regex = { ... } / tests = [ ... ]: what the code computes\nreason = \"...\"", file, key)
-		}
-	}
-	// A dynamic import or sys.path edit that bgraph cannot evaluate: describe what it loads with [[dynamic]].
-	if u.Class == model.UnresolvedDynamic && u.ScopeTier != model.TierNone && strings.HasSuffix(u.File, ".py") {
-		lines := ""
-		if u.Line > 0 {
-			lines = fmt.Sprintf("lines = [%d]\n", u.Line)
-		}
-		return fmt.Sprintf("[[dynamic]]\nfile = %q\n%sloads = [\"<globs of the files this site can load>\"]  # or: none = true (loads nothing from the repo)\nreason = \"...\"", u.File, lines)
-	}
-	dir := u.ScopeDir
-	if dir == "" {
-		dir = "."
-	}
-	return fmt.Sprintf("[[rule]]\npaths = [%q]\naffects = [%q]  # or a test glob; \"none\" if surely harmless", u.File, dir)
+	return rules.Suggest(u)
 }
 
 func indent(s, pre string) string {

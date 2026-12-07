@@ -69,7 +69,9 @@ func TestGuidanceText(t *testing.T) {
 	if !strings.HasPrefix(s, "---\nname: "+SkillName+"\ndescription: ") || !strings.Contains(s, skillMarker) {
 		t.Errorf("skill: %s", s)
 	}
-	if !strings.Contains(Instructions, ToolTestCommands) || !strings.Contains(Instructions, ToolDependents) {
+	if !strings.Contains(Instructions, ToolTestCommands) || !strings.Contains(Instructions, ToolDependents) ||
+		!strings.Contains(Instructions, ToolUnresolved) || !strings.Contains(Instructions, ToolRepoStatus) ||
+		!strings.Contains(Instructions, "compact=true") {
 		t.Errorf("instructions: %s", Instructions)
 	}
 }
@@ -104,6 +106,29 @@ func TestIsFullSuiteCommand(t *testing.T) {
 		"bin/rails test",
 		"bundle exec rake test",
 		"vendor/bin/phpunit",
+		"composer test",
+		"composer run test",
+		"composer run-script test",
+		"composer test -- --colors=always",
+		"swift test",
+		"swift test --parallel",
+		"swift test -c release",
+		"xcrun swift test --parallel",
+		"ctest",
+		"ctest --test-dir build --output-on-failure",
+		"ctest -C Release build",
+		"meson test",
+		"meson test -C build --print-errorlogs",
+		"meson test -C build -t 2",
+		"dart test",
+		"dart test -r compact",
+		"dart run test",
+		"fvm dart test",
+		"flutter test",
+		"flutter test --coverage",
+		"flutter test --no-pub",
+		"flutter test -d chrome",
+		"fvm flutter test",
 		"make test",
 		"CI=1 npm test",
 		"tox",
@@ -127,6 +152,37 @@ func TestIsFullSuiteCommand(t *testing.T) {
 		"npx vitest run src/a.test.ts",
 		"npx jest -t parses",
 		"bundle exec rspec spec/models/user_spec.rb",
+		"composer test -- tests/Unit/FooTest.php",
+		"composer test -- --filter FooTest",
+		"composer test -- --testsuite unit",
+		"composer install",
+		"swift test --filter FooTests",
+		"swift test --skip ^(?:OtherTests)\\.",
+		"swift test -s FooTests.testBar",
+		"swift test list",
+		"swift test --package-path Packages/Core",
+		"ctest --test-dir build -R '^foo$'",
+		"ctest -L unit",
+		"ctest -E slow",
+		"ctest --rerun-failed",
+		"ctest -N",
+		"ctest -S ci.cmake",
+		"ctest --version",
+		"ctest --test-dir build --tests-from-file failed.txt",
+		"ctest --exclude-from-file=skip.txt",
+		"ctest -U -R a -L b",
+		"ctest --union -R a",
+		"ctest --print-labels",
+		"meson test -C build unit_a",
+		"meson test -C build --suite fast",
+		"meson test --list",
+		"dart test test/a_test.dart",
+		"dart test -n parses",
+		"dart test -t unit",
+		"dart run build_runner build",
+		"flutter test test/widget_test.dart",
+		"flutter test integration_test",
+		"flutter test --plain-name login",
 		"bgraph command",
 		"bgraph command | sh",
 		"cd /d/Projects/bgraph && go test ./internal/foo",
@@ -375,11 +431,11 @@ func TestSpecs(t *testing.T) {
 		if err := json.Unmarshal(s.OutputSchema, &out); err != nil || out["type"] != "object" {
 			t.Errorf("%s output schema: %s", s.Name, s.OutputSchema)
 		}
-		if !s.ReadOnly || s.Description == "" {
-			t.Errorf("%s: %+v", s.Name, s)
+		if s.ReadOnly == (s.Name == ToolTestCommands) || s.Description == "" {
+			t.Errorf("%s: %+v (only test_commands, which writes list files, is not read-only)", s.Name, s)
 		}
 	}
-	if strings.Join(names, ",") != "affected_tests,test_commands,dependents_of,explain_selection" {
+	if strings.Join(names, ",") != "affected_tests,test_commands,dependents_of,explain_selection,unresolved_imports,repo_status" {
 		t.Errorf("names = %v", names)
 	}
 	// The embedded Command is flattened, as encoding/json does.

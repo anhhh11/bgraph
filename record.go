@@ -607,18 +607,21 @@ type DynamicStatus struct {
 	Eco string `json:"eco"`
 	// Enabled: eco is in bgraph.toml [dynamic_layer] ecosystems (the configuration in effect, local file included): selections
 	// narrow it by default, so missing or stale records cost narrowing.
-	Enabled    bool           `json:"enabled"`
-	Store      string         `json:"store"`
-	Records    int            `json:"records"`
-	Units      int            `json:"units"`       // distinct units with a record
-	TestUnits  int            `json:"test_units"`  // units of the ecosystem in the working tree
-	CurrentEnv int            `json:"current_env"` // records made in the current environment
-	Usable     int            `json:"usable"`      // usable at HEAD (complete, passed, current env and collector, deps equal at HEAD)
-	Unusable   map[string]int `json:"unusable"`    // why the current-environment records are not usable at HEAD
-	Reasons    map[string]int `json:"reasons"`     // incomplete reasons over all records
-	Env        string         `json:"env,omitempty"`
-	EnvError   string         `json:"env_error,omitempty"`
-	Warnings   []string       `json:"warnings,omitempty"`
+	Enabled    bool   `json:"enabled"`
+	Store      string `json:"store"`
+	Records    int    `json:"records"`
+	Units      int    `json:"units"`       // distinct units with a record
+	TestUnits  int    `json:"test_units"`  // units of the ecosystem in the working tree
+	CurrentEnv int    `json:"current_env"` // records made in the current environment
+	Usable     int    `json:"usable"`      // usable at HEAD (complete, passed, current env and collector, deps equal at HEAD)
+	// UsableUnknown: the records were not checked against HEAD (RepoStatus could not analyze HEAD or probe the environment in
+	// time, see EnvError), so Usable and CurrentEnv are not counted: 0 does not mean the records are unusable.
+	UsableUnknown bool           `json:"usable_unknown,omitempty"`
+	Unusable      map[string]int `json:"unusable"` // why the current-environment records are not usable at HEAD
+	Reasons       map[string]int `json:"reasons"`  // incomplete reasons over all records
+	Env           string         `json:"env,omitempty"`
+	EnvError      string         `json:"env_error,omitempty"`
+	Warnings      []string       `json:"warnings,omitempty"`
 }
 
 // DynamicStatus reports the Python record store (see DynamicStatusOf).

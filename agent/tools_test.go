@@ -227,16 +227,16 @@ func TestHelpersAndTextOverflowFormatting(t *testing.T) {
 
 	// Exercise textLines overflow branches across AffectedOutput, DependentsOutput, ExplainOutput, TestCommandsOutput.
 	n := textLines + 3
-	tests := make([]bgraph.SelectedTest, n)
+	tests := make([]SelectedTest, n)
 	widenings := make([]bgraph.Widening, n)
 	narrowed := make([]bgraph.NarrowedTest, n)
-	deps := make([]bgraph.Dependent, n)
+	deps := make([]Dependent, n)
 	unres := make([]bgraph.UnresolvedImport, n)
 	for i := 0; i < n; i++ {
-		tests[i] = bgraph.SelectedTest{Unit: fmt.Sprintf("t%d.test.ts", i), Runner: "vitest"}
+		tests[i] = SelectedTest{Unit: fmt.Sprintf("t%d.test.ts", i), Runner: "vitest"}
 		widenings[i] = bgraph.Widening{Tier: bgraph.TierModule, Reason: "manifest_changed", Path: fmt.Sprintf("p%d/package.json", i), Scope: fmt.Sprintf("p%d", i), Detail: "changed"}
 		narrowed[i] = bgraph.NarrowedTest{Unit: fmt.Sprintf("n%d.test.ts", i)}
-		deps[i] = bgraph.Dependent{File: fmt.Sprintf("src/f%d.ts", i), Test: i == 0}
+		deps[i] = Dependent{File: fmt.Sprintf("src/f%d.ts", i), Test: i == 0}
 		unres[i] = bgraph.UnresolvedImport{File: fmt.Sprintf("src/u%d.ts", i), Line: i + 1, Spec: "x", Class: "dynamic", ScopeTier: bgraph.TierModule, ScopeDir: "."}
 	}
 

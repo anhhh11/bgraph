@@ -163,6 +163,10 @@ func (ix *Index) Warnings() []string { return ix.cache.Warnings() }
 // Root is the repo root.
 func (ix *Index) Root() string { return ix.repo.Root }
 
+// StateDir is the durable state directory in use (scan cache, analysis snapshots, dynamic records); "" when the index is
+// memory-only.
+func (ix *Index) StateDir() string { return ix.stateDir }
+
 // Close writes the durable cache and releases the long-lived git process.
 func (ix *Index) Close() error {
 	ix.cache.Close()

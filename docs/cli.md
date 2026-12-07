@@ -337,22 +337,32 @@ bgraph dynamic status [--root DIR] [--eco python|node|jvm|dotnet|ruby|php|go] [-
 ## `mcp`
 
 ```text
-bgraph mcp [--root DIR]
+bgraph mcp [--root DIR] [--state-dir DIR] [--python EXE] [--node EXE] [--ruby EXE] [--php EXE] [--go EXE] [--trust-native-env]
 ```
 
 Runs a [Model Context Protocol](https://modelcontextprotocol.io) server on stdio, with one index per session so repeated
-queries are fast. Tools:
+queries are fast. `--state-dir` points the server at another durable cache and dynamic-record directory (for example the
+one CI records into); `--python`, `--node`, `--ruby`, `--php`, `--go` and `--trust-native-env` override `bgraph.toml`
+`[dynamic_layer]` as for `affected`. Tools:
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `affected_tests` | `base?`, `head?`, `previously_failed?`, `limit?`, `dynamic?` | the selection: scope, tests with reasons, widening, warnings, narrowed units |
-| `test_commands` | `base?`, `head?`, `previously_failed?`, `limit?`, `dynamic?` | the `command` plan: scope, each command with its `shell` line (run from the repository root), notes, widening, warnings; commands are never truncated, and scope `full` has none |
-| `dependents_of` | `files`, `rev?`, `limit?` | the files that depend on the given files (tests first), each with its dependency chain, the selected test units, and the unresolved imports that may depend on them |
-| `explain_selection` | `target`, `base?`, `head?`, `limit?`, `dynamic?` | why a test is selected, or where a file leads |
+| `affected_tests` | `base?`, `head?`, `previously_failed?`, `exclude?`, `limit?`, `dynamic?`, `compact?` | the selection: scope, tests with reasons, widening, warnings, narrowed units |
+| `test_commands` | `base?`, `head?`, `previously_failed?`, `exclude?`, `list_dir?`, `full_threshold?`, `build_dir?`, `build_config?`, `limit?`, `dynamic?` | the `command` plan: scope, each command with its `shell` line (run from the repository root), notes, widening, warnings; commands are never truncated, and scope `full` has none |
+| `dependents_of` | `files`, `rev?`, `limit?`, `compact?` | the files that depend on the given files (tests first), each with its dependency chain, the selected test units, and the unresolved imports that may depend on them |
+| `explain_selection` | `target`, `base?`, `head?`, `previously_failed?`, `exclude?`, `limit?`, `dynamic?` | why a test is selected, or where a file leads |
+| `unresolved_imports` | `rev?`, `class?`, `path_prefix?`, `limit?` | unresolved imports with their widening scope, counts by class and a `bgraph.toml` suggestion each |
+| `repo_status` | `eco?` | HEAD, default base, `bgraph.toml` health, graph statistics, detected ecosystems and runners, cache warnings, dynamic record stores |
 
 Results are size-bounded (`limit`, default 200, max 5000): when a list is cut, `truncated` is true and the `*_total`
 counts give the real size. The `widening`, `warnings`, `narrowed` and `unresolved` sections are always present;
-`scope: full` means run the whole suite.
+`scope: full` means run the whole suite. `compact: true` sets the per-test `files`/`reasons` and per-dependent `chain`
+to null (`runner_paths` and `test_modules` are kept).
+
+Every tool only reads, except `test_commands` with `list_dir`: it writes runner list files there. A relative `list_dir`
+is placed under the state directory (`<state-dir>/lists/`), never in the working tree, and a directory inside the
+repository is refused: list files there would be changes of the next selection. `test_commands` is therefore announced
+as not read-only (but not destructive).
 
 ```json
 {
