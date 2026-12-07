@@ -404,7 +404,7 @@ func Scan(src []byte) model.ScanResult {
 					switch raw {
 					case "Application":
 						if fnName == "compile_env" || fnName == "compile_env!" {
-							res.Elixir.HasCompileEnv = true
+							// A configuration change already widens to the project (ClassifyChange): nothing to link.
 							i = next + 1
 							continue
 						}

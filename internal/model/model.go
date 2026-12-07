@@ -190,11 +190,10 @@ type ScanResult struct {
 	Elixir *ElixirScan `json:"elixir,omitempty"`
 }
 
-// ElixirScan holds module definitions, protocol implementations, and compile-time signals from an Elixir file.
+// ElixirScan holds the module definitions and protocol implementations of an Elixir file.
 type ElixirScan struct {
-	Modules       []string     `json:"modules,omitempty"`
-	Impls         []ElixirImpl `json:"impls,omitempty"`
-	HasCompileEnv bool         `json:"has_compile_env,omitempty"`
+	Modules []string     `json:"modules,omitempty"`
+	Impls   []ElixirImpl `json:"impls,omitempty"`
 }
 
 // ElixirImpl records one `defimpl Protocol, for: Target` declaration.

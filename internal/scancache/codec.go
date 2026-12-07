@@ -127,11 +127,6 @@ func encode(r model.ScanResult) []byte {
 	}
 	if ex := r.Elixir; ex != nil {
 		b = append(b, 4)
-		var fl byte
-		if ex.HasCompileEnv {
-			fl |= 1
-		}
-		b = append(b, fl)
 		b = appendStrings(b, ex.Modules)
 		b = binary.AppendUvarint(b, uint64(len(ex.Impls)))
 		for _, im := range ex.Impls {
@@ -269,8 +264,7 @@ func decodeDart(r *reader) (*model.DartScan, error) {
 }
 
 func decodeElixir(r *reader) (*model.ElixirScan, error) {
-	fl := r.byte()
-	ex := &model.ElixirScan{HasCompileEnv: fl&1 != 0, Modules: r.strs()}
+	ex := &model.ElixirScan{Modules: r.strs()}
 	n := r.uvarint()
 	if r.err != nil || n > uint64(len(r.b)) {
 		return nil, errCodec

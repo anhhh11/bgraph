@@ -17,9 +17,8 @@ func TestElixirCodecAndPersistentCache(t *testing.T) {
 			{Kind: model.ImportElixirDynamic, Spec: "Module.concat", Dynamic: true, Line: 5},
 		},
 		Elixir: &model.ElixirScan{
-			Modules:       []string{"MyApp.MathTest"},
-			Impls:         []model.ElixirImpl{{Protocol: "MyApp.Printable", For: "MyApp.User"}},
-			HasCompileEnv: true,
+			Modules: []string{"MyApp.MathTest"},
+			Impls:   []model.ElixirImpl{{Protocol: "MyApp.Printable", For: "MyApp.User"}},
 		},
 	}
 	got, err := decode(encode(want))
