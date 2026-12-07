@@ -1,0 +1,47 @@
+A call on a module chosen at run time (impl().send/1) fails closed: editing an implementation also selects the dispatcher's test.
+-- base/mix.exs --
+defmodule Demo.MixProject do
+  use Mix.Project
+  def project, do: [app: :demo, version: "0.1.0", deps: []]
+end
+-- base/config/config.exs --
+import Config
+config :demo, :notifier, Demo.Notifier.Email
+-- base/lib/notifier.ex --
+defmodule Demo.Notifier do
+  def send(x), do: impl().send(x)
+  defp impl, do: Application.get_env(:demo, :notifier)
+end
+-- base/lib/email.ex --
+defmodule Demo.Notifier.Email do
+  def send(x), do: {:email, x}
+end
+-- base/lib/unrelated.ex --
+defmodule Demo.Unrelated do
+  def ping, do: :pong
+end
+-- base/test/email_test.exs --
+defmodule Demo.Notifier.EmailTest do
+  use ExUnit.Case
+  test "send", do: assert Demo.Notifier.Email.send(1) == {:email, 1}
+end
+-- base/test/notifier_test.exs --
+defmodule Demo.NotifierTest do
+  use ExUnit.Case
+  test "send", do: assert Demo.Notifier.send(1) == {:email, 1}
+end
+-- base/test/unrelated_test.exs --
+defmodule Demo.UnrelatedTest do
+  use ExUnit.Case
+  test "ping", do: assert Demo.Unrelated.ping() == :pong
+end
+-- head/lib/email.ex --
+defmodule Demo.Notifier.Email do
+  def send(x), do: {:mail, x}
+end
+-- want --
+scope graph
+widen dynamic_import
+select test/email_test.exs
+select test/notifier_test.exs
+noselect test/unrelated_test.exs

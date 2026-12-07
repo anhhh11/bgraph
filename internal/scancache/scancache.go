@@ -35,7 +35,7 @@ import (
 )
 
 // ScannerVersion: bump this string whenever scanner behavior changes (lexer, import recognition rules) to invalidate the durable cache.
-const ScannerVersion = "js-1+sfc-1+rs-3+py-2+go-4+php-5+rb-9+swift-6+cpp-3+dart-4+ex-1"
+const ScannerVersion = "js-1+sfc-1+rs-3+py-2+go-4+php-5+rb-9+swift-6+cpp-3+dart-4+ex-2"
 
 // Cache is a caching eco.Scanner, safe for concurrent use.
 type Cache struct {

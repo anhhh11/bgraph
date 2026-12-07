@@ -1,6 +1,7 @@
 package elixir
 
 import (
+	"maps"
 	"slices"
 	"strings"
 
@@ -114,13 +115,34 @@ func Scan(src []byte) model.ScanResult {
 				}
 				if tk.Kind == Atom && !HasInterpolation(tk.Text) && strings.HasPrefix(tk.Decoded, "Elixir.") {
 					mod := strings.TrimPrefix(tk.Decoded, "Elixir.")
-					if mod != "" && !isStdlibModule(mod) {
+					if mod != "" && keepModRef(mod) {
 						res.Imports = append(res.Imports, model.ImportRef{Kind: model.ImportElixirRef, Spec: mod, Line: tk.Line})
 					}
 				}
 
 			case Word:
+				if recv, ok := dynamicReceiverCall(toks, i); ok {
+					// `mod.run()`, `impl().call(x)`, `@adapter.call()`: the module is a runtime value (often chosen in
+					// config), so the target is unknown.
+					res.Imports = append(res.Imports, model.ImportRef{
+						Kind: model.ImportElixirDynamic, Spec: recv + "." + tk.Text, Dynamic: true, Line: tk.Line,
+					})
+				}
 				switch tk.Text {
+				case "__MODULE__":
+					// `__MODULE__.Child.f()` / `%__MODULE__.State{}`: a module below the current one. A bare `__MODULE__`
+					// is the current module itself (no edge).
+					if i > 0 && toks[i-1].Kind == Punct && toks[i-1].Text == "." {
+						continue
+					}
+					raw, next, ok := readModChain(toks, i)
+					if ok && strings.Contains(raw, ".") {
+						if full := resolveAlias(raw); keepModRef(full) {
+							res.Imports = append(res.Imports, model.ImportRef{Kind: model.ImportElixirRef, Spec: full, Line: tk.Line})
+						}
+						i = next - 1
+					}
+
 				case "defmodule", "defprotocol":
 					if isMethodOrKey(toks, i) {
 						continue
@@ -128,15 +150,29 @@ func Scan(src []byte) model.ScanResult {
 					name, next, ok := readModChain(toks, i+1)
 					if ok && name != "" {
 						full := name
-						if cm := curModule(); cm != "" && !strings.HasPrefix(name, "Elixir.") {
+						cm := curModule()
+						switch {
+						case strings.HasPrefix(name, "__MODULE__"):
+							full = resolveAlias(name)
+						case cm != "" && !strings.HasPrefix(name, "Elixir."):
 							full = cm + "." + name
-						} else {
+							// A nested `defmodule Inner` (or `Inner.Deep`) also aliases its first segment in the enclosing
+							// module: `Inner` then means `Outer.Inner` there.
+							first, _, _ := strings.Cut(name, ".")
+							curAliases()[first] = cm + "." + first
+						default:
 							full = strings.TrimPrefix(name, "Elixir.")
 						}
+						if full == "" {
+							i = next - 1
+							continue
+						}
 						recordMod(full)
+						// Aliases are lexical: a nested module sees the aliases of the module it is nested in.
+						inherited := maps.Clone(curAliases())
 						if doIdx := findBlockDo(toks, next); doIdx >= 0 {
 							modStack = append(modStack, full)
-							aliasStack = append(aliasStack, map[string]string{})
+							aliasStack = append(aliasStack, inherited)
 							blocks = append(blocks, blockModule)
 							i = doIdx
 						} else if doColon := findInlineDoColon(toks, next); doColon >= 0 {
@@ -146,7 +182,7 @@ func Scan(src []byte) model.ScanResult {
 							savedMods := slices.Clone(modStack)
 							savedAliasLen := len(aliasStack)
 							modStack = append(modStack, full)
-							aliasStack = append(aliasStack, map[string]string{})
+							aliasStack = append(aliasStack, inherited)
 							blocks = nil
 							scanToks(toks[bodyStart:bodyEnd], interpDepth)
 							blocks = savedBlocks
@@ -165,7 +201,7 @@ func Scan(src []byte) model.ScanResult {
 					proto, next, ok := readModChain(toks, i+1)
 					if ok && proto != "" {
 						proto = resolveAlias(proto)
-						if proto != "" && !isStdlibModule(proto) {
+						if proto != "" && keepModRef(proto) {
 							res.Imports = append(res.Imports, model.ImportRef{Kind: model.ImportElixirRef, Spec: proto, Line: tk.Line})
 						}
 						forMods := extractForTargets(toks, next, resolveAlias)
@@ -182,7 +218,7 @@ func Scan(src []byte) model.ScanResult {
 									seenImpl[im] = true
 									res.Elixir.Impls = append(res.Elixir.Impls, im)
 								}
-								if !isStdlibModule(fm) {
+								if keepModRef(fm) {
 									res.Imports = append(res.Imports, model.ImportRef{Kind: model.ImportElixirRef, Spec: fm, Line: tk.Line})
 								}
 							}
@@ -229,7 +265,7 @@ func Scan(src []byte) model.ScanResult {
 					mods, asName, next, ok := parseDirectiveModules(toks, i+1, resolveAlias)
 					if ok {
 						for _, m := range mods {
-							if !isStdlibModule(m) {
+							if keepModRef(m) {
 								res.Imports = append(res.Imports, model.ImportRef{Kind: model.ImportElixirAlias, Spec: m, Line: tk.Line})
 							}
 							short := lastSegment(m)
@@ -250,7 +286,7 @@ func Scan(src []byte) model.ScanResult {
 					mods, _, next, ok := parseDirectiveModules(toks, i+1, resolveAlias)
 					if ok {
 						for _, m := range mods {
-							if !isStdlibModule(m) {
+							if keepModRef(m) {
 								res.Imports = append(res.Imports, model.ImportRef{Kind: model.ImportElixirImport, Spec: m, Line: tk.Line})
 							}
 						}
@@ -264,7 +300,7 @@ func Scan(src []byte) model.ScanResult {
 					mods, asName, next, ok := parseDirectiveModules(toks, i+1, resolveAlias)
 					if ok {
 						for _, m := range mods {
-							if !isStdlibModule(m) {
+							if keepModRef(m) {
 								res.Imports = append(res.Imports, model.ImportRef{Kind: model.ImportElixirRequire, Spec: m, Line: tk.Line})
 							}
 							if asName != "" && len(mods) == 1 {
@@ -281,7 +317,7 @@ func Scan(src []byte) model.ScanResult {
 					mods, _, next, ok := parseDirectiveModules(toks, i+1, resolveAlias)
 					if ok && len(mods) > 0 {
 						for _, m := range mods {
-							if !isStdlibModule(m) {
+							if keepModRef(m) {
 								res.Imports = append(res.Imports, model.ImportRef{Kind: model.ImportElixirUse, Spec: m, Line: tk.Line})
 							}
 						}
@@ -294,7 +330,7 @@ func Scan(src []byte) model.ScanResult {
 					if isMethodOrKey(toks, i) {
 						continue
 					}
-					if toMod := extractToTarget(toks, i+1, resolveAlias); toMod != "" && !isStdlibModule(toMod) {
+					if toMod := extractToTarget(toks, i+1, resolveAlias); toMod != "" && keepModRef(toMod) {
 						res.Imports = append(res.Imports, model.ImportRef{Kind: model.ImportElixirRef, Spec: toMod, Line: tk.Line})
 					}
 
@@ -346,7 +382,7 @@ func Scan(src []byte) model.ScanResult {
 				case "behaviour", "behavior", "impl":
 					if mod, next, ok := readModChain(toks, i+1); ok && mod != "" {
 						full := resolveAlias(mod)
-						if full != "" && !isStdlibModule(full) {
+						if full != "" && keepModRef(full) {
 							res.Imports = append(res.Imports, model.ImportRef{Kind: model.ImportElixirRef, Spec: full, Line: tk.Line})
 						}
 						i = next - 1
@@ -414,7 +450,7 @@ func Scan(src []byte) model.ScanResult {
 				}
 
 				full := resolveAlias(raw)
-				if full != "" && !isStdlibModule(full) {
+				if full != "" && keepModRef(full) {
 					res.Imports = append(res.Imports, model.ImportRef{Kind: model.ImportElixirRef, Spec: full, Line: tk.Line})
 				}
 				i = next - 1
@@ -1075,7 +1111,7 @@ func scanApplyCall(toks []Token, fnIdx, beforeCall int, resolve func(string) str
 			}
 			if strings.HasPrefix(toks[lhsEnd].Decoded, "Elixir.") {
 				mod := strings.TrimPrefix(toks[lhsEnd].Decoded, "Elixir.")
-				if mod != "" && !isStdlibModule(mod) {
+				if mod != "" && keepModRef(mod) {
 					return model.ImportRef{Kind: model.ImportElixirRef, Spec: mod, Line: line}, true
 				}
 			}
@@ -1092,7 +1128,7 @@ func scanApplyCall(toks []Token, fnIdx, beforeCall int, resolve func(string) str
 				(toks[lhsStart-1].Kind == Word && (toks[lhsStart-1].Text == "do" || toks[lhsStart-1].Text == "else")) {
 				if m, end, valid := readModChain(toks, lhsStart); valid && end == lhsEnd+1 {
 					full := resolve(m)
-					if full != "" && !isStdlibModule(full) {
+					if full != "" && keepModRef(full) {
 						return model.ImportRef{Kind: model.ImportElixirRef, Spec: full, Line: line}, true
 					}
 					return model.ImportRef{}, false
@@ -1108,7 +1144,7 @@ func scanApplyCall(toks []Token, fnIdx, beforeCall int, resolve func(string) str
 	// Static module alias: `apply(MyApp.Foo, :bar, [1])` or `apply MyApp.Foo, :bar, [1]`.
 	if m, end, valid := readModChain(args[0], 0); valid && end == len(args[0]) {
 		full := resolve(m)
-		if full != "" && !isStdlibModule(full) {
+		if full != "" && keepModRef(full) {
 			return model.ImportRef{Kind: model.ImportElixirRef, Spec: full, Line: line}, true
 		}
 		return model.ImportRef{}, false
@@ -1121,7 +1157,7 @@ func scanApplyCall(toks []Token, fnIdx, beforeCall int, resolve func(string) str
 		}
 		if strings.HasPrefix(args[0][0].Decoded, "Elixir.") {
 			mod := strings.TrimPrefix(args[0][0].Decoded, "Elixir.")
-			if mod != "" && !isStdlibModule(mod) {
+			if mod != "" && keepModRef(mod) {
 				return model.ImportRef{Kind: model.ImportElixirRef, Spec: mod, Line: line}, true
 			}
 		}
@@ -1163,4 +1199,47 @@ func isStdlibModule(mod string) bool {
 	root, _, _ := strings.Cut(mod, ".")
 	_, ok := slices.BinarySearch(stdlibRoots, root)
 	return ok
+}
+
+// IsStdlibModule reports whether mod lies under a standard-library namespace (Enum, Mix, Logger...). A reference to such a
+// module that no project of the repository defines is not an unresolved import: it is the standard library.
+func IsStdlibModule(mod string) bool { return isStdlibModule(mod) }
+
+// keepModRef reports whether a reference to mod is worth reporting. A bare standard-library root (Enum, Logger, Mix) is
+// never a repository module and is dropped here; a longer name under a standard-library root (Mix.Tasks.MyApp.Seed,
+// Inspect.MyStruct) may be defined in the repository, so it is kept and the ecosystem decides.
+func keepModRef(mod string) bool {
+	return mod != "" && !(isStdlibModule(mod) && !strings.Contains(mod, "."))
+}
+
+// dynamicReceiverCall reports whether toks[i] is the function name of a remote call on a runtime value: `mod.run()`,
+// `impl().call(x)`, `@adapter.call()`, `opts[:mod].f()`. It returns a short text for the receiver. A module alias
+// (`Foo.run()`), `__MODULE__` and an Erlang module atom (`:crypto.hash()`) are static receivers and do not count; nor
+// does a call without parentheses (`user.name` is field access).
+func dynamicReceiverCall(toks []Token, i int) (string, bool) {
+	if i < 2 || i+1 >= len(toks) {
+		return "", false
+	}
+	if toks[i-1].Kind != Punct || toks[i-1].Text != "." || toks[i+1].Kind != Punct || toks[i+1].Text != "(" {
+		return "", false
+	}
+	r := toks[i-2]
+	switch r.Kind {
+	case Word:
+		switch r.Text {
+		case "__MODULE__", "__ENV__", "__CALLER__", "__DIR__", "__STACKTRACE__", "true", "false", "nil", "do", "end", "fn":
+			return "", false
+		}
+		return r.Text, true
+	case Attr:
+		return "@" + r.Decoded, true
+	case Punct:
+		switch r.Text {
+		case ")":
+			return "(...)", true
+		case "]":
+			return "[...]", true
+		}
+	}
+	return "", false
 }

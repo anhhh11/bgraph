@@ -12,7 +12,7 @@ const Name = "elixir"
 const RunnerMix = "mix"
 
 // AnalyzerVersion must be bumped whenever analysis rules change to invalidate cached snapshots.
-const AnalyzerVersion = "elixir-1"
+const AnalyzerVersion = "elixir-2"
 
 const wholePrefix = "<elixir-all-tests:"
 
