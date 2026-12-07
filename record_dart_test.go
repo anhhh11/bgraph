@@ -345,6 +345,18 @@ func TestRecordDartHermeticEndToEnd(t *testing.T) {
 
 func TestRecordFlutterHermetic(t *testing.T) {
 	fake := buildFakeDartToolchain(t)
+	// The compile check of a Flutter package uses the Dart SDK bundled with flutter: <flutter dir>/cache/dart-sdk/bin/dart.
+	bundled := filepath.Join(filepath.Dir(fake), "cache", "dart-sdk", "bin", "dart")
+	if runtime.GOOS == "windows" {
+		bundled += ".exe"
+	}
+	if b, err := os.ReadFile(fake); err != nil {
+		t.Fatal(err)
+	} else if err := os.MkdirAll(filepath.Dir(bundled), 0o755); err != nil {
+		t.Fatal(err)
+	} else if err := os.WriteFile(bundled, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	widgetSrc := "String titleA() {\n  return 'A';\n}\n\nString titleB() {\n  return 'B';\n}\n"
 	helperSrc := "String helper() {\n  return 'H';\n}\n"
 	root := testRepo(t, map[string]string{
