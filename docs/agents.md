@@ -103,10 +103,27 @@ every fail-closed section (`scope`, `risk`, `widening`, `warnings`, `unresolved`
 `*_total` counts) stays 100% intact. `--ops-log FILE` appends per-call JSONL latency and token telemetry. When an agent
 needs the exact dependency chain for a specific test or file, it can follow up with `explain_selection`.
 
+### Bare agent (without bgraph) vs. bgraph MCP
+
+Compared directly to a bare coding agent without bgraph — which must either run the full test suite after every edit or
+guess which tests to run with `grep` — bgraph trades milliseconds and a small prompt-cached schema for `5x–30x+` faster
+edit-test loops with zero silent misses:
+
+| Mode | Selection overhead per edit | Session prompt cost | Tests executed | Silent miss risk | Pre-edit blast radius |
+|---|---|---|---|---|---|
+| **Bare — run full suite** | `0 ms` | `0` tok | `100%` every edit (`30 s – 10+ min`; `2,000–20,000+` stdout tok) | `0%` | None |
+| **Bare — guess via `grep`** | `2–5` LLM turns (`10–30 s`, `~3k–15k` tok) | `0` tok | Unpredictable subset | **High** (general code-graph tools missed `14%–44%` of real tasks; `grep` misses manifests, lockfiles, barrels, configs & `.proto` consumers) | Manual grepping |
+| **`bgraph mcp --text-only`** | **`8–25 ms`** (1.5k–4k files) · **`98–289 ms`** (12.4k files) · **`~35–106` tok** (`test_commands`) | **`~3,543` tok** once (prompt-cached) | **`3%–13%`** median (`-50%` to `-95%` on barrels, Go symbols, Gradle catalogs, lockfiles & `.proto`; `0%` on `--skip-noop` / `--reuse-passed`) | **`0` real violations** (fails closed to `scope: full` when unsure) | **`impact_preview`** (`~10–100 ms`, `~232–335` tok) |
+| **`bgraph` CLI-only (no MCP)** | CLI startup + selection (`~30–150 ms`) | **`~192` tok** (`CLAUDE.md`/`AGENTS.md` block only) | Same exact selection as MCP | Same `0`-miss fail-closed guarantee | `bgraph impact` CLI |
+
+On `bgraph`'s own 62-package repository (12-core Linux desktop), a bare `go test -count=1 ./...` takes **`~88 s`** (`~984`
+tokens of quiet Go summary output), whereas `bgraph mcp` (`8 ms`, `~106` tok) + running 1–4 affected packages finishes in
+**`0.19–0.53 s`** (**`~167x–465x` faster**, **`6x–8x` fewer per-edit tokens**).
+
 ### MCP overhead vs. efficiency
 
 MCP servers carry a fixed system-prompt cost (tool schemas + server instructions) plus a per-call response cost. bgraph
-keeps both small so the server pays for itself on the first edit-and-test loop:
+keeps both small so the server pays for itself on the first few edit-and-test loops:
 
 | Dimension | Measured cost (`bgraph mcp --text-only`) | Benefit / tradeoff |
 |---|---|---|
@@ -118,13 +135,14 @@ keeps both small so the server pays for itself on the first edit-and-test loop:
 | **Per-call `affected_tests` (40-pkg diff)** | `6,805 B` (`~1,702` tok) | `-84.5%` wire tokens vs full JSON (`compact + text_only + budget_tokens=400`) while keeping every fail-closed count and widening |
 | **Warm per-call latency** | `8–25 ms` (1.5k–4k files) · `45–95 ms` (2.2k polyglot) · `98–289 ms` (12.4k files) | Replaces `87%–97%` of a full test suite (turning `30 s – 10 min` runs into seconds) with `0` missed required tests |
 
-**When to choose MCP vs. CLI-only:**
+**When to choose MCP, CLI-only, or bare:**
 
-- **Use `bgraph mcp --text-only`** for interactive coding sessions where the agent edits and tests repeatedly: the one-time
-  `~3.5k`-token cached prompt cost breaks even within 1–2 avoided full-suite runs and returns warm selections in
-  milliseconds.
+- **Use `bgraph mcp --text-only`** for multi-package repos and monorepos (suites `> 15–30 s`): the one-time `~3.5k`-token
+  cached prompt cost breaks even within **1–4 edits** (1–2 edits on verbose `pytest`/`vitest`/`jest` output), cuts
+  edit-test loops by **`80%–95%+`**, and prevents silent test misses before CI.
 - **Use CLI-only (`bgraph agent install`, no `--mcp`)** for short-lived subagents or ultra-tight prompt budgets: total
   prompt overhead is just `~192` tokens, with the exact same selection semantics via `bgraph command` and `bgraph impact`.
+- **Skip bgraph (run bare)** on tiny single-package repos whose full test suite already finishes in `< 2–3 s`.
 
 ## Go API
 

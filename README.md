@@ -232,11 +232,13 @@ The guidance is a few lines between markers, and `bgraph agent uninstall` remove
 ```
 
 The index stays warm for the whole session (including racy-safe working-tree analysis memoization), so repeated queries
-return in **`8–25 ms`** on 1.5k–4k-file repos (`~98–289 ms` on 12k+ files). With `--text-only`, all 7 MCP tools +
-instructions add only `~3.5k` prompt-cached tokens once per session and `~35–106` tokens per `test_commands` call
-(paying for itself in 1–2 avoided full-suite test outputs; CLI-only `bgraph agent install` without `--mcp` costs just
-`~192` tokens). Multi-process CLI and MCP setups can also share one background warm daemon via `bgraph serve` and
-`bgraph mcp --remote`. See [MCP overhead vs. efficiency](docs/agents.md#mcp-overhead-vs-efficiency).
+return in **`8–25 ms`** on 1.5k–4k-file repos (`~98–289 ms` on 12k+ files). Compared to a bare agent without bgraph
+(which either waits `30 s – 10+ min` per full-suite run or spends 2–5 `grep` turns risking silent misses), `bgraph mcp
+--text-only` adds only `~3.5k` prompt-cached tokens once per session and `~35–106` tokens per `test_commands` call —
+cutting typical edit-test loops by **`80%–95%+`** (e.g. `~88 s` full suite -> `0.19–0.53 s` on bgraph's own 62 packages)
+and paying back its prompt cost in 1–4 edits (or use CLI-only `bgraph agent install` without `--mcp` for just `~192`
+tokens total). Multi-process CLI and MCP setups can also share one background warm daemon via `bgraph serve` and
+`bgraph mcp --remote`. See [Bare agent vs. bgraph MCP](docs/agents.md#bare-agent-without-bgraph-vs-bgraph-mcp).
 
 ## In CI
 
