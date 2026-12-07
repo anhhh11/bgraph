@@ -22,7 +22,16 @@ type (
 )
 
 // Commands builds the run plan of sel. A plan whose Scope is TierFull has no commands: the caller runs its full suite.
-func Commands(sel Selection, opt CommandOptions) (Plan, error) { return runner.Commands(sel, opt) }
+func Commands(sel Selection, opt CommandOptions) (Plan, error) {
+	plan, err := runner.Commands(sel, opt)
+	if err != nil {
+		return Plan{}, err
+	}
+	for i := range plan.Commands {
+		plan.Commands[i].Shell = ShellLine(plan.Commands[i])
+	}
+	return plan, nil
+}
 
 // Explain explains target (a test unit or a file path) against sel, one line per element, as `bgraph explain` prints it.
 func Explain(sel Selection, target string) []string { return explain.Lines(sel, target) }

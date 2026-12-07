@@ -41,6 +41,7 @@ type Cache struct {
 	mu       sync.Mutex
 	m        map[string]model.ScanResult
 	dirty    map[string]struct{} // keys in m not yet written to the store
+	touched  map[string]struct{} // keys read from the store whose row was last used before today (Flush marks them used)
 	db       *sql.DB             // nil: memory-only
 	get      *sql.Stmt
 	getLink  *sql.Stmt
@@ -53,7 +54,7 @@ type Cache struct {
 
 // New creates an empty, memory-only cache.
 func New() *Cache {
-	return &Cache{m: map[string]model.ScanResult{}, dirty: map[string]struct{}{}, links: map[string]string{}, newLinks: map[string]struct{}{}}
+	return &Cache{m: map[string]model.ScanResult{}, dirty: map[string]struct{}{}, touched: map[string]struct{}{}, links: map[string]string{}, newLinks: map[string]struct{}{}}
 }
 
 // LinkTarget returns the target stored in the symbolic-link blob oid, if known (gitx.LinkCache). Blobs are content-addressed,
@@ -89,19 +90,78 @@ func (c *Cache) PutLinkTarget(oid, target string) {
 	c.newLinks[oid] = struct{}{}
 }
 
-// DefaultDir returns the repo's cache directory: os.UserCacheDir()/bgraph/<first 16 hex of sha256(absolute path)>.
-// Never inside the repo.
+// ErrStateInRepo: the state directory lies inside the repository. Its files (scan.sqlite, analysis/, dynamic/) would be
+// untracked changes of the working tree bgraph diffs, and `bgraph record` would refuse the dirty tree.
+var ErrStateInRepo = errors.New("the state directory is inside the repository")
+
+// CheckOutsideRepo returns an error wrapping ErrStateInRepo when dir is repoRoot or lies under it (symbolic links
+// resolved where the paths exist; case-insensitive where the OS is).
+func CheckOutsideRepo(dir, repoRoot string) error {
+	d, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	r, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return err
+	}
+	for _, dd := range realForms(d) {
+		for _, rr := range realForms(r) {
+			if rel, err := filepath.Rel(rr, dd); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("%w: %s is in %s; use a directory outside it", ErrStateInRepo, d, r)
+			}
+		}
+	}
+	return nil
+}
+
+// realForms returns p and, when it differs, p with symbolic links resolved in its longest existing prefix.
+func realForms(p string) []string {
+	out := []string{p}
+	rest := ""
+	for cur := p; ; {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			if r := filepath.Join(real, rest); r != p {
+				out = append(out, r)
+			}
+			return out
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return out
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
+}
+
+// DefaultDir returns the repo's cache directory: $BGRAPH_CACHE_DIR/<first 16 hex of sha256(absolute path)> when
+// BGRAPH_CACHE_DIR is set, else os.UserCacheDir()/bgraph/<first 16 hex of sha256(absolute path)>.
+// A BGRAPH_CACHE_DIR inside the repo is an error (ErrStateInRepo). The user cache directory is not checked: a repository
+// may hold the home directory (dotfiles), and the cache there is expected to be ignored.
 func DefaultDir(repoRoot string) (string, error) {
 	abs, err := filepath.Abs(repoRoot)
 	if err != nil {
 		return "", err
 	}
-	base, err := os.UserCacheDir()
-	if err != nil {
-		return "", err
+	var base string
+	if env := strings.TrimSpace(os.Getenv("BGRAPH_CACHE_DIR")); env != "" {
+		base, err = filepath.Abs(env)
+		if err != nil {
+			return "", err
+		}
+		if err := CheckOutsideRepo(base, abs); err != nil {
+			return "", fmt.Errorf("BGRAPH_CACHE_DIR: %w", err)
+		}
+	} else {
+		u, err := os.UserCacheDir()
+		if err != nil {
+			return "", err
+		}
+		base = filepath.Join(u, "bgraph")
 	}
 	h := sha256.Sum256([]byte(abs))
-	dir := filepath.Join(base, "bgraph", hex.EncodeToString(h[:])[:16])
+	dir := filepath.Join(base, hex.EncodeToString(h[:])[:16])
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -224,7 +284,8 @@ func (c *Cache) lookup(ck string) (model.ScanResult, bool) {
 		return model.ScanResult{}, false
 	}
 	var blob []byte
-	err := stmt.QueryRow(ck).Scan(&blob)
+	var used int64
+	err := stmt.QueryRow(ck).Scan(&blob, &used)
 	if err == nil {
 		r, derr := decode(blob)
 		c.mu.Lock()
@@ -234,6 +295,9 @@ func (c *Cache) lookup(ck string) (model.ScanResult, bool) {
 			return model.ScanResult{}, false
 		}
 		c.m[ck] = r
+		if used < today() {
+			c.touched[ck] = struct{}{}
+		}
 		return r, true
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
