@@ -115,7 +115,7 @@ func TestUncertain(t *testing.T) {
 			t.Errorf("%q: want uncertain, got %+v", src, r)
 		}
 	}
-	if r := Scan("a.rs", make([]byte, MaxFileSize+1)); !r.Uncertain || !strings.HasPrefix(r.UncertainReason, "file_too_large") {
+	if r := Scan("a.rs", make([]byte, MaxFileSize+1)); !r.Uncertain || r.UncertainReason != "file_too_large" {
 		t.Errorf("too large: %+v", r)
 	}
 }
