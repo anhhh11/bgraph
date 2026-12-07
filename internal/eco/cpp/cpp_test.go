@@ -270,15 +270,14 @@ add_test(NAME def COMMAND def_test)
 		"pyapp/test_app.py":    "from app import val\ndef test_val():\n    assert val() == 1\n",
 	}
 
+	// Assembly and nonstandard includes are not scanned: their directives (.include, .incbin,
+	// #include "../x.h") and the search paths those use can reach any repository file, even from
+	// a contained project, so their unresolveds keep ScopeDir ".".
 	a := analyze(t, baseFiles)
-	for _, tc := range []struct{ file, wantScope string }{
-		{"native/fast.s", "native"},
-		{"native/table.def", "native"},
-		{"mlib/fast.s", "mlib"},
-	} {
-		us := unresolvedOn(a, tc.file)
-		if len(us) != 1 || us[0].ScopeDir != tc.wantScope {
-			t.Fatalf("unresolved on %s = %+v, want 1 entry with ScopeDir=%q", tc.file, us, tc.wantScope)
+	for _, file := range []string{"native/fast.s", "native/table.def", "mlib/fast.s"} {
+		us := unresolvedOn(a, file)
+		if len(us) != 1 || us[0].ScopeDir != "." {
+			t.Fatalf("unresolved on %s = %+v, want 1 entry with ScopeDir=\".\"", file, us)
 		}
 	}
 
@@ -307,22 +306,23 @@ add_test(NAME def COMMAND def_test)
 		return ids
 	}
 
-	// Editing Go or Python outside native/ and mlib/ must NOT trigger C/C++ tests.
-	if got := runSelect(t, "goapp/app.go", "package goapp\nfunc Value() int { return 2 }\n"); !slices.Equal(got, []string{"go:goapp"}) {
-		t.Fatalf("Go edit selected %v, want [go:goapp]", got)
+	// Any edit can reach an unscanned input, so it selects the C/C++ tests that depend on one, but
+	// the widening stays at graph scope and does not pull in unrelated Python tests.
+	unscanned := []string{"cpp:cmake:native::test:asm", "cpp:cmake:native::test:def", "cpp:meson:mlib::test:mtest"}
+	gotGo := runSelect(t, "goapp/app.go", "package goapp\nfunc Value() int { return 2 }\n")
+	for _, want := range append([]string{"go:goapp"}, unscanned...) {
+		if !slices.Contains(gotGo, want) {
+			t.Errorf("Go edit missed %s: got %v", want, gotGo)
+		}
 	}
-	if got := runSelect(t, "pyapp/app.py", "def val():\n    return 2\n"); !slices.Equal(got, []string{"pyapp/test_app.py"}) {
-		t.Fatalf("Python edit selected %v, want [pyapp/test_app.py]", got)
+	if slices.Contains(gotGo, "pyapp/test_app.py") {
+		t.Errorf("Go edit selected unrelated Python test: %v", gotGo)
 	}
-	// Editing a file inside native/ MUST still trigger native's assembly and nonstandard-include tests, not mlib.
 	gotNative := runSelect(t, "native/defs.inc", "/* updated */\n")
-	for _, want := range []string{"cpp:cmake:native::test:asm", "cpp:cmake:native::test:def"} {
+	for _, want := range unscanned {
 		if !slices.Contains(gotNative, want) {
 			t.Errorf("native edit missed %s: got %v", want, gotNative)
 		}
-	}
-	if slices.Contains(gotNative, "cpp:meson:mlib::test:mtest") {
-		t.Errorf("native edit spuriously selected unrelated meson project: %v", gotNative)
 	}
 
 	// Non-contained CMake project (external target_include_directories) must fail closed to ScopeDir=".".
@@ -344,7 +344,7 @@ add_test(NAME asm COMMAND asm_test)
 		t.Fatalf("non-contained project fast.s unresolved = %+v, want ScopeDir=\".\"", us)
 	}
 
-	// Cross-root nonstandard include scopes to the common ancestor directory of includer and target.
+	// A nonstandard include into a nested project is unscanned too and keeps ScopeDir ".".
 	crossRoot := analyze(t, map[string]string{
 		"outer/CMakeLists.txt": `cmake_minimum_required(VERSION 3.20)
 project(outer LANGUAGES C)
@@ -365,8 +365,8 @@ add_test(NAME inner COMMAND inner_t)
 		"outer/child/inner.c":   "int main(void) { return 0; }\n",
 		"outer/child/table.def": "X(1)\n",
 	})
-	if us := unresolvedOn(crossRoot, "outer/child/table.def"); len(us) != 1 || us[0].ScopeDir != "outer" {
-		t.Fatalf("cross-root nonstandard include unresolved = %+v, want ScopeDir=\"outer\"", us)
+	if us := unresolvedOn(crossRoot, "outer/child/table.def"); len(us) != 1 || us[0].ScopeDir != "." {
+		t.Fatalf("cross-root nonstandard include unresolved = %+v, want ScopeDir=\".\"", us)
 	}
 
 	// Unresolved include with no literal tail: relative-inside scopes to project, "../" fails closed to ".".
@@ -438,7 +438,7 @@ func TestSymlinkAliasIncludesAndScopedUnresolved(t *testing.T) {
 		t.Fatalf("editing real/deep/detail.h missed cpp:cmake:pkg::test:t; selected=%v", got)
 	}
 
-	// Symlinked .s inside a contained project pointing outside p.dir must fail closed to ScopeDir=".".
+	// An assembly source (here a symlink pointing outside p.dir) always keeps ScopeDir ".".
 	escTree := tree.NewMapTreeLinks(map[string]string{
 		"native/CMakeLists.txt": "cmake_minimum_required(VERSION 3.20)\nproject(native LANGUAGES C)\nenable_testing()\nadd_executable(t main.c fast.s)\nadd_test(NAME t COMMAND t)\n",
 		"native/main.c":         "int main(void) { return 0; }\n",
@@ -454,19 +454,143 @@ func TestSymlinkAliasIncludesAndScopedUnresolved(t *testing.T) {
 		t.Fatalf("escaping symlink native/fast.s unresolved = %+v, want ScopeDir=\".\"", us)
 	}
 
-	// Symlinked .s staying inside p.dir remains scoped to p.dir.
-	inTree := tree.NewMapTreeLinks(map[string]string{
-		"native/CMakeLists.txt": "cmake_minimum_required(VERSION 3.20)\nproject(native LANGUAGES C)\nenable_testing()\nadd_executable(t main.c alias.s)\nadd_test(NAME t COMMAND t)\n",
+}
+
+// An assembly source in a contained project can #include a header outside the project; editing
+// that header must still select the project's tests.
+func TestAssemblyIncludeOutsideContainedProject(t *testing.T) {
+	baseFiles := map[string]string{
+		"native/CMakeLists.txt": "cmake_minimum_required(VERSION 3.20)\nproject(native LANGUAGES C ASM)\nenable_testing()\nadd_executable(t main.c fast.S)\nadd_test(NAME t COMMAND t)\n",
 		"native/main.c":         "int main(void) { return 0; }\n",
-		"native/sub/fast.s":     ".globl fast\n",
-	}, map[string]string{
-		"native/alias.s": "sub/fast.s",
-	})
-	aIn, err := (&Eco{}).Analyze(context.Background(), inTree, nil)
-	if err != nil {
-		t.Fatal(err)
+		"native/fast.S":         "#include \"../common/macros.h\"\n.globl fast\n",
+		"common/macros.h":       "#define REG r0\n",
+		// common/ is its own project, so the header is referenced and only the unscanned
+		// assembly source can carry the change into native/.
+		"common/CMakeLists.txt": "project(common C)\nenable_testing()\nadd_executable(c c.c)\nadd_test(NAME c COMMAND c)\n",
+		"common/c.c":            "int main(void) { return 0; }\n",
 	}
-	if us := unresolvedOn(aIn, "native/alias.s"); len(us) != 1 || us[0].ScopeDir != "native" {
-		t.Fatalf("in-project symlink native/alias.s unresolved = %+v, want ScopeDir=\"native\"", us)
+	headFiles := map[string]string{}
+	for k, v := range baseFiles {
+		headFiles[k] = v
+	}
+	headFiles["common/macros.h"] = "#define REG r1\n"
+	res := selector.Run(context.Background(), selector.Input{
+		BaseTree: tree.NewMapTree(baseFiles),
+		HeadTree: tree.NewMapTree(headFiles),
+		Changed:  []selector.Changed{{Path: "common/macros.h", Status: 'M'}},
+		Ecos:     []eco.Ecosystem{New()},
+		Scanner:  scancache.New(),
+	})
+	if res.Selection.Scope == model.TierFull {
+		t.Fatalf("edit to common/macros.h unexpectedly widened to full: %+v", res.Selection.Widening)
+	}
+	var got []string
+	for _, u := range res.Selection.Tests {
+		got = append(got, u.Unit)
+	}
+	if !slices.Contains(got, "cpp:cmake:native::test:t") {
+		t.Fatalf("editing common/macros.h missed cpp:cmake:native::test:t; selected=%v", got)
+	}
+}
+
+// Presets, toolchain files and Meson native/cross files can add search paths and flags the build
+// scripts do not show, so their project is not contained: includes fall back to basename matching.
+func TestFlagFilesMakeProjectNotContained(t *testing.T) {
+	for _, tc := range []struct {
+		name, manifest, manifestBody, flagFile string
+	}{
+		{"cmake presets", "native/CMakeLists.txt", "project(native C)\nenable_testing()\nadd_executable(t main.c)\nadd_test(NAME t COMMAND t)\n", "native/CMakePresets.json"},
+		{"cmake user presets", "native/CMakeLists.txt", "project(native C)\nenable_testing()\nadd_executable(t main.c)\nadd_test(NAME t COMMAND t)\n", "native/CMakeUserPresets.json"},
+		{"cmake toolchain", "native/CMakeLists.txt", "project(native C)\nenable_testing()\nadd_executable(t main.c)\nadd_test(NAME t COMMAND t)\n", "native/cmake/arm-toolchain.cmake"},
+		{"meson cross file", "native/meson.build", "project('native', 'c')\nt = executable('t', 'main.c')\ntest('t', t)\n", "native/cross/arm.ini"},
+		{"meson native file", "native/meson.build", "project('native', 'c')\nt = executable('t', 'main.c')\ntest('t', t)\n", "native/native-gcc.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{
+				tc.manifest:         tc.manifestBody,
+				"native/main.c":     "#include \"foo/regs.h\"\n#include \"sub/\"\nint main(void) { return 0; }\n",
+				"native/foo/regs.h": "#define R 1\n",
+				"shared/regs.h":     "#define R 2\n",
+			}
+			contained := analyze(t, files)
+			if hasEdge(contained, "native/main.c", "shared/regs.h") {
+				t.Fatalf("contained project linked basename-only shared/regs.h")
+			}
+			if us := unresolvedOn(contained, "native/main.c"); len(us) != 1 || us[0].ScopeDir != "native" {
+				t.Fatalf("contained no-tail unresolved = %+v, want ScopeDir=\"native\"", us)
+			}
+			files[tc.flagFile] = "{}\n"
+			a := analyze(t, files)
+			for _, want := range []string{"native/foo/regs.h", "shared/regs.h"} {
+				if !hasEdge(a, "native/main.c", want) {
+					t.Errorf("with %s: missing edge native/main.c -> %s", tc.flagFile, want)
+				}
+			}
+			if us := unresolvedOn(a, "native/main.c"); len(us) != 1 || us[0].ScopeDir != "." {
+				t.Errorf("with %s: no-tail unresolved = %+v, want ScopeDir=\".\"", tc.flagFile, us)
+			}
+		})
+	}
+}
+
+// Outside a contained project (no build root, Xcode or Bazel layouts) a multi-segment spec is
+// matched by basename; an Apple framework layout also matches inside a contained project.
+func TestIncludeSuffixOnlyInContainedProjects(t *testing.T) {
+	a := analyze(t, map[string]string{
+		"app/main.m":                                    "#import <MyKit/MyKit.h>\n#include \"gen/prefixed.h\"\n",
+		"MyKit.framework/Headers/MyKit.h":               "#define K 1\n",
+		"bazel/lib/prefixed.h":                          "#define P 1\n",
+		"native/CMakeLists.txt":                         "project(native C)\nenable_testing()\nadd_executable(t main.c)\nadd_test(NAME t COMMAND t)\n",
+		"native/main.c":                                 "#include <Kit/Kit.h>\n#include \"Kit/Private.h\"\nint main(void) { return 0; }\n",
+		"native/Kit.framework/Headers/Kit.h":            "#define K 2\n",
+		"native/Kit.framework/PrivateHeaders/Private.h": "#define K 3\n",
+		"native/other/Kit.h":                            "#define K 4\n",
+	})
+	for _, want := range [][2]string{
+		{"app/main.m", "MyKit.framework/Headers/MyKit.h"},
+		{"app/main.m", "bazel/lib/prefixed.h"},
+		{"native/main.c", "native/Kit.framework/Headers/Kit.h"},
+		{"native/main.c", "native/Kit.framework/PrivateHeaders/Private.h"},
+	} {
+		if !hasEdge(a, want[0], want[1]) {
+			t.Errorf("missing edge %s -> %s", want[0], want[1])
+		}
+	}
+	if hasEdge(a, "native/main.c", "native/other/Kit.h") {
+		t.Errorf("contained project linked native/other/Kit.h, which no search path makes Kit/Kit.h")
+	}
+}
+
+// macOS and Windows builds resolve an include whose directory differs in case; the basename of a
+// nonstandard file must still match exactly.
+func TestNonstandardIncludeDirectoryCaseInsensitive(t *testing.T) {
+	a := analyze(t, map[string]string{
+		"CMakeLists.txt": "project(p C)\nenable_testing()\nadd_executable(t app/main.c)\nadd_test(NAME t COMMAND t)\n",
+		"app/main.c":     "#include \"Foo/table.def\"\nint main(void) { return 0; }\n",
+		"foo/table.def":  "X(1)\n",
+		"bar/TABLE.def":  "X(2)\n",
+	})
+	if !hasEdge(a, "app/main.c", "foo/table.def") {
+		t.Errorf("missing edge app/main.c -> foo/table.def")
+	}
+	if hasEdge(a, "app/main.c", "bar/TABLE.def") {
+		t.Errorf("unexpected edge app/main.c -> bar/TABLE.def")
+	}
+}
+
+// Outside a contained project a quoted relative include does not short-circuit to the includer's
+// directory: -iquote, -I- or copied headers can make another file with that suffix the one used.
+func TestRelativeFirstOnlyInContainedProjects(t *testing.T) {
+	a := analyze(t, map[string]string{
+		"native/CMakeLists.txt":  "project(native C)\nenable_testing()\nadd_executable(t main.c)\ntarget_include_directories(t PRIVATE ../build/include)\nadd_test(NAME t COMMAND t)\n",
+		"native/main.c":          "#include \"x.h\"\nint main(void) { return 0; }\n",
+		"native/x.h":             "#include \"./config.h\"\n",
+		"native/config.h":        "#define C 1\n",
+		"build/include/config.h": "#define C 2\n",
+	})
+	for _, want := range []string{"native/config.h", "build/include/config.h"} {
+		if !hasEdge(a, "native/x.h", want) {
+			t.Errorf("missing edge native/x.h -> %s", want)
+		}
 	}
 }
