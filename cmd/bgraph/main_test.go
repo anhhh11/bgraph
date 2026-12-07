@@ -122,6 +122,15 @@ func TestCLIDynamicUsage(t *testing.T) {
 			t.Errorf("%v: exit %d, want 2 (%s)", args, code, errb.String())
 		}
 	}
+	for _, args := range [][]string{{"record", "--help"}, {"dynamic", "status", "--help"}, {"affected", "--help"}, {"audit", "--help"}} {
+		var out, errb bytes.Buffer
+		if code := run(args, &out, &errb); code != 0 {
+			t.Errorf("%v: exit %d (%s)", args, code, errb.String())
+		}
+		if !strings.Contains(errb.String(), "-dart ") || !strings.Contains(errb.String(), "-flutter ") {
+			t.Errorf("%v: help missing -dart/-flutter flags:\n%s", args, errb.String())
+		}
+	}
 }
 
 func TestCLIVersion(t *testing.T) {

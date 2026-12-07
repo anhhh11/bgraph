@@ -308,12 +308,12 @@ func TestRepoStatusTool(t *testing.T) {
 			t.Fatalf("node filter = %+v", nodeOnly)
 		}
 		// A static-only ecosystem (no dynamic layer) has no dynamic entry.
-		dartOnly, err := tools.RepoStatus(ctx, RepoStatusInput{Eco: "dart"})
+		swiftOnly, err := tools.RepoStatus(ctx, RepoStatusInput{Eco: "swift"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(dartOnly.Ecosystems) != 1 || dartOnly.Ecosystems[0].Eco != "dart" || len(dartOnly.Dynamic) != 0 {
-			t.Fatalf("dart filter = %+v", dartOnly)
+		if len(swiftOnly.Ecosystems) != 1 || swiftOnly.Ecosystems[0].Eco != "swift" || len(swiftOnly.Dynamic) != 0 {
+			t.Fatalf("swift filter = %+v", swiftOnly)
 		}
 		// Rust has a dynamic layer: an entry even with no unit.
 		rustOnly, err := tools.RepoStatus(ctx, RepoStatusInput{Eco: "rust"})

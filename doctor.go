@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/qxbao/bgraph/internal/dynamic"
+	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/dotnetdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
 	"github.com/qxbao/bgraph/internal/dynamic/jvmdyn"
@@ -632,6 +633,29 @@ func (ix *Index) doctorDynamicEco(ctx context.Context, e string, rf *rules.File,
 			} else {
 				d.RecordReady = true
 			}
+		}
+	case dartdyn.Eco:
+		exe, err := ix.dartExe(rf)
+		if err != nil {
+			d.ProbeError = err.Error()
+			break
+		}
+		d.Executable = exe
+		probe, err := ix.dartProbes.GetDart(pctx, exe)
+		if err != nil {
+			d.ProbeError = err.Error()
+			break
+		}
+		d.ProbeOK = true
+		d.RecordReady = true
+		d.ProbeDetail = probe.Version
+		// Flutter is needed only by Flutter packages; its absence is a record issue for them, not a probe failure.
+		if fexe, ferr := ix.flutterExe(rf); ferr != nil {
+			d.ProbeDetail += " (flutter: " + ferr.Error() + ")"
+		} else if fp, ferr := ix.dartProbes.GetFlutter(pctx, fexe); ferr != nil {
+			d.ProbeDetail += " (flutter: " + ferr.Error() + ")"
+		} else {
+			d.ProbeDetail += " | " + fp.Version
 		}
 	}
 

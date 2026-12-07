@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
 	"github.com/qxbao/bgraph/internal/dynamic/nodedyn"
 	"github.com/qxbao/bgraph/internal/dynamic/phpdyn"
@@ -77,6 +78,10 @@ type Options struct {
 	Go string
 	// Cargo: cargo command of the dynamic layer, overriding bgraph.toml [dynamic_layer] cargo.
 	Cargo string
+	// Dart: dart executable of the dynamic layer (docs/dynamic-layer.md §14), overriding bgraph.toml [dynamic_layer] dart.
+	Dart string
+	// Flutter: flutter executable of the dynamic layer (docs/dynamic-layer.md §14), overriding bgraph.toml [dynamic_layer] flutter.
+	Flutter string
 	// RunnerArgs: arguments the caller adds to a test runner's command (-tags dev, -m "not slow"...), by runner ("go", "pytest",
 	// "jest"...) or "<runner>@<project directory>" (a project of a monorepo; wins over "<runner>"). They replace bgraph.toml
 	// [runner_args] entries with the same key. The dynamic layer records with them and uses a record only when they still match
@@ -106,6 +111,8 @@ type Index struct {
 	goProbes godyn.ProbeCache
 	// rustProbes caches the cargo/rustc toolchain probe.
 	rustProbes rustdyn.ProbeCache
+	// dartProbes caches the dart and flutter toolchain probes (docs/dynamic-layer.md §14.5).
+	dartProbes dartdyn.ProbeCache
 }
 
 // Open opens the repo containing root.

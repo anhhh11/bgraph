@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/qxbao/bgraph/internal/dynamic"
+	"github.com/qxbao/bgraph/internal/dynamic/dartdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/dotnetdyn"
 	"github.com/qxbao/bgraph/internal/dynamic/godyn"
 	"github.com/qxbao/bgraph/internal/dynamic/nodedyn"
@@ -37,7 +38,7 @@ type DynamicRecord = dynamic.Record
 
 // RecordOptions configures Index.Record.
 type RecordOptions struct {
-	// Eco: the ecosystem to record ("python", "node", "jvm", "dotnet", "ruby", "php", "go" or "rust"). Empty: the ecosystems of bgraph.toml [dynamic_layer] ecosystems when
+	// Eco: the ecosystem to record ("python", "node", "jvm", "dotnet", "ruby", "php", "go", "rust" or "dart"). Empty: the ecosystems of bgraph.toml [dynamic_layer] ecosystems when
 	// set, otherwise every ecosystem with a dynamic layer that has test units.
 	Eco        string
 	Units      string        // glob on unit IDs (test files); empty: every unit
@@ -587,7 +588,14 @@ func reasonKey(why string) string {
 		"builds module ", "builds with a go.work outside the repository: ", "go list: ", "go test -c: ", "-test.list: ",
 		"malformed coverage profile line ", "executed process-spawning call ", "llvm-profdata merge: ", "llvm-cov export: ",
 		"cargo test --no-run: ", "--list: ", "builds path dependency outside the repository: ", "cannot inspect executed file ",
-		"missing dep-info (.d) for compiled artifact "} {
+		"missing dep-info (.d) for compiled artifact ",
+		"uses dart:io or process I/O (unobserved by Dart VM coverage): ", "uses dart:ffi (native code is unobserved by Dart VM coverage): ",
+		"spawns isolate or loads dynamic URI (unobserved by Dart VM coverage): ", "uses dart:mirrors (reflection is unobserved by Dart VM coverage): ",
+		"reads Flutter assets or goldens (unobserved by Dart VM coverage): ", "executed untracked repository file ",
+		"missing coverage canary for ", "missing test suite canary for ", "empty LCOV coverage report for ",
+		"non-VM test platform ", "uncertain scan of ", "escaped import URI (unobserved by Dart VM coverage): ",
+		"reads sources or goldens through package:", "coverage:ignore markers hide lines from coverage: ", "prepare package ",
+		"cannot read dependency ", "missing coverage report ", "malformed LCOV ", "parse VM coverage JSON", "malformed VM coverage "} {
 		if strings.HasPrefix(why, pre) {
 			return strings.TrimSpace(pre)
 		}
@@ -718,6 +726,11 @@ func (ix *Index) dynamicStatusOf(ctx context.Context, eco string, hint statusHin
 			}
 		}
 		envOf = func(unit string) string { u, _, _ := strings.Cut(unit, "#"); return envs[u] }
+	} else if eco == dartdyn.Eco {
+		collector = dartdyn.CollectorID
+		envs, envErr := ix.dartStatusEnvs(ctx, an, ht)
+		st.EnvError = envErr
+		envOf = func(unit string) string { return envs[unit] }
 	} else {
 		var env, c string
 		var err error
@@ -820,6 +833,8 @@ func (ix *Index) recordEco(ctx context.Context, e string, opt RecordOptions, rf 
 		return ix.recordGo(ctx, opt, rf, an, wt, head, now, keep, sum)
 	case rustdyn.Eco:
 		return ix.recordRust(ctx, opt, rf, an, wt, head, now, keep, sum)
+	case dartdyn.Eco:
+		return ix.recordDart(ctx, opt, rf, an, wt, head, now, keep, sum)
 	}
 	return nil, nil, nil
 }
@@ -828,10 +843,10 @@ func (ix *Index) recordEco(ctx context.Context, e string, opt RecordOptions, rf 
 // unit's runner command (runnerArgs: Python, Node, Ruby, PHP). Go splits them itself (splitGoArgs). An ecosystem missing here
 // records the runner environment only and skips units whose runner arguments are not neutral; every recorder applies them today.
 var argsRecorders = map[string]bool{godyn.Eco: true, rustdyn.Eco: true, jvm.Name: true, dotnetdyn.Eco: true, python.Name: true, node.Name: true,
-	rbdyn.Eco: true, phpdyn.Eco: true}
+	rbdyn.Eco: true, phpdyn.Eco: true, dartdyn.Eco: true}
 
 // commandArgsRecorders are the ecosystems of argsRecorders that apply them to each unit's runner command rather than to a build.
-var commandArgsRecorders = map[string]bool{python.Name: true, node.Name: true, rbdyn.Eco: true, phpdyn.Eco: true}
+var commandArgsRecorders = map[string]bool{python.Name: true, node.Name: true, rbdyn.Eco: true, phpdyn.Eco: true, dartdyn.Eco: true}
 
 // recordWithRunners records ecosystem e one group of units at a time, a group sharing the same runner arguments and environment
 // (runnerargs.go): each group runs with them and its records carry them in their environment.
@@ -899,7 +914,7 @@ func (ix *Index) recordWithRunners(ctx context.Context, e string, opt RecordOpti
 			continue
 		}
 		rs, sk, err := ix.recordEco(ctx, e, g, rf, an, wt, head, now, func(id string) bool { return keyOf(id) == k && keep(id) }, sum)
-		if e == jvm.Name || e == dotnetdyn.Eco { // Python, Node, Ruby, PHP, Go and Rust mix the key themselves so Resume compares environments
+		if e == jvm.Name || e == dotnetdyn.Eco { // Python, Node, Ruby, PHP, Go, Rust and Dart mix the key themselves so Resume compares environments
 			for i := range rs {
 				rs[i].Env = mixEnv(rs[i].Env, k)
 			}

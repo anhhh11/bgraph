@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/qxbao/bgraph/internal/classify"
+	"github.com/qxbao/bgraph/internal/eco/dart"
 	"github.com/qxbao/bgraph/internal/eco/jvm"
 	"github.com/qxbao/bgraph/internal/eco/node"
 	"github.com/qxbao/bgraph/internal/eco/php"
@@ -62,6 +63,8 @@ var sourceFile = map[string]func(p string) bool{
 	"go": func(p string) bool { return path.Ext(p) == ".go" },
 	// rust: the per-test-function layer inside Cargo targets (package rustdyn) has its own guards and narrowing, like go.
 	"rust": rust.DynamicSource,
+	// dart: the Dart/Flutter per-test-file layer (docs/dynamic-layer.md §14, package dartdyn) has its own guards and narrowing.
+	"dart": dart.DynamicSource,
 }
 
 // Supported reports whether eco has a dynamic layer.
