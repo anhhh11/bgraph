@@ -44,7 +44,6 @@ func ageTree(t testing.TB, root string, age time.Duration) {
 func TestLazyFoldLookupZeroWorkUntilCalled(t *testing.T) {
 	dir := newRepoDir(t)
 	write(t, dir, "src/Main.ts", "main")
-	write(t, dir, "src/main.ts", "lower")
 	write(t, dir, "pkg/Other.go", "package pkg\n")
 	base := commitAll(t, dir, "init")
 
@@ -62,21 +61,36 @@ func TestLazyFoldLookupZeroWorkUntilCalled(t *testing.T) {
 		t.Fatal("WorkTree eagerly built fold map before FoldLookup was called")
 	}
 
-	want := []string{"src/Main.ts", "src/main.ts"}
-	eq(t, ct.FoldLookup("SRC/MAIN.TS"), want)
+	wantMain := []string{"src/Main.ts"}
+	wantOther := []string{"pkg/Other.go"}
+	eq(t, ct.FoldLookup("SRC/MAIN.TS"), wantMain)
+	eq(t, ct.FoldLookup("PKG/OTHER.GO"), wantOther)
 	if ct.fold == nil {
 		t.Fatal("CommitTree fold map should be populated after FoldLookup")
 	}
-	eq(t, wt.FoldLookup("SRC/MAIN.TS"), want)
+	eq(t, wt.FoldLookup("SRC/MAIN.TS"), wantMain)
+	eq(t, wt.FoldLookup("PKG/OTHER.GO"), wantOther)
 	if wt.fold == nil {
 		t.Fatal("WorkTree fold map should be populated after FoldLookup")
+	}
+
+	// Verify multi-entry case collisions deterministically on case-insensitive filesystems too.
+	var ps pathSet
+	entries := []string{"src/Main.ts", "src/main.ts", "pkg/Other.go"}
+	entrySet := map[string]bool{"src/Main.ts": true, "src/main.ts": true, "pkg/Other.go": true}
+	initPathSet(&ps, entries, nil, func(p string) bool { return entrySet[p] })
+	if ps.fold != nil {
+		t.Fatal("pathSet eagerly built fold map before FoldLookup was called")
+	}
+	eq(t, ps.FoldLookup("SRC/MAIN.TS"), []string{"src/Main.ts", "src/main.ts"})
+	if ps.fold == nil {
+		t.Fatal("pathSet fold map should be populated after FoldLookup")
 	}
 }
 
 func TestLazyFoldLookupConcurrentRace(t *testing.T) {
 	dir := newRepoDir(t)
 	write(t, dir, "src/Main.ts", "main")
-	write(t, dir, "src/main.ts", "lower")
 	write(t, dir, "src/Util.ts", "util")
 	base := commitAll(t, dir, "init")
 
@@ -87,15 +101,21 @@ func TestLazyFoldLookupConcurrentRace(t *testing.T) {
 	}
 	_, wt := snap(t, r, base)
 
-	wantMain := []string{"src/Main.ts", "src/main.ts"}
+	var collisionPS pathSet
+	collisionEntries := []string{"src/Main.ts", "src/main.ts", "src/Util.ts"}
+	collisionSet := map[string]bool{"src/Main.ts": true, "src/main.ts": true, "src/Util.ts": true}
+	initPathSet(&collisionPS, collisionEntries, nil, func(p string) bool { return collisionSet[p] })
+
 	wantUtil := []string{"src/Util.ts"}
 
 	for _, tc := range []struct {
-		name string
-		ps   *pathSet
+		name     string
+		ps       *pathSet
+		wantMain []string
 	}{
-		{"CommitTree", &ct.pathSet},
-		{"WorkTree", &wt.pathSet},
+		{"CommitTree", &ct.pathSet, []string{"src/Main.ts"}},
+		{"WorkTree", &wt.pathSet, []string{"src/Main.ts"}},
+		{"CaseCollision", &collisionPS, []string{"src/Main.ts", "src/main.ts"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const goroutines = 16
@@ -108,7 +128,7 @@ func TestLazyFoldLookupConcurrentRace(t *testing.T) {
 					defer wg.Done()
 					<-start
 					for range 50 {
-						if got := tc.ps.FoldLookup("SRC/MAIN.TS"); !slices.Equal(got, wantMain) {
+						if got := tc.ps.FoldLookup("SRC/MAIN.TS"); !slices.Equal(got, tc.wantMain) {
 							errs <- "main mismatch"
 							return
 						}
